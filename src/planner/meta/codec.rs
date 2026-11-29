@@ -1,9 +1,9 @@
+use crate::common::codec;
 use alloy_evm::block::BlockExecutionError;
 use alloy_primitives::{Address, U256};
 
-use crate::common::codec::CodecError;
-use crate::execution::Codec;
-use crate::namespace::{Namespace, NamespaceCodec, codec::PREFIX_LEN};
+use crate::execution;
+use crate::namespace::{self, Namespace, codec::PREFIX_LEN};
 
 /// Contract metadata fields. Peer lists are stored through `MetaFieldId::codec`.
 #[derive(Clone, Copy, strum_macros::FromRepr)]
@@ -25,29 +25,29 @@ pub enum MetaFieldId {
 impl MetaFieldId {
     /// Selects this metadata field for the host function and slot index.
     pub fn slot(self, contract: Address, selector: [u8; 4], index: u32) -> U256 {
-        MetaCodec::encode(self as u8, contract, selector, index)
+        Codec::encode(self as u8, contract, selector, index)
     }
 
     /// Returns the slot codec for this field's list; its keys match `slot` for the same index.
-    pub fn codec(self, contract: Address, selector: [u8; 4]) -> Codec {
-        let mut prefix = NamespaceCodec::encode(Namespace::Meta).to_vec();
+    pub fn codec(self, contract: Address, selector: [u8; 4]) -> execution::Codec {
+        let mut prefix = namespace::Codec::encode(Namespace::Meta).to_vec();
         prefix.extend_from_slice(&selector);
         prefix.push(self as u8);
-        Codec::new(prefix, contract[..16].to_vec())
+        execution::Codec::new(prefix, contract[..16].to_vec())
     }
 }
 
-impl From<CodecError> for BlockExecutionError {
+impl From<codec::Error> for BlockExecutionError {
     /// Reports a meta list codec failure as a block execution error.
-    fn from(error: CodecError) -> Self {
+    fn from(error: codec::Error) -> Self {
         BlockExecutionError::other(error)
     }
 }
 
 /// Layout: [namespace prefix:7][selector:4][property:1][slot index:4][host prefix:16].
-pub struct MetaCodec;
+pub struct Codec;
 
-impl MetaCodec {
+impl Codec {
     /// Recognizes metadata fields with CRDT updates.
     pub fn is_crdt(key: U256) -> bool {
         matches!(Self::decode(key), Some((property, _, _, _)) if property == MetaFieldId::DeferredGasLimit as u8)
@@ -55,7 +55,7 @@ impl MetaCodec {
 
     pub fn encode(property: u8, contract: Address, selector: [u8; 4], index: u32) -> U256 {
         let mut bytes = [0; 32];
-        bytes[..PREFIX_LEN].copy_from_slice(&NamespaceCodec::encode(Namespace::Meta));
+        bytes[..PREFIX_LEN].copy_from_slice(&namespace::Codec::encode(Namespace::Meta));
         bytes[7..11].copy_from_slice(&selector);
         bytes[11] = property;
         bytes[12..16].copy_from_slice(&index.to_be_bytes());
@@ -65,7 +65,7 @@ impl MetaCodec {
 
     /// Returns property, selector, slot index, and host address prefix.
     pub fn decode(key: U256) -> Option<(u8, [u8; 4], u32, [u8; 16])> {
-        let (namespace, payload) = NamespaceCodec::decode(key)?;
+        let (namespace, payload) = namespace::Codec::decode(key)?;
         if namespace != Namespace::Meta {
             return None;
         }

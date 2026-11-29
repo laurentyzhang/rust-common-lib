@@ -1,7 +1,8 @@
 use super::Scalar;
+use crate::crdt;
 use crate::crdt::{
     Crdt, Type,
-    state::{CrdtError, DeltaOp, NumericError},
+    state::{DeltaOp, NumericError},
 };
 use alloy_primitives::{I256, U256};
 
@@ -72,7 +73,7 @@ fn u64_deltas_use_the_full_range_and_reject_overflow_and_underflow() {
     let before = scalar.clone();
     assert!(matches!(
         scalar.add_delta(&DeltaOp::Add(1)),
-        Err(CrdtError::U64(NumericError::Overflow(_)))
+        Err(crdt::Error::U64(NumericError::Overflow(_)))
     ));
     assert_eq!(scalar, before);
     scalar.add_delta(&u64::delta_between(u64::MAX, 0)).unwrap();
@@ -80,7 +81,7 @@ fn u64_deltas_use_the_full_range_and_reject_overflow_and_underflow() {
     let before = scalar.clone();
     assert!(matches!(
         scalar.add_delta(&DeltaOp::Sub(1)),
-        Err(CrdtError::U64(NumericError::Underflow(_)))
+        Err(crdt::Error::U64(NumericError::Underflow(_)))
     ));
     assert_eq!(scalar, before);
 }
@@ -97,7 +98,7 @@ fn u64_nonce_deltas_accumulate_and_respect_limits() {
     let before = bounded.clone();
     assert!(matches!(
         bounded.add_delta(&DeltaOp::Add(3)),
-        Err(CrdtError::U64(NumericError::AboveUpperLimit(_)))
+        Err(crdt::Error::U64(NumericError::AboveUpperLimit(_)))
     ));
     assert_eq!(bounded, before);
 }

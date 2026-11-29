@@ -1,4 +1,5 @@
-use crate::crdt::state::{CrdtError, NumericError};
+use crate::crdt;
+use crate::crdt::state::NumericError;
 use crate::{
     crdt::{
         Crdt, Scalar,
@@ -9,13 +10,14 @@ use crate::{
     execution::output::ExecutionOutput,
     planner::{
         resolver::{
-            AccessConflict, Checker, CommitDecision, CommitVerdict, ConflictDetector,
-            Reason, accepted_ids, rejected_ids,
+            AccessConflict, Checker, CommitDecision, CommitVerdict, ConflictDetector, Reason,
+            accepted_ids, rejected_ids,
         },
         scheduler::ID,
     },
 };
 use alloy_primitives::{I256, U256};
+use crate::store::key::Key;
 use std::collections::BTreeSet;
 
 fn pairs<K>(verdicts: &[CommitVerdict<K>]) -> BTreeSet<(ID, ID)> {
@@ -35,14 +37,14 @@ fn pairs<K>(verdicts: &[CommitVerdict<K>]) -> BTreeSet<(ID, ID)> {
 pub(super) fn transition(
     key: u64,
     data: Tracked<CrdtValue<'static>, CrdtValue<'static>>,
-) -> ExecutionOutput<u64, Tracked<Status, Status>> {
+) -> ExecutionOutput<Key, Tracked<Status, Status>> {
     let snapshots = crate::crdt::state::status::reduce_to_statuses(&data.value);
     ExecutionOutput {
         id: ID {
             sequence: data.id,
             ..ID::new(0, data.id)
         },
-        key,
+        key: Key::Block(key),
         gas_used: 0,
         accumulated_gas: 0,
         data: data.clone_with_states(snapshots),
@@ -55,7 +57,7 @@ fn record(
     job: u64,
     key: u64,
     gas_used: u64,
-) -> ExecutionOutput<u64, Tracked<Status, Status>> {
+) -> ExecutionOutput<Key, Tracked<Status, Status>> {
     let mut data = Tracked::new_owned_existing(CrdtValue::from(Scalar::<U256>::default()), global);
     assert!(data.get().is_some());
     data.add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(1))))
@@ -68,7 +70,7 @@ fn record(
             job,
             generation: 0,
         },
-        key,
+        key: Key::Block(key),
         gas_used,
         accumulated_gas: 0,
         data: data.clone_with_states(ValueSnapshots {
@@ -167,7 +169,7 @@ fn checks_numeric_bounds_across_multiple_imports() {
                 sequence: index as u64,
                 ..ID::new(0, id)
             },
-            key: 7_u64,
+            key: Key::Block(7),
             gas_used: gas,
             accumulated_gas: 0,
             data: data.clone_with_states(ValueSnapshots {
@@ -410,7 +412,7 @@ fn detection_order_ignores_accumulated_gas() {
     assert!(!records.insert(record(3, 0, 0, 1, 10)));
 }
 
-type Record = ExecutionOutput<u64, Tracked<Status, Status>>;
+type Record = ExecutionOutput<Key, Tracked<Status, Status>>;
 
 fn combined_records() -> Vec<Record> {
     let unsigned = CrdtValue::from(Scalar::<U256>::default());
@@ -470,7 +472,12 @@ fn combines_access_and_numeric_rejections_sorted_by_transaction_id() {
             conflicts.as_slice(),
             [(
                 _,
-                Reason::NumericError(20, CrdtError::I256(NumericError::AboveUpperLimit(_)) | CrdtError::U256(NumericError::AboveUpperLimit(_)) | CrdtError::U64(NumericError::AboveUpperLimit(_)))
+                Reason::NumericError(
+                    Key::Block(20),
+                    crdt::Error::I256(NumericError::AboveUpperLimit(_))
+                        | crdt::Error::U256(NumericError::AboveUpperLimit(_))
+                        | crdt::Error::U64(NumericError::AboveUpperLimit(_))
+                )
             )]
         ));
         assert_eq!(result[3].decision, CommitDecision::Rejected);
@@ -487,7 +494,7 @@ fn combines_access_and_numeric_rejections_sorted_by_transaction_id() {
             conflicts.as_slice(),
             [(
                 _,
-                Reason::AccessConflict(10, AccessConflict::RemoveConflict(_))
+                Reason::AccessConflict(Key::Block(10), AccessConflict::RemoveConflict(_))
             )]
         ));
     }
@@ -514,7 +521,7 @@ fn verdict_helpers_preserve_full_job_ids() {
             .iter()
             .all(|verdict| verdict.id.block == 42 && verdict.id.generation == 7)
     );
-    let empty = Vec::<CommitVerdict<u64>>::new();
+    let empty = Vec::<CommitVerdict<Key>>::new();
     assert!(accepted_ids(&empty).is_empty());
     assert!(rejected_ids(&empty).is_empty());
 }
@@ -557,11 +564,16 @@ fn preserves_access_and_numeric_reasons_for_the_same_job() {
     assert_eq!(conflicts.len(), 2);
     assert!(conflicts.iter().any(|(_, reason)| matches!(
         reason,
-        Reason::AccessConflict(7, AccessConflict::ReadConflict(_))
+        Reason::AccessConflict(Key::Block(7), AccessConflict::ReadConflict(_))
     )));
     assert!(conflicts.iter().any(|(_, reason)| matches!(
         reason,
-        Reason::NumericError(7, CrdtError::I256(NumericError::AboveUpperLimit(_)) | CrdtError::U256(NumericError::AboveUpperLimit(_)) | CrdtError::U64(NumericError::AboveUpperLimit(_)))
+        Reason::NumericError(
+            Key::Block(7),
+            crdt::Error::I256(NumericError::AboveUpperLimit(_))
+                | crdt::Error::U256(NumericError::AboveUpperLimit(_))
+                | crdt::Error::U64(NumericError::AboveUpperLimit(_))
+        )
     )));
 }
 
@@ -671,7 +683,7 @@ fn numeric_reads_remain_visible_to_access_detection() {
             conflicts.as_slice(),
             [(
                 _,
-                Reason::AccessConflict(7, AccessConflict::ReadConflict(_))
+                Reason::AccessConflict(Key::Block(7), AccessConflict::ReadConflict(_))
             )]
         ));
     }
@@ -744,12 +756,22 @@ fn numeric_overflow_and_underflow_reach_the_checker_for_every_numeric_type() {
         if underflow {
             assert!(matches!(
                 conflicts[0].1,
-                Reason::NumericError(7, CrdtError::I256(NumericError::Underflow(_)) | CrdtError::U256(NumericError::Underflow(_)) | CrdtError::U64(NumericError::Underflow(_)))
+                Reason::NumericError(
+                    Key::Block(7),
+                    crdt::Error::I256(NumericError::Underflow(_))
+                        | crdt::Error::U256(NumericError::Underflow(_))
+                        | crdt::Error::U64(NumericError::Underflow(_))
+                )
             ));
         } else {
             assert!(matches!(
                 conflicts[0].1,
-                Reason::NumericError(7, CrdtError::I256(NumericError::Overflow(_)) | CrdtError::U256(NumericError::Overflow(_)) | CrdtError::U64(NumericError::Overflow(_)))
+                Reason::NumericError(
+                    Key::Block(7),
+                    crdt::Error::I256(NumericError::Overflow(_))
+                        | crdt::Error::U256(NumericError::Overflow(_))
+                        | crdt::Error::U64(NumericError::Overflow(_))
+                )
             ));
         }
     }
@@ -876,11 +898,11 @@ fn rolling_back_one_job_preserves_its_nonconflicting_peers() {
             conflicts
                 .iter()
                 .filter_map(|(_, reason)| match reason {
-                    Reason::AccessConflict(key, _) | Reason::NumericError(key, _) => Some(*key),
+                    Reason::AccessConflict(key, _) | Reason::NumericError(key, _) => Some(key.clone()),
                     _ => None,
                 })
                 .collect::<BTreeSet<_>>(),
-            BTreeSet::from([7, 8])
+            BTreeSet::from([Key::Block(7), Key::Block(8)])
         );
         assert!(
             result[1..]
@@ -914,7 +936,7 @@ fn rejected_jobs_preserve_their_direct_conflicts() {
     assert_eq!(rejected_ids(&result), vec![rejected, dependent]);
     assert_eq!(result[1].decision, CommitDecision::Rejected);
     assert!(result[1].conflicts.iter().any(
-        |(related, reason)| *related == peer && matches!(reason, Reason::AccessConflict(7, _))
+        |(related, reason)| *related == peer && matches!(reason, Reason::AccessConflict(Key::Block(7), _))
     ));
     assert_eq!(result[2].decision, CommitDecision::Rejected);
     assert!(
@@ -928,7 +950,7 @@ fn rejected_jobs_preserve_their_direct_conflicts() {
             .conflicts
             .iter()
             .any(|(related, reason)| *related == dependent_peer
-                && matches!(reason, Reason::AccessConflict(8, _)))
+                && matches!(reason, Reason::AccessConflict(Key::Block(8), _)))
     );
     assert_eq!(
         pairs(&result),

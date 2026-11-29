@@ -1,4 +1,5 @@
 use super::*;
+use crate::store;
 use alloy_evm::revm::state::Bytecode;
 use alloy_evm::revm::state::EvmStorageSlot;
 use alloy_primitives::{B256, U256};
@@ -207,13 +208,13 @@ impl alloy_evm::revm::DatabaseRef for Counting {
 
 impl crate::store::traits::PhysicalStore<CacheKey, CacheVal> for Counting {
     /// Loads the key through the counted reads.
-    fn get(&self, key: &CacheKey) -> Result<Option<CacheVal>, crate::store::StoreError> {
-        crate::store::cache::load(self, key)
+    fn get(&self, key: &CacheKey) -> Result<Option<CacheVal>, store::Error> {
+        crate::store::persistent::load(self, key)
     }
 }
 
 use super::super::StateDb;
-use crate::store::cache::{ByWeight, CacheKey, CacheVal, PersistentStore};
+use crate::store::persistent::{ByWeight, CacheKey, CacheVal, PersistentStore};
 use alloy_evm::revm::DatabaseRef;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -234,8 +235,8 @@ fn counting(address: Address) -> Counting {
 }
 
 /// The cache over `db`: it converts Sets as they are loaded.
-fn cache(db: &Counting) -> PersistentStore<'_, 8> {
-    PersistentStore::new(1 << 20, ByWeight, Default::default(), Some(db))
+fn cache(db: &Counting) -> PersistentStore<'_> {
+    PersistentStore::new(1 << 20, 8, ByWeight, Default::default(), Some(db))
 }
 
 /// A shared block state over `db`.

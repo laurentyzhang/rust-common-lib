@@ -1,8 +1,8 @@
 use super::{Generation, JobResult, ReceiptStatus, TransactionGasLimit};
 use crate::execution::evm::state::{StateOverlay, sharded};
-use crate::execution::{ArcologyEvmFactory, ArcologyParaBlockExecutor, StateDb, key::Key};
+use crate::execution::{ArcologyEvmFactory, ArcologyParaBlockExecutor, StateDb};
 use crate::planner::{Planner, resolver::CommitDecision};
-use crate::store::cache::PersistentStore;
+use crate::store::persistent::PersistentStore;
 use alloy_evm::{
     Database, EvmEnv, EvmFactory,
     block::{BlockExecutorFactory, ExecutableTxParts},
@@ -28,7 +28,7 @@ impl<Tx> Block<Tx> {
         pool: &ThreadPool,
         set_cumulative: &impl Fn(&mut F::Receipt, u64),
         cache: &PersistentStore<'_>,
-        planner: &mut Planner<PDB, Key>,
+        planner: &mut Planner<PDB>,
     ) -> Result<
         (
             Vec<JobResult<F::Receipt, <F::EvmFactory as EvmFactory>::HaltReason>>,

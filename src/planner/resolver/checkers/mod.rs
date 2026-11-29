@@ -3,6 +3,10 @@ pub mod gas_limit;
 pub mod sum;
 pub mod util;
 
+pub use access::Access;
+pub use gas_limit::GasLimit;
+pub use sum::Sum;
+
 use crate::execution::output::ExecutionOutput;
 use std::cmp::Ordering;
 

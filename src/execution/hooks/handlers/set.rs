@@ -11,13 +11,12 @@ sol! {
         function remove(bytes32 set, uint256 element) external returns (bool);
         function contains(bytes32 set, uint256 element) external view returns (bool);
         function length(bytes32 set) external view returns (uint256);
-        function first(bytes32 set) external view returns (bool, uint256);
-        function next(bytes32 set, uint256 element) external view returns (bool, uint256);
+        function at(bytes32 set, uint256 index) external view returns (bool, uint256);
     }
 }
 
 /// Ordered U256-element sets owned by the caller, one per set key. Calls work on the execution
-/// format plus the pending changes; first/next visit the index, then pending additions, skipping
+/// format plus the pending changes; `at` counts the index, then the pending additions, skipping
 /// removed ones.
 pub struct SetHandler;
 
@@ -58,7 +57,11 @@ impl CallHandler for SetHandler {
             }
             // Index membership plus pending flags; a pending add wins over a pending remove.
             Ok(ISet::ISetCalls::contains(call)) => {
-                for property in [set::Property::Node, set::Property::Added, set::Property::Removed] {
+                for property in [
+                    set::Property::Node,
+                    set::Property::Added,
+                    set::Property::Removed,
+                ] {
                     let key = set::KeyCodec::element(property, set, call.element);
                     recorder.log_read(Key::Storage(owner, key));
                 }
@@ -71,16 +74,14 @@ impl CallHandler for SetHandler {
                 let count = set::Indexer::length(internals, owner, set)?;
                 Ok(CallOutput::returned(0, count.abi_encode()))
             }
-            // Cursor traversal over live elements: index order, then pending additions.
-            Ok(ISet::ISetCalls::first(_)) => {
+            // The live element at a position: index order, then pending additions.
+            Ok(ISet::ISetCalls::at(call)) => {
                 recorder.log_read(Key::Storage(owner, length));
-                let first = set::Indexer::first(internals, owner, set)?;
-                Ok(CallOutput::returned(0, (first.is_some(), first.unwrap_or_default()).abi_encode_params()))
-            }
-            Ok(ISet::ISetCalls::next(call)) => {
-                recorder.log_read(Key::Storage(owner, length));
-                let next = set::Indexer::next(internals, owner, set, call.element)?;
-                Ok(CallOutput::returned(0, (next.is_some(), next.unwrap_or_default()).abi_encode_params()))
+                let element = set::Indexer::at(internals, owner, set, call.index)?;
+                Ok(CallOutput::returned(
+                    0,
+                    (element.is_some(), element.unwrap_or_default()).abi_encode_params(),
+                ))
             }
             Err(_) => Ok(CallOutput::reverted(0, Vec::new())),
         }

@@ -1,6 +1,7 @@
 use super::sender::{Sender, SenderNonceOffset};
 use super::*;
 use crate::planner::meta::{CalleeId, Meta};
+use crate::planner::scheduler;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn id(callee: u64) -> CalleeId {
@@ -45,7 +46,7 @@ fn ids(generation: &Generation<()>) -> Vec<u64> {
 
 #[test]
 fn unrelated_callees_share_a_parallel_generation() {
-    let mut scheduler = GreedyScheduler::new();
+    let mut scheduler = scheduler::Greedy::new();
     scheduler.set_profile(1, CalleeProfile::default());
     scheduler.set_profile(2, CalleeProfile::default());
 
@@ -61,7 +62,7 @@ fn unrelated_callees_share_a_parallel_generation() {
 
 #[test]
 fn known_conflicting_callees_are_serialized_during_finalization() {
-    let mut scheduler = GreedyScheduler::new();
+    let mut scheduler = scheduler::Greedy::new();
     scheduler.set_profile(
         1,
         CalleeProfile {
@@ -106,7 +107,7 @@ fn known_conflicting_callees_are_serialized_during_finalization() {
 
 #[test]
 fn sequential_only_callee_runs_alone() {
-    let mut scheduler = GreedyScheduler::new();
+    let mut scheduler = scheduler::Greedy::new();
     scheduler.set_profile(
         1,
         CalleeProfile {
@@ -125,7 +126,7 @@ fn sequential_only_callee_runs_alone() {
 
 #[test]
 fn repeated_deferrable_callee_places_one_call_in_next_generation() {
-    let mut scheduler = GreedyScheduler::new();
+    let mut scheduler = scheduler::Greedy::new();
     scheduler.set_profile(
         1,
         CalleeProfile {
@@ -146,9 +147,9 @@ fn repeated_deferrable_callee_places_one_call_in_next_generation() {
 
 #[test]
 fn disabling_deferral_keeps_repeated_deferrable_calls_in_current_generation() {
-    let mut scheduler = GreedyScheduler::with_config(SchedulerConfig {
+    let mut scheduler = scheduler::Greedy::with_config(scheduler::Config {
         deferral_enabled: false,
-        ..SchedulerConfig::default()
+        ..scheduler::Config::default()
     });
     scheduler.set_profile(
         1,
@@ -173,7 +174,7 @@ fn disabling_deferral_keeps_repeated_deferrable_calls_in_current_generation() {
 
 #[test]
 fn sender_nonce_offsets_survive_sequence_id_sorting() {
-    let mut scheduler = GreedyScheduler::new();
+    let mut scheduler = scheduler::Greedy::new();
     scheduler.set_profile(1, CalleeProfile::default());
 
     let plan = scheduler.schedule([transaction(10, 1, 1, 1), transaction(20, 1, 0, 1)]);
@@ -192,10 +193,10 @@ fn sender_nonce_offsets_survive_sequence_id_sorting() {
     assert_eq!(sequence_nonce_offsets, vec![(10, 1), (20, 0)]);
 }
 
-fn uncompacted_scheduler() -> GreedyScheduler {
-    GreedyScheduler::with_config(SchedulerConfig {
+fn uncompacted_scheduler() -> scheduler::Greedy {
+    scheduler::Greedy::with_config(scheduler::Config {
         merge_threshold: 0,
-        ..SchedulerConfig::default()
+        ..scheduler::Config::default()
     })
 }
 
@@ -221,7 +222,7 @@ fn assert_serial_order(plan: &[Generation<()>], before: u64, after: u64) {
     );
 }
 
-fn triangle_profiles(scheduler: &mut GreedyScheduler) {
+fn triangle_profiles(scheduler: &mut scheduler::Greedy) {
     scheduler.set_profile(
         1,
         CalleeProfile {
@@ -285,7 +286,7 @@ fn fully_parallelizable_overrides_its_own_isolation_and_conflicts() {
 #[test]
 fn isolated_transaction_stays_alone_regardless_of_parallel_peer_seed_order() {
     for (isolated_id, parallel_id) in [(1, 2), (2, 1)] {
-        let mut scheduler = GreedyScheduler::new();
+        let mut scheduler = scheduler::Greedy::new();
         scheduler.set_profile(
             1,
             CalleeProfile {
@@ -325,7 +326,7 @@ fn replacing_a_profile_removes_its_stale_incoming_conflict_edges() {
 
 #[test]
 fn compaction_preserves_sender_order_across_a_deferred_predecessor() {
-    let mut scheduler = GreedyScheduler::new();
+    let mut scheduler = scheduler::Greedy::new();
     triangle_profiles(&mut scheduler);
 
     let plan = scheduler.schedule([
@@ -358,7 +359,7 @@ fn compaction_does_not_leave_a_sender_predecessor_in_the_source_generation() {
             )
         })
         .collect::<BTreeMap<_, _>>();
-        let mut scheduler = GreedyScheduler::new();
+        let mut scheduler = scheduler::Greedy::new();
         for (&callee, profile) in &profiles {
             scheduler.set_profile(callee, profile.clone());
         }
@@ -384,7 +385,7 @@ fn compaction_does_not_leave_a_sender_predecessor_in_the_source_generation() {
 
 #[test]
 fn compaction_does_not_jump_over_an_intervening_conflicting_callee() {
-    let mut scheduler = GreedyScheduler::new();
+    let mut scheduler = scheduler::Greedy::new();
     triangle_profiles(&mut scheduler);
 
     let plan = scheduler.schedule([
@@ -399,7 +400,7 @@ fn compaction_does_not_jump_over_an_intervening_conflicting_callee() {
 
 #[test]
 fn compaction_does_not_jump_over_an_isolated_transaction() {
-    let mut scheduler = GreedyScheduler::new();
+    let mut scheduler = scheduler::Greedy::new();
     scheduler.set_profile(
         1,
         CalleeProfile {
@@ -429,7 +430,7 @@ fn compaction_does_not_jump_over_an_isolated_transaction() {
 
 #[test]
 fn deferral_preserves_sender_order_when_ids_disagree_with_nonces() {
-    let mut scheduler = GreedyScheduler::new();
+    let mut scheduler = scheduler::Greedy::new();
     scheduler.set_profile(
         1,
         CalleeProfile {
@@ -458,7 +459,7 @@ fn deferral_preserves_sender_order_when_ids_disagree_with_nonces() {
 
 #[test]
 fn a_merged_sequence_has_one_nonce_offset_for_each_sender() {
-    let mut scheduler = GreedyScheduler::new();
+    let mut scheduler = scheduler::Greedy::new();
     scheduler.set_profile(
         1,
         CalleeProfile {
@@ -491,14 +492,14 @@ fn a_merged_sequence_has_one_nonce_offset_for_each_sender() {
 #[test]
 fn empty_input_produces_an_empty_plan() {
     assert_eq!(
-        GreedyScheduler::new().schedule([]),
+        scheduler::Greedy::new().schedule([]),
         Vec::<Generation<()>>::new()
     );
 }
 
 #[test]
 fn pass_through_scheduler_puts_each_job_in_its_own_parallel_sequence() {
-    let plan = PassThroughScheduler::new().schedule([
+    let plan = scheduler::PassThrough::new().schedule([
         transaction(1, 1, 0, 1),
         transaction(2, 2, 0, 2),
         transaction(3, 1, 1, 3),
@@ -531,7 +532,7 @@ fn pass_through_scheduler_puts_each_job_in_its_own_parallel_sequence() {
 #[test]
 fn pass_through_scheduler_returns_no_generations_for_empty_input() {
     assert_eq!(
-        PassThroughScheduler::new().schedule([]),
+        scheduler::PassThrough::new().schedule([]),
         Vec::<Generation<()>>::new()
     );
 }
@@ -558,7 +559,7 @@ fn schedulers_preserve_transaction_payloads() {
             meta: Meta::default(),
         },
     ];
-    let plan = GreedyScheduler::new().schedule(jobs);
+    let plan = scheduler::Greedy::new().schedule(jobs);
 
     let payloads = plan
         .into_iter()
@@ -571,7 +572,7 @@ fn schedulers_preserve_transaction_payloads() {
 
 #[test]
 fn input_permutations_produce_the_same_plan() {
-    let mut scheduler = GreedyScheduler::new();
+    let mut scheduler = scheduler::Greedy::new();
     triangle_profiles(&mut scheduler);
     let mut transactions = vec![
         transaction(6, 1, 0, 1),
@@ -719,7 +720,7 @@ fn small_profile_combinations_preserve_public_plan_invariants() {
                                     .insert(right);
                             }
                         }
-                        let mut scheduler = GreedyScheduler::with_config(SchedulerConfig {
+                        let mut scheduler = scheduler::Greedy::with_config(scheduler::Config {
                             deferral_enabled,
                             merge_threshold,
                         });
@@ -961,7 +962,7 @@ fn scheduled_ids_preserve_block_identity() {
     for job in &mut jobs {
         job.id.block = 42;
     }
-    let plan = GreedyScheduler::new().schedule(jobs);
+    let plan = scheduler::Greedy::new().schedule(jobs);
     let scheduled: Vec<_> = plan
         .iter()
         .flat_map(|generation| &generation.sequences)

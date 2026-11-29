@@ -1,9 +1,8 @@
 use strum_macros::{EnumIter, FromRepr};
 
 pub mod codec;
-pub mod crdt;
 
-pub use codec::NamespaceCodec;
+pub use codec::Codec;
 
 /// Namespace IDs in byte 5 of an ARCO storage key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, EnumIter, FromRepr)]

@@ -11,13 +11,13 @@ use crate::{
 };
 use std::collections::{BTreeSet, HashMap};
 
-pub struct SumChecker<K, T: Type> {
+pub struct Sum<K, T: Type> {
     pub(in crate::planner::resolver) entries:
         BTreeSet<ExecutionOutput<K, Tracked<Status, Scalar<T>>>>,
     counts: HashMap<K, usize>,
 }
 
-impl<K, T: Type> SumChecker<K, T> {
+impl<K, T: Type> Sum<K, T> {
     /// Creates an empty numeric bounds checker.
     pub fn new() -> Self {
         Self {

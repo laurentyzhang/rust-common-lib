@@ -2,8 +2,8 @@
 
 use super::SetDelta;
 use crate::collections::delta_set::DeltaSet;
+use crate::crdt;
 use crate::crdt::crdt::Crdt;
-use crate::crdt::state::CrdtError;
 use std::cmp::Ordering;
 use std::hash::Hash;
 
@@ -32,7 +32,7 @@ impl<T> Set<T>
 where
     T: Eq + Hash,
 {
-    pub fn new() -> Result<Self, CrdtError> {
+    pub fn new() -> Result<Self, crdt::Error> {
         Ok(Self::default())
     }
 
@@ -97,7 +97,7 @@ impl<T> Crdt<DeltaSet<T>, SetDelta<T>> for Set<T>
 where
     T: Clone + std::fmt::Debug + Eq + Hash + Ord,
 {
-    type Error = CrdtError;
+    type Error = crdt::Error;
 
     fn value(&self) -> Option<&DeltaSet<T>> {
         Some(&self.entries)
@@ -111,7 +111,7 @@ where
     /// returning whether anything changed. A call that changes nothing does not create a delta.
     /// Adding a committed entry only cancels its pending removal; only new entries are staged for addition.
     /// Removing a pending addition leaves a hole; only committed entries are staged for removal.
-    fn add_delta(&mut self, delta: &SetDelta<T>) -> Result<bool, CrdtError> {
+    fn add_delta(&mut self, delta: &SetDelta<T>) -> Result<bool, crdt::Error> {
         let had_delta = self.delta.is_some();
         let pending = self.delta.get_or_insert_default();
         let mut changed = false;

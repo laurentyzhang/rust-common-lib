@@ -3,7 +3,6 @@ use crate::crdt::{
     self, Scalar,
     state::{CrdtValue, DeltaOp, Status},
 };
-use crate::store::SlotStore;
 use crate::execution::{
     ApiAddress, ArcologyEvmFactory, ArcologyTx, CallInput, CallOutput, CallRouter, CallScheme,
     EvmStateCommitter, ExitStatus, JobResult, Recorder, StateDb, key::Key, scalar,
@@ -15,6 +14,7 @@ use crate::planner::{
     meta::MetaFieldId as Property,
     scheduler::{ID, Job},
 };
+use crate::store::SlotStore;
 use crate::store::traits::Committer;
 use alloy_evm::{
     Evm, EvmEnv, EvmFactory, EvmInternals,
@@ -103,7 +103,11 @@ fn invoke_delta(
     }
 }
 
-fn stored_values(journal: &mut Journal<EmptyDB>, owner: Address, keys: scalar::Indexer) -> [U256; 5] {
+fn stored_values(
+    journal: &mut Journal<EmptyDB>,
+    owner: Address,
+    keys: scalar::Indexer,
+) -> [U256; 5] {
     [
         keys.min,
         keys.max,
@@ -131,10 +135,15 @@ fn scalar_handler_recognizes_slots_through_the_trait() {
             assert!(handler.is_valid_slot(slot));
         }
         for field in 5..=u8::MAX {
-            assert!(!handler.is_valid_slot(scalar::KeyCodec::encode(Namespace::U256, field, handle)));
+            assert!(!handler.is_valid_slot(scalar::KeyCodec::encode(
+                Namespace::U256,
+                field,
+                handle
+            )));
         }
         for api in ApiAddress::iter().filter(|api| *api != ApiAddress::U256) {
-            let mut bytes = scalar::KeyCodec::encode(Namespace::U256, 0, handle).to_be_bytes::<32>();
+            let mut bytes =
+                scalar::KeyCodec::encode(Namespace::U256, 0, handle).to_be_bytes::<32>();
             bytes[5] = api as u8;
             assert!(!handler.is_valid_slot(U256::from_be_bytes(bytes)));
         }
@@ -608,8 +617,7 @@ fn scalar_store_and_load_round_trip() {
         keys.store(&mut internals, owner, &state, &mut Recorder::new(0))
             .unwrap();
         assert_eq!(
-            keys.load::<U256, _>(&mut internals, owner)
-                .unwrap(),
+            keys.load::<U256, _>(&mut internals, owner).unwrap(),
             (state, keys)
         );
     }
@@ -683,8 +691,7 @@ fn scalar_store_and_load_preserve_full_width_pending_deltas() {
         keys.store(&mut internals, owner, &state, &mut Recorder::new(0))
             .unwrap();
         assert_eq!(
-            keys.load::<U256, _>(&mut internals, owner)
-                .unwrap(),
+            keys.load::<U256, _>(&mut internals, owner).unwrap(),
             (state, keys)
         );
         let expected = match delta {
@@ -2045,7 +2052,7 @@ fn constructor_configuration_persists_and_drives_scheduling() {
     accepted.stage(vec![id]).unwrap();
     accepted.flush().unwrap();
     let db = StateDb::new(accepted.into_inner());
-    let mut planner = Planner::<_, u64>::new(db, Default::default());
+    let mut planner = Planner::new(db, Default::default());
     for (gas, expected) in [(123_456, true), (0, false)] {
         planner.db.write(host, slot, U256::from(gas)).unwrap();
         let scheduled = planner

@@ -16,8 +16,8 @@ Each sequence records its own additions and removals during execution. Generatio
 ## Contract interface
 
 Each element is a `U256`. A contract uses a 32-byte key to select which set an `ISet` call
-operates on. The interface provides `insert`, `remove`, `contains`, `length`, `first`, and
-`next`.
+operates on. The interface provides `insert`, `remove`, `contains`, `length` and `at`, which
+reads the element at a position.
 
 Reinserting a removed element puts it at the end, with one exception. If a sequence removes
 and then reinserts an element that was already in the set when the sequence began,
@@ -107,7 +107,6 @@ Every commit rebuilds it without holes; the cache holds nothing else.
 | 0  | `Length`   | zeros     | number of live elements                   |
 | 9  | `Index`    | index     | elements in order                         |
 | 10 | `Position` | hash      | position + 1 in `Index`                   |
-| 11 | `Holes`    | index     | unused: commits leave no holes            |
 | 12 | `Indexed`  | zeros     | 1 once the set is expanded                |
 
 Set `{1, 3, 4}` right after `expand`:
@@ -138,8 +137,7 @@ The same set once a commit removes 3 and adds 5:
 
 | Read      | How                         | Example     |
 |-----------|-----------------------------|-------------|
-| walk      | index order                 | 1, 4, 5     |
-| next(x)   | continue from `Position[x]` | next(4) = 5 |
+| at(i)     | `Index #i`                  | at(1) = 4   |
 | member(x) | `Position[x]` is non-zero   | 4 yes, 3 no |
 | length    | `Length`                    | 3           |
 
@@ -170,20 +168,21 @@ as pending changes on top of it:
 | 4 | `Added`           | hash      | position + 1 in `DeltaAdded`                |
 | 5 | `Removed`         | hash      | 1 if x is pending removal                   |
 | 6 | `DeltaAdded`      | index     | added elements, zero when cancelled         |
-| 7 | `PendingRemovals` | index     | removed elements, ascending                 |
+| 7 | `PendingRemovals` | index     | removed elements, by index position         |
 | 8 | `DeltaCancelled`  | index     | bitmap of cancelled additions, 256 per word |
 
 | Call                                 | Pending change                                                             |
 |--------------------------------------|----------------------------------------------------------------------------|
 | insert a new element                 | append to `DeltaAdded`; `Added[x]` = its position + 1                      |
 | remove a pending addition            | zero its `DeltaAdded` word, set its `DeltaCancelled` bit, clear `Added[x]` |
-| remove an element already in the set | add to `PendingRemovals` (ascending); `Removed[x] = 1`                     |
+| remove an element already in the set | add to `PendingRemovals` (by position); `Removed[x] = 1`                   |
 | re-insert a pending removal          | take it out of `PendingRemovals`; clear `Removed[x]`                       |
 
 Reads combine the indexed format with the pending changes:
 
 - **member(x):** pending added, or indexed without a pending removal.
-- **walk:** the index (skipping pending removals), then the pending additions.
+- **at(i):** the index less the pending removals, found by a binary search over their
+  positions, then the uncancelled pending additions.
 - **length:** `Length` + entries in `DeltaAdded` − cancelled entries − entries in `PendingRemovals`.
 
 The pending changes accumulate across the jobs, sequences and generations of one block.
@@ -198,7 +197,7 @@ independent, so the merge is a plain union:
 
 1. The base's additions stay, less the cancelled ones; the new uncancelled additions follow in
    (block, generation, sequence, job) order, each element once.
-2. The base's removals stay, less the restored ones; the new removals join, ascending.
+2. The base's removals stay, less the restored ones; the new removals join, by index position.
 
 So a later generation that re-inserts a committed element pending removal restores it at its
 original position.

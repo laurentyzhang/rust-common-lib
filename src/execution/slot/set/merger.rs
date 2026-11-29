@@ -1,6 +1,8 @@
 //! Merges Set slots: accepted states' pending changes into the shared pending changes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::common::codec;
+use crate::store;
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 
 use alloy_evm::revm::state::EvmStorage;
@@ -8,11 +10,9 @@ use alloy_primitives::map::{HashMap, HashSet};
 use alloy_primitives::{Address, U256};
 
 use super::{KeyCodec, Property};
-use crate::common::codec::CodecError;
-use crate::store::SlotStore;
 use crate::execution::slot::{ApplyDelta, database};
 use crate::execution::workload::ID;
-use crate::store::StoreError;
+use crate::store::SlotStore;
 
 /// Merges Sets by union; conflict detection leaves only independent deltas over one base.
 pub struct Applier;
@@ -37,7 +37,7 @@ impl ApplyDelta for Applier {
     /// Keeps the state's own changes over its base, read from the flags it changed: an `Added`
     /// position set is an addition and one cleared a cancelled base addition; a `Removed` flag set
     /// is a removal and one cleared a restored base removal.
-    fn merge_delta_from(delta: &mut Delta, id: ID, slots: &EvmStorage) -> Result<(), CodecError> {
+    fn merge_delta_from(delta: &mut Delta, id: ID, slots: &EvmStorage) -> Result<(), codec::Error> {
         // A log word before and after the state; a word the state didn't write reads as zero.
         let word = |key: U256| {
             slots.get(&key).map_or((U256::ZERO, U256::ZERO), |slot| {
@@ -69,26 +69,28 @@ impl ApplyDelta for Applier {
                         delta.cancelled.insert(key);
                     }
                     if !after.is_zero() {
-                        let at = u64::try_from(after).map_err(|_| CodecError::Invalid)?;
-                        added.entry(set).or_default().insert(after, word(log.key(at)?).1);
+                        let at = u64::try_from(after).map_err(|_| codec::Error::Invalid)?;
+                        added
+                            .entry(set)
+                            .or_default()
+                            .insert(after, word(log.key(at)?).1);
                     }
                 }
                 Property::Removed if after.is_zero() => {
                     delta.restored.insert(key);
                 }
                 Property::Removed => {
-                    let element = *named.get(&key).ok_or(CodecError::Invalid)?;
+                    let element = *named.get(&key).ok_or(codec::Error::Invalid)?;
                     delta.removals.entry(set).or_default().insert(element);
                 }
                 _ => {}
             }
         }
         for (set, added) in added {
-            delta
-                .additions
-                .entry(set)
-                .or_default()
-                .insert((id.block, id.generation, id.sequence, id.job), added.into_values().collect());
+            delta.additions.entry(set).or_default().insert(
+                (id.block, id.generation, id.sequence, id.job),
+                added.into_values().collect(),
+            );
         }
         Ok(())
     }
@@ -96,7 +98,11 @@ impl ApplyDelta for Applier {
     /// Writes the delta into the pending changes, which keep growing until the persistent store
     /// applies them: the base's additions and removals stay, less the cancelled and restored ones,
     /// and the new ones join, each element once. The committed elements stay unchanged.
-    fn apply<S: SlotStore>(store: &mut S, owner: Address, mut delta: Delta) -> Result<(), StoreError>
+    fn apply<S: SlotStore>(
+        store: &mut S,
+        owner: Address,
+        mut delta: Delta,
+    ) -> Result<(), store::Error>
     where
         S::Error: Debug,
     {
@@ -122,7 +128,8 @@ impl ApplyDelta for Applier {
             ]
             .map(|property| KeyCodec::delta(property, set));
             let base: Vec<U256> = log.decode(|key| store.read(owner, key).map_err(database))?;
-            let bits: Vec<U256> = cancelled.decode(|key| store.read(owner, key).map_err(database))?;
+            let bits: Vec<U256> =
+                cancelled.decode(|key| store.read(owner, key).map_err(database))?;
             let base_removals: Vec<U256> =
                 removals.decode(|key| store.read(owner, key).map_err(database))?;
 
@@ -134,9 +141,11 @@ impl ApplyDelta for Applier {
                 .enumerate()
                 .filter(|&(at, &element)| {
                     !bits.get(at / 256).is_some_and(|bits| bits.bit(at % 256))
-                        && !delta
-                            .cancelled
-                            .contains(&KeyCodec::element(Property::Added, set, element))
+                        && !delta.cancelled.contains(&KeyCodec::element(
+                            Property::Added,
+                            set,
+                            element,
+                        ))
                 })
                 .map(|(_, &element)| element)
                 .chain(
@@ -149,8 +158,10 @@ impl ApplyDelta for Applier {
                 )
                 .filter(|&element| seen.insert(element))
                 .collect();
+            // The removals stay ordered by index position.
             let new_removals = delta.removals.remove(&set).unwrap_or_default();
-            let removed: Vec<U256> = base_removals
+            let mut removed = Vec::new();
+            for element in base_removals
                 .iter()
                 .copied()
                 .filter(|&element| {
@@ -159,9 +170,13 @@ impl ApplyDelta for Applier {
                         .contains(&KeyCodec::element(Property::Removed, set, element))
                 })
                 .chain(new_removals.iter().copied())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
+            {
+                let position = KeyCodec::element(Property::Position, set, element);
+                removed.push((store.read(owner, position).map_err(database)?, element));
+            }
+            removed.sort_unstable();
+            removed.dedup();
+            let removed: Vec<U256> = removed.into_iter().map(|(_, element)| element).collect();
 
             // Cancelled and restored flags clear; a re-added element's flag is set again below.
             for &key in delta.cancelled.iter().chain(&delta.restored) {
@@ -178,7 +193,11 @@ impl ApplyDelta for Applier {
             }
             // Each log is rewritten from its first changed word; words past its new end clear.
             for (log, old, new) in [(&log, &base, &added), (&removals, &base_removals, &removed)] {
-                let at = old.iter().zip(new).take_while(|(old, new)| old == new).count();
+                let at = old
+                    .iter()
+                    .zip(new)
+                    .take_while(|(old, new)| old == new)
+                    .count();
                 log.encode_at::<_, _, U256, _>(new, at, |key, word| {
                     store.write(owner, key, word).map_err(database)
                 })?;
@@ -188,7 +207,11 @@ impl ApplyDelta for Applier {
                         .map_err(database)?;
                 }
             }
-            let at = base.iter().zip(&added).take_while(|(old, new)| old == new).count();
+            let at = base
+                .iter()
+                .zip(&added)
+                .take_while(|(old, new)| old == new)
+                .count();
             for (position, &element) in added.iter().enumerate().skip(at) {
                 let flag = KeyCodec::element(Property::Added, set, element);
                 store

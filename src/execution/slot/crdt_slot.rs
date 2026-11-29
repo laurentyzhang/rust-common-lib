@@ -1,5 +1,7 @@
 //! Routes the CRDT slots of EVM states to their namespaces' appliers.
 
+use crate::common::codec;
+use crate::store;
 use std::fmt::Debug;
 
 use alloy_evm::revm::DatabaseRef;
@@ -8,12 +10,10 @@ use alloy_primitives::map::HashMap;
 use alloy_primitives::{Address, U256};
 
 use super::{ApplyDelta, FormatConverter, scalar, set};
-use crate::common::codec::CodecError;
 use crate::execution::StateDb;
-use crate::store::SlotStore;
 use crate::execution::evm::state::store::OverlayWrite;
 use crate::execution::workload::ID;
-use crate::store::StoreError;
+use crate::store::SlotStore;
 
 /// CRDT changes of accepted states, per owner and namespace, waiting to be applied once.
 #[derive(Debug, Default)]
@@ -29,7 +29,7 @@ impl CrdtSlot {
         &mut self,
         id: ID,
         mut incoming: EvmState,
-    ) -> Result<EvmState, CodecError> {
+    ) -> Result<EvmState, codec::Error> {
         for (owner, slots) in
             Self::take_if(&mut incoming, |key| set::KeyCodec::decode(key).is_some())
         {
@@ -48,7 +48,7 @@ impl CrdtSlot {
     pub(crate) fn apply<DB: DatabaseRef + Sync, Store: OverlayWrite>(
         &mut self,
         db: &mut StateDb<DB, Store>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), store::Error> {
         crate::execution::evm::state::apply_crdt(db, self)
     }
 
@@ -73,7 +73,7 @@ impl CrdtSlot {
         owner: Address,
         sets: Option<set::Delta>,
         scalars: Option<scalar::Delta>,
-    ) -> Result<(), StoreError>
+    ) -> Result<(), store::Error>
     where
         S::Error: Debug,
     {
@@ -94,7 +94,7 @@ impl CrdtSlot {
         owner: Address,
         sets: Option<set::Delta>,
         scalars: Option<scalar::Delta>,
-    ) -> Result<EvmStorage, StoreError>
+    ) -> Result<EvmStorage, store::Error>
     where
         S::Error: Debug,
     {
@@ -115,7 +115,7 @@ impl CrdtSlot {
         owner: Address,
         sets: Option<set::Delta>,
         scalars: Option<scalar::Delta>,
-    ) -> Result<EvmStorage, StoreError>
+    ) -> Result<EvmStorage, store::Error>
     where
         S::Error: Debug,
     {
@@ -134,7 +134,7 @@ impl CrdtSlot {
     pub(crate) fn merge_and_apply<DB: DatabaseRef + Sync, Store: OverlayWrite>(
         db: &mut StateDb<DB, Store>,
         incoming: EvmState,
-    ) -> Result<EvmState, StoreError> {
+    ) -> Result<EvmState, store::Error> {
         let mut crdt = Self::default();
         let native = crdt.merge_delta_from(ID::default(), incoming)?;
         crdt.apply(db)?;

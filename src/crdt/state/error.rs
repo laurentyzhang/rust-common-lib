@@ -10,7 +10,7 @@ pub enum NumericError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CrdtError {
+pub enum Error {
     I256(NumericError),
     U256(NumericError),
     U64(NumericError),

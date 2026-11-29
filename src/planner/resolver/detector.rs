@@ -1,34 +1,32 @@
-use super::{
-    Checker, CommitDecision, CommitVerdict, Diagnostic, Reason,
-    checkers::{access::AccessChecker, gas_limit::GasLimitChecker, sum::SumChecker},
-    selection,
-};
+use super::{Checker, CommitDecision, CommitVerdict, Diagnostic, Reason, selection};
 use crate::crdt::state::{
     Tracked,
     status::Status,
     value::{CrdtValue, ValueSnapshots},
 };
 use crate::execution::output::ExecutionOutput;
+use crate::planner::resolver::checkers;
 use crate::planner::scheduler::{ID, ScheduleKey};
+use crate::store::key::Key;
 use alloy_primitives::{I256, U256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Coordinates gas-limit, access, and numeric checks and combines their results.
-pub struct ConflictDetector<K> {
-    gas_limit_checker: GasLimitChecker,
-    access_checker: AccessChecker<K>,
-    i256_checker: SumChecker<K, I256>,
-    u256_checker: SumChecker<K, U256>,
+pub struct ConflictDetector {
+    gas_limit_checker: checkers::GasLimit,
+    access_checker: checkers::Access,
+    i256_checker: checkers::Sum<Key, I256>,
+    u256_checker: checkers::Sum<Key, U256>,
     gas_lookup: BTreeMap<ScheduleKey, u64>,
 }
 
-impl<K> ConflictDetector<K> {
+impl ConflictDetector {
     pub fn new() -> Self {
         Self {
-            gas_limit_checker: GasLimitChecker::new(u64::MAX),
-            access_checker: AccessChecker::new(),
-            i256_checker: SumChecker::new(),
-            u256_checker: SumChecker::new(),
+            gas_limit_checker: checkers::GasLimit::new(u64::MAX),
+            access_checker: checkers::Access::new(),
+            i256_checker: checkers::Sum::new(),
+            u256_checker: checkers::Sum::new(),
             gas_lookup: BTreeMap::new(),
         }
     }
@@ -56,8 +54,8 @@ impl<K> ConflictDetector<K> {
     }
 }
 
-impl<K: Clone + Ord + std::hash::Hash + Send + Sync> Checker<K> for ConflictDetector<K> {
-    fn import(&mut self, executed_jobs: Vec<ExecutionOutput<K, Tracked<Status, Status>>>) {
+impl Checker<Key> for ConflictDetector {
+    fn import(&mut self, executed_jobs: Vec<ExecutionOutput<Key, Tracked<Status, Status>>>) {
         self.gas_limit_checker.import(&executed_jobs);
         let mut i256_records = Vec::new();
         let mut u256_records = Vec::new();
@@ -87,10 +85,10 @@ impl<K: Clone + Ord + std::hash::Hash + Send + Sync> Checker<K> for ConflictDete
 
     /// Consumes the batch and returns job verdicts with conflict diagnostics.
     /// Accepts a single sequence directly; otherwise checks gas and conflicts.
-    fn check(&mut self) -> Vec<CommitVerdict<K>> {
+    fn check(&mut self) -> Vec<CommitVerdict<Key>> {
         let sequences = self.accumulate();
 
-        let mut diagnostics = self.gas_limit_checker.check::<K>();
+        let mut diagnostics = self.gas_limit_checker.check::<Key>();
         let dropped: BTreeSet<_> = diagnostics.iter().map(|diagnostic| diagnostic.id).collect();
 
         // Check general accesses and signed/unsigned numeric bounds concurrently.

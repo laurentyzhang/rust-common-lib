@@ -3,12 +3,12 @@ use alloy_primitives::{I256, U256};
 use crate::crdt::Type;
 
 /// Encodes a CRDT scalar value as one ABI storage word.
-pub trait AbiCodec: Type {
+pub trait Codec: Type {
     fn to_word(self) -> U256;
     fn from_word(word: U256) -> Option<Self>;
 }
 
-impl AbiCodec for U256 {
+impl Codec for U256 {
     fn to_word(self) -> U256 {
         self
     }
@@ -18,7 +18,7 @@ impl AbiCodec for U256 {
     }
 }
 
-impl AbiCodec for I256 {
+impl Codec for I256 {
     fn to_word(self) -> U256 {
         self.into_raw()
     }

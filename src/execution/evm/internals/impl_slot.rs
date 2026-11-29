@@ -1,8 +1,8 @@
 use alloy_evm::EvmInternals;
 use alloy_primitives::{Address, U256};
 
-use crate::store::SlotStore;
 use crate::execution::CallHookError;
+use crate::store::SlotStore;
 
 /// Reads and writes slots through the current EVM journal.
 impl SlotStore for EvmInternals<'_> {

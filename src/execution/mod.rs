@@ -4,11 +4,12 @@ pub mod executor;
 mod hooks;
 mod op;
 pub mod output;
+pub mod runner;
 mod slot;
 mod tracking;
 pub mod workload;
-pub use error::{AccountDecodeError, CallHookError, PrecompileCollisionError, RegisterHookError};
 pub use crate::store::key;
+pub use error::{AccountDecodeError, CallHookError, PrecompileCollisionError, RegisterHookError};
 pub use evm::{EvmStateCommitter, StateDb};
 pub use executor::ArcologyParaBlockExecutor;
 pub use hooks::{
@@ -19,6 +20,7 @@ pub use hooks::{
 #[doc(hidden)]
 pub use op::backend;
 pub use op::{ArcologyBlockExecutorFactory, ArcologyEvm, ArcologyEvmFactory, ArcologyTx};
-pub use slot::{Codec, CrdtSlot, FormatConverter, ApplyDelta, scalar, set};
+pub use runner::SyncBlockRunner;
+pub use slot::{ApplyDelta, Codec, CrdtSlot, FormatConverter, scalar, set};
 pub use tracking::{Recorder, RecorderOutput, recorder};
 pub use workload::{Block, HaltReason, JobResult, ParaBlockConfig, ReceiptStatus};

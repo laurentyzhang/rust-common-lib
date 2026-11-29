@@ -4,12 +4,12 @@ use crate::planner::scheduler::ScheduleKey;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
-pub struct GasLimitChecker {
+pub struct GasLimit {
     pub gas_limit: u64,
     entries: BTreeMap<(Reverse<u64>, ScheduleKey), u64>,
 }
 
-impl GasLimitChecker {
+impl GasLimit {
     pub fn new(gas_limit: u64) -> Self {
         Self {
             gas_limit,

@@ -4,7 +4,7 @@ use alloy_evm::revm::{
 };
 use alloy_primitives::{Address, U256};
 use rayon::prelude::*;
-use rust_common_lib::execution::evm::{StateDb, storage::AccountStorage};
+use rust_common_lib::execution::evm::StateDb;
 use std::{
     hint::black_box,
     time::{Duration, Instant},
@@ -92,7 +92,7 @@ fn merge_vector(base: EvmState, incoming: EvmState) -> EvmState {
     let mut state = StateDb::new(base);
     state.commit(incoming);
     assert!(state.commit_error().is_none(), "{:?}", state.commit_error());
-    state.into_evm_state()
+    state.into_inner()
 }
 
 // Measures a retain-based parallel merge that keeps the overlay's storage slots.

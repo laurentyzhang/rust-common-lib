@@ -10,12 +10,11 @@ use alloy_evm::revm::{context_interface::Transaction, state::EvmState};
 
 use super::{
     ArcologyEvmFactory, ParaBlockConfig,
-    key::Key,
     op::backend::PostExecEvmFactoryAdapter,
     workload::{ID, Job, JobResult, ReceiptStatus},
 };
 use crate::planner::Planner;
-use crate::store::cache::PersistentStore;
+use crate::store::persistent::PersistentStore;
 
 /// Stateless processor that prepares block workloads and finalizes transaction outcomes.
 #[derive(Clone, Copy, Debug, Default)]
@@ -62,7 +61,7 @@ impl ArcologyParaBlockExecutor {
         pool: &ThreadPool,
         set_cumulative: &impl Fn(&mut F::Receipt, u64),
         cache: &PersistentStore<'_>,
-        planner: &mut Planner<PDB, Key>,
+        planner: &mut Planner<PDB>,
         transactions: impl IntoIterator<Item = (TxEnv, R)>,
     ) -> Result<
         (

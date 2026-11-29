@@ -1,6 +1,7 @@
+use crate::planner::scheduler;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::config::{Scheduler, SchedulerConfig};
+use super::config::Scheduler;
 use super::draft::DraftPlan;
 use super::job_resolver::JobResolver;
 use super::sender_batcher::SenderBatcher;
@@ -13,19 +14,19 @@ use crate::execution::workload::{Generation, Job};
 /// resolves a consistent policy snapshot and finalizes nonce setup only after
 /// all changes to the plan's layout are complete.
 #[derive(Default)]
-pub struct GreedyScheduler {
+pub struct Greedy {
     profiles: BTreeMap<u64, CalleeProfile>,
-    config: SchedulerConfig,
+    config: scheduler::Config,
 }
 
-impl GreedyScheduler {
+impl Greedy {
     /// Creates a scheduler with default planning options and no callee profiles.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Creates a scheduler with the supplied planning options and no callee profiles.
-    pub fn with_config(config: SchedulerConfig) -> Self {
+    pub fn with_config(config: scheduler::Config) -> Self {
         Self {
             config,
             ..Self::default()
@@ -33,7 +34,7 @@ impl GreedyScheduler {
     }
 
     /// Returns the active planning configuration.
-    pub fn config(&self) -> &SchedulerConfig {
+    pub fn config(&self) -> &scheduler::Config {
         &self.config
     }
 
@@ -59,7 +60,7 @@ impl GreedyScheduler {
     }
 }
 
-impl<Tx> Scheduler<Tx> for GreedyScheduler {
+impl<Tx> Scheduler<Tx> for Greedy {
     /// Builds and compacts an execution plan using the current callee profiles.
     /// Orders each sender's jobs by nonce, then ID, and applies the configured
     /// deferral rules. Finalizes each sequence's nonce offsets after compaction.

@@ -1,10 +1,11 @@
+use crate::common::codec;
 use std::collections::HashMap;
 
 use alloy_evm::revm::state::{EvmState, EvmStorageSlot};
 use alloy_primitives::{Address, U256};
 
 use super::Codec;
-use crate::common::codec::{CodecError, Decodable, Encodable};
+use crate::common::codec::{Decodable, Encodable};
 use crate::common::width::Width;
 
 /// Variable-length test value.
@@ -20,7 +21,7 @@ impl Encodable for Blob {
 
 impl Decodable for Blob {
     /// Accepts any bytes.
-    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+    fn decode(bytes: &[u8]) -> Result<Self, codec::Error> {
         Ok(Self(bytes.to_vec()))
     }
 }
@@ -31,8 +32,8 @@ struct Word4([u8; 4]);
 
 impl Decodable for Word4 {
     /// Decodes exactly 4 bytes.
-    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        Ok(Self(bytes.try_into().map_err(|_| CodecError::Invalid)?))
+    fn decode(bytes: &[u8]) -> Result<Self, codec::Error> {
+        Ok(Self(bytes.try_into().map_err(|_| codec::Error::Invalid)?))
     }
 }
 
@@ -40,28 +41,28 @@ impl Decodable for Word4 {
 #[derive(Debug, PartialEq)]
 enum StoreError {
     Unavailable,
-    Codec(CodecError),
+    Codec(codec::Error),
 }
 
-impl From<CodecError> for StoreError {
+impl From<codec::Error> for StoreError {
     /// Wraps a codec failure.
-    fn from(error: CodecError) -> Self {
+    fn from(error: codec::Error) -> Self {
         Self::Codec(error)
     }
 }
 
 /// Encodes `value` into a map-backed store.
-fn store(codec: &Codec, value: &Blob) -> Result<HashMap<U256, U256>, CodecError> {
+fn store(codec: &Codec, value: &Blob) -> Result<HashMap<U256, U256>, codec::Error> {
     let mut slots = HashMap::new();
     codec.encode(value, |key, word| {
         slots.insert(key, word);
-        Ok::<_, CodecError>(())
+        Ok::<_, codec::Error>(())
     })?;
     Ok(slots)
 }
 
 /// Decodes a `T` from a map-backed store; missing slots read as zero.
-fn load<T: Decodable>(codec: &Codec, slots: &HashMap<U256, U256>) -> Result<T, CodecError> {
+fn load<T: Decodable>(codec: &Codec, slots: &HashMap<U256, U256>) -> Result<T, codec::Error> {
     codec.decode(|key| Ok(slots.get(&key).copied().unwrap_or_default()))
 }
 
@@ -70,7 +71,11 @@ fn round_trips_across_chunk_boundaries() {
     let codec = Codec::new(vec![0xAA; 8], vec![]);
     for len in [0usize, 1, 31, 32, 33, 100] {
         // Trailing zeros must survive, so the stored length is what bounds the data.
-        let value = Blob((0..len).map(|i| if i + 1 == len { 0 } else { i as u8 + 1 }).collect());
+        let value = Blob(
+            (0..len)
+                .map(|i| if i + 1 == len { 0 } else { i as u8 + 1 })
+                .collect(),
+        );
         let slots = store(&codec, &value).unwrap();
 
         assert_eq!(slots.len(), 1 + len.div_ceil(32), "len {len}");
@@ -103,7 +108,7 @@ fn keys_carry_prefix_and_index_with_length_first() {
 fn rejects_keys_that_overflow() {
     assert_eq!(
         store(&Codec::new(vec![0; 32], vec![]), &Blob(vec![])),
-        Err(CodecError::KeyOverflow)
+        Err(codec::Error::KeyOverflow)
     );
 
     // A 1-byte index holds indexes 0..=255: length plus 255 chunks.
@@ -111,7 +116,7 @@ fn rejects_keys_that_overflow() {
     assert!(store(&codec, &Blob(vec![1; 255 * 32])).is_ok());
     assert_eq!(
         store(&codec, &Blob(vec![1; 256 * 32])),
-        Err(CodecError::KeyOverflow)
+        Err(codec::Error::KeyOverflow)
     );
 }
 
@@ -121,14 +126,14 @@ fn rejects_invalid_stored_data() {
 
     // Bytes that the target type can't decode.
     let slots = store(&codec, &Blob(vec![1; 5])).unwrap();
-    assert_eq!(load::<Word4>(&codec, &slots), Err(CodecError::Invalid));
+    assert_eq!(load::<Word4>(&codec, &slots), Err(codec::Error::Invalid));
     let slots = store(&codec, &Blob(vec![1, 2, 3, 4])).unwrap();
     assert_eq!(load::<Word4>(&codec, &slots), Ok(Word4([1, 2, 3, 4])));
 
     // A length word too large for usize.
     let length_key = *store(&codec, &Blob(vec![])).unwrap().keys().next().unwrap();
     let slots = HashMap::from([(length_key, U256::MAX)]);
-    assert_eq!(load::<Blob>(&codec, &slots), Err(CodecError::Invalid));
+    assert_eq!(load::<Blob>(&codec, &slots), Err(codec::Error::Invalid));
 }
 
 #[test]
@@ -142,8 +147,9 @@ fn storage_errors_pass_through_unchanged() {
     assert_eq!(read, Err(StoreError::Unavailable));
 
     // Codec failures still reach the caller through its own error type.
-    let overflow = Codec::new(vec![0; 32], vec![]).decode::<Blob, _>(|_| Ok::<_, StoreError>(U256::ZERO));
-    assert_eq!(overflow, Err(StoreError::Codec(CodecError::KeyOverflow)));
+    let overflow =
+        Codec::new(vec![0; 32], vec![]).decode::<Blob, _>(|_| Ok::<_, StoreError>(U256::ZERO));
+    assert_eq!(overflow, Err(StoreError::Codec(codec::Error::KeyOverflow)));
 }
 
 #[test]
@@ -157,10 +163,10 @@ fn suffix_follows_index_and_narrows_it() {
 
     // The index has 4 bytes, so indexes from 2^32 overflow.
     assert!(codec.key(u64::from(u32::MAX)).is_ok());
-    assert_eq!(codec.key(1 << 32), Err(CodecError::KeyOverflow));
+    assert_eq!(codec.key(1 << 32), Err(codec::Error::KeyOverflow));
     assert_eq!(
         Codec::new(vec![0; 16], vec![0; 16]).key(0),
-        Err(CodecError::KeyOverflow)
+        Err(codec::Error::KeyOverflow)
     );
 }
 
@@ -170,7 +176,7 @@ fn encode_at_writes_length_and_chunks_from_element_onward() {
     let peers: Vec<u64> = (1..=9).collect();
     let mut written = Vec::new();
     codec
-        .encode_at::<_, _, u64, CodecError>(&peers, 5, |key, _| {
+        .encode_at::<_, _, u64, codec::Error>(&peers, 5, |key, _| {
             written.push(key);
             Ok(())
         })
@@ -189,7 +195,7 @@ fn decode_at_reads_one_element_including_across_chunks() {
     codec
         .encode(&peers, |key, word| {
             slots.insert(key, word);
-            Ok::<_, CodecError>(())
+            Ok::<_, codec::Error>(())
         })
         .unwrap();
     assert_eq!(load::<Vec<u64>>(&codec, &slots).unwrap(), peers);
@@ -197,7 +203,7 @@ fn decode_at_reads_one_element_including_across_chunks() {
     // Element 1 lives in chunk 0 only: length plus one chunk are read.
     let mut reads = Vec::new();
     let peer = codec
-        .decode_at::<_, u64, CodecError>(1, |key| {
+        .decode_at::<_, u64, codec::Error>(1, |key| {
             reads.push(key);
             Ok(slots[&key])
         })
@@ -211,18 +217,18 @@ fn decode_at_reads_one_element_including_across_chunks() {
     codec
         .encode(&blobs, |key, word| {
             slots.insert(key, word);
-            Ok::<_, CodecError>(())
+            Ok::<_, codec::Error>(())
         })
         .unwrap();
     assert_eq!(
-        codec.decode_at::<_, Bytes20, CodecError>(1, |key| Ok(slots[&key])),
+        codec.decode_at::<_, Bytes20, codec::Error>(1, |key| Ok(slots[&key])),
         Ok(Bytes20([2; 20]))
     );
 
     // Past the stored length is invalid.
     assert_eq!(
-        codec.decode_at::<_, Bytes20, CodecError>(2, |key| Ok(slots[&key])),
-        Err(CodecError::Invalid)
+        codec.decode_at::<_, Bytes20, codec::Error>(2, |key| Ok(slots[&key])),
+        Err(codec::Error::Invalid)
     );
 }
 
@@ -239,8 +245,8 @@ impl Encodable for Bytes20 {
 
 impl Decodable for Bytes20 {
     /// Decodes exactly 20 bytes.
-    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        Ok(Self(bytes.try_into().map_err(|_| CodecError::Invalid)?))
+    fn decode(bytes: &[u8]) -> Result<Self, codec::Error> {
+        Ok(Self(bytes.try_into().map_err(|_| codec::Error::Invalid)?))
     }
 }
 
@@ -252,15 +258,20 @@ fn write_state(
     owner: Address,
     key: U256,
     word: U256,
-) -> Result<(), CodecError> {
+) -> Result<(), codec::Error> {
     let storage = &mut state.entry(owner).or_default().storage;
-    let original = storage.get(&key).map_or(U256::ZERO, |slot| slot.original_value());
-    storage.insert(key, EvmStorageSlot::new_changed(original, word, Default::default()));
+    let original = storage
+        .get(&key)
+        .map_or(U256::ZERO, |slot| slot.original_value());
+    storage.insert(
+        key,
+        EvmStorageSlot::new_changed(original, word, Default::default()),
+    );
     Ok(())
 }
 
 /// Reads `owner`'s slot `key` from `state`; missing accounts and slots read as zero.
-fn read_state(state: &EvmState, owner: Address, key: U256) -> Result<U256, CodecError> {
+fn read_state(state: &EvmState, owner: Address, key: U256) -> Result<U256, codec::Error> {
     Ok(state
         .get(&owner)
         .and_then(|account| account.storage.get(&key))
@@ -277,10 +288,14 @@ fn round_trips_through_evm_state() {
 
     let mut state = EvmState::default();
     peers_codec
-        .encode(&peers, |key, word| write_state(&mut state, owner, key, word))
+        .encode(&peers, |key, word| {
+            write_state(&mut state, owner, key, word)
+        })
         .unwrap();
     words_codec
-        .encode(&words, |key, word| write_state(&mut state, owner, key, word))
+        .encode(&words, |key, word| {
+            write_state(&mut state, owner, key, word)
+        })
         .unwrap();
 
     // Both values live in the owner's account only, under their own keys.
@@ -316,13 +331,16 @@ fn encode_at_and_decode_at_update_evm_state_in_place() {
     // Appending element 5 (value 6) rewrites the length and chunk 1 only; chunk 0 is untouched.
     let mut written = Vec::new();
     codec
-        .encode_at::<_, _, u64, CodecError>(&(1..=6).collect::<Vec<u64>>(), 5, |key, word| {
+        .encode_at::<_, _, u64, codec::Error>(&(1..=6).collect::<Vec<u64>>(), 5, |key, word| {
             written.push(key);
             write_state(&mut state, owner, key, word)
         })
         .unwrap();
     assert_eq!(written, [0, 2].map(|index| codec.key(index).unwrap()));
-    assert_eq!(read_state(&state, owner, codec.key(1).unwrap()), Ok(first_chunk));
+    assert_eq!(
+        read_state(&state, owner, codec.key(1).unwrap()),
+        Ok(first_chunk)
+    );
 
     // The length slot keeps its first-write original and shows the new byte length.
     let length = &state[&owner].storage[&codec.key(0).unwrap()];
@@ -339,6 +357,6 @@ fn encode_at_and_decode_at_update_evm_state_in_place() {
     );
     assert_eq!(
         codec.decode_at::<_, u64, _>(6, |key| read_state(&state, owner, key)),
-        Err(CodecError::Invalid)
+        Err(codec::Error::Invalid)
     );
 }

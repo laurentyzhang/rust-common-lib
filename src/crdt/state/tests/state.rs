@@ -1,4 +1,5 @@
 use super::*;
+use crate::crdt;
 use crate::crdt::Crdt;
 use crate::crdt::state::{DeltaOp, NumericError, value::CrdtValue};
 
@@ -51,7 +52,7 @@ macro_rules! unsigned_delta_tests {
                 let before = value.clone();
                 assert!(matches!(
                     value.add_delta(&CrdtDelta::$variant(DeltaOp::Sub(n(1)))),
-                    Err(CrdtError::$error(NumericError::Underflow(_)))
+                    Err(crdt::Error::$error(NumericError::Underflow(_)))
                 ));
                 assert!(value == before);
                 value
@@ -60,7 +61,7 @@ macro_rules! unsigned_delta_tests {
                 let before = value.clone();
                 assert!(matches!(
                     value.add_delta(&CrdtDelta::$variant(DeltaOp::Add(n(1)))),
-                    Err(CrdtError::$error(NumericError::Overflow(_)))
+                    Err(crdt::Error::$error(NumericError::Overflow(_)))
                 ));
                 assert!(value == before);
                 value.apply_delta();
@@ -70,7 +71,7 @@ macro_rules! unsigned_delta_tests {
                 let before = value.clone();
                 assert!(matches!(
                     value.add_delta(&CrdtDelta::$variant(DeltaOp::Sub(n(1)))),
-                    Err(CrdtError::$error(NumericError::Underflow(_)))
+                    Err(crdt::Error::$error(NumericError::Underflow(_)))
                 ));
                 assert!(value == before);
                 value
@@ -97,14 +98,14 @@ macro_rules! unsigned_delta_tests {
                 let before = value.clone();
                 assert!(matches!(
                     value.add_delta(&DeltaOp::Sub(n(1))),
-                    Err(CrdtError::$error(NumericError::BelowLowerLimit(_)))
+                    Err(crdt::Error::$error(NumericError::BelowLowerLimit(_)))
                 ));
                 assert!(value == before);
                 value.add_delta(&DeltaOp::Add(n(10))).unwrap();
                 let before = value.clone();
                 assert!(matches!(
                     value.add_delta(&DeltaOp::Add(n(1))),
-                    Err(CrdtError::$error(NumericError::AboveUpperLimit(_)))
+                    Err(crdt::Error::$error(NumericError::AboveUpperLimit(_)))
                 ));
                 assert!(value == before);
                 value.apply_delta();
@@ -135,13 +136,13 @@ fn numeric_deltas_reject_other_numeric_types() {
         i256_value.add_delta(&CrdtDelta::U256(
             DeltaOp::Sub(alloy_primitives::U256::ZERO,)
         )),
-        Err(CrdtError::TypeMismatch)
+        Err(crdt::Error::TypeMismatch)
     );
     assert_eq!(
         u256_value.add_delta(&CrdtDelta::I256(
             DeltaOp::Sub(alloy_primitives::U256::ZERO,)
         )),
-        Err(CrdtError::TypeMismatch)
+        Err(crdt::Error::TypeMismatch)
     );
 }
 
@@ -179,7 +180,7 @@ mod tracked {
         assert!(tracked.is_deleted());
         assert_eq!(
             tracked.set(value.clone()),
-            Err(crate::store::traits::StoreError::ValueCannotBeRecreated)
+            Err(crate::store::traits::Error::ValueCannotBeRecreated)
         );
     }
 
@@ -217,7 +218,7 @@ mod tracked {
 
         assert_eq!(
             tracked.set(Scalar::<alloy_primitives::U256>::default().into()),
-            Err(crate::store::traits::StoreError::ValueCannotBeRecreated)
+            Err(crate::store::traits::Error::ValueCannotBeRecreated)
         );
         assert!(!tracked.is_read_only());
     }
@@ -273,9 +274,9 @@ mod tracked_creation {
 }
 
 mod u256_set {
-    use crate::crdt::state::{CrdtDelta, CrdtError, value::CrdtValue};
+    use crate::crdt::state::{CrdtDelta, value::CrdtValue};
     use crate::crdt::types::collections::SetDelta;
-    use crate::crdt::{Crdt, Set};
+    use crate::crdt::{self, Crdt, Set};
     use alloy_primitives::U256;
     use std::borrow::Cow;
 
@@ -335,11 +336,11 @@ mod u256_set {
 
         assert_eq!(
             u256_set.add_delta(&CrdtDelta::U64Set(SetDelta::default())),
-            Err(CrdtError::TypeMismatch)
+            Err(crdt::Error::TypeMismatch)
         );
         assert_eq!(
             u64_set.add_delta(&delta(&[1], &[])),
-            Err(CrdtError::TypeMismatch)
+            Err(crdt::Error::TypeMismatch)
         );
     }
 

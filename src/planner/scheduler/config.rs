@@ -2,7 +2,7 @@ use crate::execution::workload::{Generation, Job};
 
 /// Options for the scheduler's planning passes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SchedulerConfig {
+pub struct Config {
     /// Enable is_deferred execution for callees whose profiles support it.
     pub deferral_enabled: bool,
     /// Maximum transaction count in a generation considered for compaction.
@@ -10,7 +10,7 @@ pub struct SchedulerConfig {
     pub merge_threshold: usize,
 }
 
-impl Default for SchedulerConfig {
+impl Default for Config {
     /// Enables deferral and sets the generation compaction threshold to 16 jobs.
     fn default() -> Self {
         Self {

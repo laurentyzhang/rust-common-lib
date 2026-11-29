@@ -3,16 +3,16 @@ use crate::execution::workload::{Generation, Job, JobSequence};
 
 /// Passes jobs through in one generation with each job in its own sequence.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct PassThroughScheduler;
+pub struct PassThrough;
 
-impl PassThroughScheduler {
+impl PassThrough {
     /// Creates a pass-through scheduler.
     pub fn new() -> Self {
         Self
     }
 }
 
-impl<Tx> Scheduler<Tx> for PassThroughScheduler {
+impl<Tx> Scheduler<Tx> for PassThrough {
     /// Places each job in its own sequence within one generation.
     fn schedule(&self, jobs: impl IntoIterator<Item = Job<Tx>>) -> Vec<Generation<Tx>> {
         let sequences = jobs

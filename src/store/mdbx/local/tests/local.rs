@@ -1,6 +1,11 @@
 use super::*;
-use crate::store::cache::{ByWeight, PersistentStore};
+use crate::store::persistent::{ByWeight, PersistentStore};
 use crate::store::traits::Committer;
+use alloy_evm::revm::{
+    primitives::KECCAK_EMPTY,
+    state::{AccountInfo, Bytecode},
+};
+use alloy_primitives::{Address, B256, U256};
 
 #[test]
 fn mdbx_state_serves_the_cache_with_sets_expanded() {
@@ -8,7 +13,7 @@ fn mdbx_state_serves_the_cache_with_sets_expanded() {
     use alloy_evm::revm::state::{Account, EvmStorageSlot};
 
     let directory = tempfile::tempdir().unwrap();
-    let mdbx = LocalMdbxStore::open(directory.path()).unwrap();
+    let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
     let owner = Address::repeat_byte(0x11);
     let set = [1u8; 6];
     let code = Bytecode::new_raw(vec![0x60, 0x00].into());
@@ -31,7 +36,7 @@ fn mdbx_state_serves_the_cache_with_sets_expanded() {
     let state = EvmState::from_iter([(owner, account)]);
     mdbx.write(&encode(&state).collect::<Vec<_>>()).unwrap();
 
-    let cache = PersistentStore::<8>::new(1 << 20, ByWeight, Default::default(), Some(&mdbx));
+    let cache = <PersistentStore>::new(1 << 20, 8, ByWeight, Default::default(), Some(&mdbx));
     let info = cache.basic_ref(owner).unwrap().unwrap();
     assert_eq!(
         (info.balance, info.nonce, info.code_hash),
@@ -58,9 +63,9 @@ fn mdbx_state_replaces_and_deletes_slots() {
     use alloy_evm::revm::state::{Account, EvmStorageSlot};
 
     let directory = tempfile::tempdir().unwrap();
-    let mdbx = LocalMdbxStore::open(directory.path()).unwrap();
+    let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
     let owner = Address::repeat_byte(0x22);
-    let mut committer = LocalMdbxCommitter::new(&mdbx, 1 << 20);
+    let mut committer = LocalMdbxCommitter::new(&mdbx, 1 << 20, 64);
     let mut batch = 0;
     let mut write = |key: u64, value: u64| {
         let mut account = Account::from(AccountInfo::default());
@@ -89,11 +94,12 @@ fn mdbx_state_replaces_and_deletes_slots() {
 fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
     use crate::execution::evm::state::{StateDb, StateOverlay};
     use crate::execution::set::{Indexer, KeyCodec, Property};
-    use crate::store::cache::PhysicalStoreCacheCommitter;
+    use crate::store::committer::PersistentStoreCommitter;
+    use crate::store::persistent::PhysicalStoreCacheCommitter;
     use alloy_evm::revm::state::{Account, EvmStorageSlot};
 
     let directory = tempfile::tempdir().unwrap();
-    let mdbx = LocalMdbxStore::open(directory.path()).unwrap();
+    let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
     let owner = Address::repeat_byte(0x33);
     let set = [1u8; 6];
     let node = |element: u64| KeyCodec::element(Property::Node, set, U256::from(element));
@@ -111,14 +117,12 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
     let state = EvmState::from_iter([(owner, account)]);
     mdbx.write(&encode(&state).collect::<Vec<_>>()).unwrap();
 
-    // MDBX's committer and the cache's get the same batches and flush in parallel.
-    let mut physical = LocalMdbxCommitter::new(&mdbx, 1 << 20);
-    let mut cache = PhysicalStoreCacheCommitter::new(PersistentStore::new(
-        1 << 20,
-        ByWeight,
-        Default::default(),
-        Some(&mdbx),
-    ));
+    // The cache's committer and MDBX's are registered together, get the same batches and flush in
+    // parallel.
+    let store = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&mdbx));
+    let mut committer = PersistentStoreCommitter::default();
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(&store)));
+    committer.register(Box::new(LocalMdbxCommitter::new(&mdbx, 1 << 20, 64)));
     let run = |cache: &PersistentStore<'_>, insert: bool, element: u64| {
         let mut block_db = StateDb::with_fallback(
             StateOverlay::new(EvmState::default(), StateOverlay::add_balance_nonce_deltas),
@@ -132,58 +136,47 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
         .unwrap();
         block_db.into_inner()
     };
-    let commit = |physical: &mut LocalMdbxCommitter<'_>,
-                  cache: &mut PhysicalStoreCacheCommitter<'_>,
+    let commit = |committer: &mut PersistentStoreCommitter<'_>,
                   batches: Vec<(u64, EvmState)>,
                   accepted: Vec<u64>| {
         for (batch, changes) in batches {
-            physical.buffer(batch, changes.clone());
-            cache.buffer(batch, changes);
+            committer.buffer(batch, changes);
         }
-        physical.stage(accepted.clone()).unwrap();
-        cache.stage(accepted).unwrap();
-        let (stored, cached) = rayon::join(|| physical.flush(), || cache.flush());
-        stored.unwrap();
-        cached.unwrap();
+        committer.stage(accepted).unwrap();
+        committer.flush().unwrap();
     };
     let stored = |key: U256| mdbx.storage_ref(owner, key).unwrap();
-    let cached = |cache: &PhysicalStoreCacheCommitter<'_>, key: U256| {
-        cache.cache().storage_ref(owner, key).unwrap()
-    };
+    let cached = |cache: &PersistentStore<'_>, key: U256| cache.storage_ref(owner, key).unwrap();
 
     // Batch 1 removes 20 and is accepted; batch 2 adds 30 and is rejected: MDBX holds the list 10.
-    let first = run(cache.cache(), false, 20);
-    let rejected = run(cache.cache(), true, 30);
-    commit(&mut physical, &mut cache, vec![(1, first), (2, rejected)], vec![1]);
+    let first = run(&store, false, 20);
+    let rejected = run(&store, true, 30);
+    commit(&mut committer, vec![(1, first), (2, rejected)], vec![1]);
     assert_eq!(stored(KeyCodec::head(set)), U256::from(10));
     assert_eq!(stored(KeyCodec::tail(set)), U256::from(10));
     assert_eq!(stored(node(10)), U256::ZERO);
     assert_eq!(stored(KeyCodec::indexed(set)), U256::ZERO);
     assert_eq!(stored(KeyCodec::length(set)), U256::from(1));
-    assert_eq!(cached(&cache, KeyCodec::length(set)), U256::from(1));
+    assert_eq!(cached(&store, KeyCodec::length(set)), U256::from(1));
 
     // Batch 3 adds 20 back: MDBX holds 10 → 20 again.
-    let third = run(cache.cache(), true, 20);
-    commit(&mut physical, &mut cache, vec![(3, third)], vec![3]);
+    let third = run(&store, true, 20);
+    commit(&mut committer, vec![(3, third)], vec![3]);
     assert_eq!(stored(node(10)), U256::from(20));
     assert_eq!(stored(KeyCodec::tail(set)), U256::from(20));
     assert_eq!(stored(KeyCodec::length(set)), U256::from(2));
-    assert_eq!(cached(&cache, KeyCodec::length(set)), U256::from(2));
+    assert_eq!(cached(&store, KeyCodec::length(set)), U256::from(2));
 
     // Batches 4 and 5 run against the same base and both add; a cache that never read SET skips
     // it and loads it whole from MDBX afterwards.
-    let mut cold = PhysicalStoreCacheCommitter::new(PersistentStore::new(
-        1 << 20,
-        ByWeight,
-        Default::default(),
-        Some(&mdbx),
-    ));
-    let fourth = run(cache.cache(), true, 40);
-    let fifth = run(cache.cache(), true, 50);
+    let cold_store = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&mdbx));
+    let mut cold = PhysicalStoreCacheCommitter::new(&cold_store);
+    let fourth = run(&store, true, 40);
+    let fifth = run(&store, true, 50);
     for (batch, changes) in [(4, &fourth), (5, &fifth)] {
         cold.buffer(batch, changes.clone());
     }
-    commit(&mut physical, &mut cache, vec![(4, fourth), (5, fifth)], vec![4, 5]);
+    commit(&mut committer, vec![(4, fourth), (5, fifth)], vec![4, 5]);
     cold.stage(vec![4, 5]).unwrap();
     cold.flush().unwrap();
     for (element, successor) in [(10, 20), (20, 40), (40, 50)] {
@@ -191,22 +184,23 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
     }
     assert_eq!(stored(KeyCodec::tail(set)), U256::from(50));
     assert_eq!(stored(KeyCodec::length(set)), U256::from(4));
-    for committer in [&cache, &cold] {
-        assert_eq!(cached(committer, KeyCodec::length(set)), U256::from(4));
+    for cache in [&store, &cold_store] {
+        assert_eq!(cached(cache, KeyCodec::length(set)), U256::from(4));
         for (at, element) in [(1, 10), (2, 20), (3, 40), (4, 50)] {
             let position = KeyCodec::element(Property::Position, set, U256::from(element));
-            assert_eq!(cached(committer, position), U256::from(at));
+            assert_eq!(cached(cache, position), U256::from(at));
         }
     }
 }
 
 #[test]
 fn an_account_created_over_a_funded_address_loads_its_slots_from_mdbx() {
-    use crate::store::cache::PhysicalStoreCacheCommitter;
+    use crate::store::committer::PersistentStoreCommitter;
+    use crate::store::persistent::PhysicalStoreCacheCommitter;
     use alloy_evm::revm::state::{Account, EvmStorageSlot};
 
     let directory = tempfile::tempdir().unwrap();
-    let mdbx = LocalMdbxStore::open(directory.path()).unwrap();
+    let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
     let owner = Address::repeat_byte(0x44);
     let key = U256::from(1);
 
@@ -217,14 +211,11 @@ fn an_account_created_over_a_funded_address_loads_its_slots_from_mdbx() {
     });
     mdbx.write(&encode(&EvmState::from_iter([(owner, funded)])).collect::<Vec<_>>())
         .unwrap();
-    let mut physical = LocalMdbxCommitter::new(&mdbx, 1 << 20);
-    let mut cache = PhysicalStoreCacheCommitter::new(PersistentStore::new(
-        1 << 20,
-        ByWeight,
-        Default::default(),
-        Some(&mdbx),
-    ));
-    assert!(cache.cache().basic_ref(owner).unwrap().is_some());
+    let store = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&mdbx));
+    let mut committer = PersistentStoreCommitter::default();
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(&store)));
+    committer.register(Box::new(LocalMdbxCommitter::new(&mdbx, 1 << 20, 64)));
+    assert!(store.basic_ref(owner).unwrap().is_some());
 
     // A block creates a contract there whose constructor writes the slot.
     let mut created = Account::from(AccountInfo {
@@ -238,15 +229,172 @@ fn an_account_created_over_a_funded_address_loads_its_slots_from_mdbx() {
         EvmStorageSlot::new_changed(U256::ZERO, U256::from(7), Default::default()),
     );
     let changes = EvmState::from_iter([(owner, created)]);
-    physical.buffer(1, changes.clone());
-    cache.buffer(1, changes);
-    physical.stage(vec![1]).unwrap();
-    cache.stage(vec![1]).unwrap();
-    let (stored, cached) = rayon::join(|| physical.flush(), || cache.flush());
-    stored.unwrap();
-    cached.unwrap();
+    committer.buffer(1, changes);
+    committer.stage(vec![1]).unwrap();
+    committer.flush().unwrap();
 
     // Later reads load the slot from MDBX instead of treating the account as created.
     assert_eq!(mdbx.storage_ref(owner, key).unwrap(), U256::from(7));
-    assert_eq!(cache.cache().storage_ref(owner, key).unwrap(), U256::from(7));
+    assert_eq!(store.storage_ref(owner, key).unwrap(), U256::from(7));
+}
+
+#[test]
+fn committers_fold_scalar_deltas_and_keep_bounds() {
+    use crate::crdt::{self, state::DeltaOp};
+    use crate::execution::evm::state::{StateDb, StateOverlay};
+    use crate::execution::{Recorder, scalar};
+    use crate::namespace::Namespace;
+    use crate::store::committer::PersistentStoreCommitter;
+    use crate::store::persistent::PhysicalStoreCacheCommitter;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
+    let owner = Address::repeat_byte(0x55);
+    // The owner is a contract, so it is not empty: an empty one would be deleted with its slots.
+    let contract = alloy_evm::revm::state::Account::from(AccountInfo {
+        nonce: 1,
+        ..Default::default()
+    });
+    mdbx.write(&encode(&EvmState::from_iter([(owner, contract)])).collect::<Vec<_>>())
+        .unwrap();
+    let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::U256, U256::from(9)));
+    let store = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&mdbx));
+    let mut committer = PersistentStoreCommitter::default();
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(&store)));
+    committer.register(Box::new(LocalMdbxCommitter::new(&mdbx, 1 << 20, 64)));
+    let run = |cache: &PersistentStore<'_>, f: &dyn Fn(&mut StateDb<&PersistentStore<'_>>)| {
+        let mut db = StateDb::with_fallback(
+            StateOverlay::new(EvmState::default(), StateOverlay::add_balance_nonce_deltas),
+            Some(cache),
+        );
+        f(&mut db);
+        db.into_inner()
+    };
+    let commit = |committer: &mut PersistentStoreCommitter<'_>, batch: u64, changes: EvmState| {
+        committer.buffer(batch, changes);
+        committer.stage(vec![batch]).unwrap();
+        committer.flush().unwrap();
+    };
+
+    // One block sets the bounds, the next adds 5.
+    let init = run(&store, &|db| {
+        let state = crdt::Scalar::<U256> {
+            min: U256::from(10),
+            max: U256::from(100),
+            ..Default::default()
+        };
+        slots
+            .store(db, owner, &state, &mut Recorder::new(0))
+            .unwrap();
+    });
+    commit(&mut committer, 1, init);
+    let add = run(&store, &|db| {
+        let (mut state, _) = slots.load::<U256, _>(db, owner).unwrap();
+        state.delta = Some(DeltaOp::Add(U256::from(5)));
+        slots
+            .store(db, owner, &state, &mut Recorder::new(0))
+            .unwrap();
+    });
+    commit(&mut committer, 2, add);
+
+    // The delta folds into Value; the bounds stay; neither store holds a delta.
+    for (key, value) in [
+        (slots.min, 10),
+        (slots.max, 100),
+        (slots.value, 5),
+        (slots.pos_delta, 0),
+        (slots.neg_delta, 0),
+    ] {
+        assert_eq!(mdbx.storage_ref(owner, key).unwrap(), U256::from(value));
+        assert_eq!(store.storage_ref(owner, key).unwrap(), U256::from(value));
+    }
+}
+
+#[test]
+fn committed_state_root_matches_the_reference_root() {
+    use crate::store::committer::PersistentStoreCommitter;
+    use crate::store::persistent::PhysicalStoreCacheCommitter;
+    use alloy_evm::revm::state::{Account, EvmStorageSlot};
+    use reth_trie::TrieAccount;
+    use reth_trie::root::{state_root_unhashed, storage_root_unhashed};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
+    let store = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&mdbx));
+    let mut committer = PersistentStoreCommitter::default();
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(&store)));
+    committer.register(Box::new(LocalMdbxCommitter::new(&mdbx, 1 << 20, 64)));
+    let (a, b, c) = (
+        Address::repeat_byte(0x61),
+        Address::repeat_byte(0x62),
+        Address::repeat_byte(0x63),
+    );
+    // An account with `balance` whose slots change from their original to their present value.
+    let account = |balance: u64, slots: &[(u64, u64, u64)]| {
+        let mut account = Account::from(AccountInfo {
+            balance: U256::from(balance),
+            ..Default::default()
+        });
+        for &(key, original, present) in slots {
+            account.storage.insert(
+                U256::from(key),
+                EvmStorageSlot::new_changed(
+                    U256::from(original),
+                    U256::from(present),
+                    Default::default(),
+                ),
+            );
+        }
+        account
+    };
+    // The root alloy-trie computes for accounts with `balance` and the non-zero `slots`.
+    let reference = |accounts: &[(Address, u64, &[(u64, u64)])]| {
+        state_root_unhashed(accounts.iter().map(|&(address, balance, slots)| {
+            let storage = slots
+                .iter()
+                .map(|&(key, value)| (B256::from(U256::from(key)), U256::from(value)));
+            let account = TrieAccount {
+                nonce: 0,
+                balance: U256::from(balance),
+                storage_root: storage_root_unhashed(storage),
+                code_hash: KECCAK_EMPTY,
+            };
+            (address, account)
+        }))
+    };
+    let mut commit = |batch: u64, changes: EvmState| {
+        committer.buffer(batch, changes);
+        committer.stage(vec![batch]).unwrap();
+        committer.flush().unwrap().unwrap()
+    };
+
+    // Batch 1 creates A with two slots and B with none.
+    let first = commit(
+        1,
+        EvmState::from_iter([
+            (a, account(1, &[(1, 0, 10), (2, 0, 20)])),
+            (b, account(2, &[])),
+        ]),
+    );
+    assert_eq!(
+        first,
+        reference(&[(a, 1, &[(1, 10), (2, 20)]), (b, 2, &[])])
+    );
+
+    // Batch 2 clears A's slot 1, adds slot 3, destroys B and creates C; the trie is updated
+    // incrementally from batch 1's nodes.
+    let mut destroyed = account(2, &[]);
+    destroyed.mark_selfdestruct();
+    let second = commit(
+        2,
+        EvmState::from_iter([
+            (a, account(1, &[(1, 10, 0), (3, 0, 30)])),
+            (b, destroyed),
+            (c, account(3, &[])),
+        ]),
+    );
+    assert_eq!(
+        second,
+        reference(&[(a, 1, &[(2, 20), (3, 30)]), (c, 3, &[])])
+    );
 }

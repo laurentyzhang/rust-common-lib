@@ -1,13 +1,13 @@
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, U256};
 
-pub use super::error::StoreError;
+pub use super::error::Error;
 
 pub trait PhysicalStore<K, V>: Send + Sync {
-    fn contains_key(&self, key: &K) -> Result<bool, StoreError> {
+    fn contains_key(&self, key: &K) -> Result<bool, Error> {
         self.get(key).map(|value| value.is_some())
     }
 
-    fn get(&self, key: &K) -> Result<Option<V>, StoreError>;
+    fn get(&self, key: &K) -> Result<Option<V>, Error>;
 }
 
 /// Reads and writes 32-byte slots by owner and key, on whatever store sits underneath.
@@ -23,7 +23,8 @@ pub trait SlotStore {
 pub trait Committer<K, V> {
     fn buffer(&mut self, id: K, state: V);
     /// Imports the accepted states and drops the rejected ones.
-    fn stage(&mut self, accepted: Vec<K>) -> Result<(), StoreError>;
-    /// Commit accepted states and clear the buffer on success.
-    fn flush(&mut self) -> Result<(), StoreError>;
+    fn stage(&mut self, accepted: Vec<K>) -> Result<(), Error>;
+    /// Commit accepted states and clear the buffer on success; returns the state root when the
+    /// store keeps a Merkle trie.
+    fn flush(&mut self) -> Result<Option<B256>, Error>;
 }

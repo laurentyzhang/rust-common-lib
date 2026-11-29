@@ -1,7 +1,7 @@
 use alloy_primitives::{Address, U256, keccak256};
 
-use super::{Property, Kind};
-use crate::namespace::{Namespace, NamespaceCodec, codec::PREFIX_LEN};
+use super::{Kind, Property};
+use crate::namespace::{self, Namespace, codec::PREFIX_LEN};
 
 /// Layout: [namespace prefix:7][property:1][instance key:24].
 pub struct KeyCodec;
@@ -25,7 +25,7 @@ impl KeyCodec {
 
     pub fn encode_key(namespace: Namespace, property: u8, instance: [u8; 24]) -> U256 {
         let mut bytes = [0; 32];
-        bytes[..PREFIX_LEN].copy_from_slice(&NamespaceCodec::encode(namespace));
+        bytes[..PREFIX_LEN].copy_from_slice(&namespace::Codec::encode(namespace));
         bytes[PREFIX_LEN] = property;
         bytes[PREFIX_LEN + 1..].copy_from_slice(&instance);
         U256::from_be_bytes(bytes)
@@ -37,9 +37,17 @@ impl KeyCodec {
         U256::from_be_bytes(bytes)
     }
 
+    /// Returns whether `key` holds a scalar's PosDelta or NegDelta, which only the stores above the
+    /// persistent store hold.
+    pub fn is_delta(key: U256) -> bool {
+        Self::decode(key).is_some_and(|(_, property, _)| {
+            property == Property::PosDelta as u8 || property == Property::NegDelta as u8
+        })
+    }
+
     /// Rejects other namespaces and undefined scalar properties.
     pub fn decode(key: U256) -> Option<(Kind, u8, [u8; 24])> {
-        let (namespace, payload) = NamespaceCodec::decode(key)?;
+        let (namespace, payload) = namespace::Codec::decode(key)?;
         let kind = Kind::try_from(namespace).ok()?;
         let (&property, instance) = payload.split_first()?;
         Property::from_repr(property)?;

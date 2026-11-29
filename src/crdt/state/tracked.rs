@@ -1,11 +1,11 @@
 use super::{
-    CrdtDelta, CrdtError, Status, op::Operations, status::Tag, value::CrdtValue,
-    value::ValueSnapshots,
+    CrdtDelta, Status, op::Operations, status::Tag, value::CrdtValue, value::ValueSnapshots,
 };
+use crate::crdt;
+use crate::store;
 
 // use crate::crdt::state::status::Tag;
 use crate::crdt::{Scalar, Type};
-use crate::store::traits::StoreError;
 use std::cmp::Ordering;
 
 pub struct Tracked<T0, T1> {
@@ -138,26 +138,26 @@ impl<'a> Tracked<CrdtValue<'a>, CrdtValue<'a>> {
     }
 
     /// Init the value with a new non-None value.
-    pub fn set(&mut self, value: CrdtValue<'a>) -> Result<(), StoreError> {
+    pub fn set(&mut self, value: CrdtValue<'a>) -> Result<(), store::Error> {
         if matches!(value, CrdtValue::None) {
-            return Err(StoreError::SetNoneToValue);
+            return Err(store::Error::SetNoneToValue);
         }
 
         self.operations.deltas.increment();
         if self.is_live() || self.is_deleted() {
-            return Err(StoreError::ValueCannotBeRecreated);
+            return Err(store::Error::ValueCannotBeRecreated);
         }
 
         self.value.current = value;
         Ok(())
     }
 
-    pub fn replace(&mut self, value: CrdtValue<'a>) -> Result<(), StoreError> {
+    pub fn replace(&mut self, value: CrdtValue<'a>) -> Result<(), store::Error> {
         if matches!(value, CrdtValue::None) {
-            return Err(StoreError::SetNoneToValue);
+            return Err(store::Error::SetNoneToValue);
         }
         if self.is_deleted() {
-            return Err(StoreError::ValueCannotBeRecreated);
+            return Err(store::Error::ValueCannotBeRecreated);
         }
 
         self.operations.deltas.increment();
@@ -166,15 +166,15 @@ impl<'a> Tracked<CrdtValue<'a>, CrdtValue<'a>> {
     }
 
     /// Records a delta and merges it into the current value; returns whether the pending delta changed.
-    pub fn add_delta(&mut self, delta: CrdtDelta) -> Result<bool, CrdtError> {
+    pub fn add_delta(&mut self, delta: CrdtDelta) -> Result<bool, crdt::Error> {
         if !self.is_live() {
-            return Err(CrdtError::CannotAddDeltaToMissingValue);
+            return Err(crdt::Error::CannotAddDeltaToMissingValue);
         }
         self.operations.deltas.increment();
         self.value.current.add_delta(&delta)
     }
 
-    pub fn remove(&mut self) -> Result<(), StoreError> {
+    pub fn remove(&mut self) -> Result<(), store::Error> {
         self.operations.removes.increment();
         self.value.current = CrdtValue::None;
         Ok(())

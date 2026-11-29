@@ -6,8 +6,8 @@ use alloy_evm::revm::{
 };
 use alloy_primitives::{Address, B256, U256};
 
-use super::StateDb;
 use super::super::store::OverlayRead;
+use super::StateDb;
 
 impl<DB: DatabaseRef, Store: OverlayRead> Database for StateDb<DB, Store> {
     type Error = DB::Error;

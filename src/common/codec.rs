@@ -6,14 +6,14 @@ use alloy_primitives::U256;
 
 /// Failures from encoding and decoding values.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CodecError {
+pub enum Error {
     /// The prefix leaves no room for the chunk index, or the chunk count exceeds it.
     KeyOverflow,
     /// The bytes or words don't form a valid value.
     Invalid,
 }
 
-impl fmt::Display for CodecError {
+impl fmt::Display for Error {
     /// Describes the failure.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -23,7 +23,7 @@ impl fmt::Display for CodecError {
     }
 }
 
-impl std::error::Error for CodecError {}
+impl std::error::Error for Error {}
 
 /// Serializes a value into bytes.
 pub trait Encodable {
@@ -33,8 +33,8 @@ pub trait Encodable {
 
 /// Rebuilds a value from the bytes `Encodable::encode` produced.
 pub trait Decodable: Sized {
-    /// Decodes `bytes`, returning `CodecError::Invalid` if they don't form a valid value.
-    fn decode(bytes: &[u8]) -> Result<Self, CodecError>;
+    /// Decodes `bytes`, returning `Error::Invalid` if they don't form a valid value.
+    fn decode(bytes: &[u8]) -> Result<Self, Error>;
 }
 
 impl Encodable for u64 {
@@ -46,9 +46,9 @@ impl Encodable for u64 {
 
 impl Decodable for u64 {
     /// Decodes exactly 8 big-endian bytes.
-    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+    fn decode(bytes: &[u8]) -> Result<Self, Error> {
         Ok(u64::from_be_bytes(
-            bytes.try_into().map_err(|_| CodecError::Invalid)?,
+            bytes.try_into().map_err(|_| Error::Invalid)?,
         ))
     }
 }
@@ -62,10 +62,10 @@ impl Encodable for U256 {
 
 impl Decodable for U256 {
     /// Decodes exactly 32 big-endian bytes.
-    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+    fn decode(bytes: &[u8]) -> Result<Self, Error> {
         U256::try_from_be_slice(bytes)
             .filter(|_| bytes.len() == 32)
-            .ok_or(CodecError::Invalid)
+            .ok_or(Error::Invalid)
     }
 }
 
@@ -78,9 +78,9 @@ impl<T: Encodable> Encodable for Vec<T> {
 
 impl Decodable for Vec<u64> {
     /// Splits `bytes` into 8-byte elements; a partial trailing element is invalid.
-    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+    fn decode(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() % 8 != 0 {
-            return Err(CodecError::Invalid);
+            return Err(Error::Invalid);
         }
         bytes.chunks_exact(8).map(u64::decode).collect()
     }
@@ -88,9 +88,9 @@ impl Decodable for Vec<u64> {
 
 impl Decodable for Vec<U256> {
     /// Splits `bytes` into 32-byte elements; a partial trailing element is invalid.
-    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+    fn decode(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() % 32 != 0 {
-            return Err(CodecError::Invalid);
+            return Err(Error::Invalid);
         }
         bytes.chunks_exact(32).map(U256::decode).collect()
     }

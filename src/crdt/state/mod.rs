@@ -6,7 +6,7 @@ pub mod status;
 pub mod tracked;
 pub mod value;
 
-pub use error::{CrdtError, NumericError};
+pub use error::{Error, NumericError};
 pub use status::Status;
 pub use tracked::Tracked;
 pub use value::{CrdtDelta, CrdtValue, DeltaOp};

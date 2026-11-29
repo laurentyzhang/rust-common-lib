@@ -10,9 +10,9 @@ mod store;
 pub use crate::execution::workload::{
     Generation, HaltReason, ID, Job, JobResult, JobSequence, ScheduleKey,
 };
-pub use config::{Scheduler, SchedulerConfig};
-pub use greedy::GreedyScheduler;
-pub use pass_through::PassThroughScheduler;
+pub use config::{Config, Scheduler};
+pub use greedy::Greedy;
+pub use pass_through::PassThrough;
 pub use store::CalleeProfile;
 
 #[cfg(test)]

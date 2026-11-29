@@ -30,12 +30,16 @@ fn raw_job(id: ID, state: EvmState) -> JobResult<()> {
 
 #[test]
 fn numeric_checks_count_each_job_delta_once() {
-    use crate::execution::{scalar, key::Key};
+    use crate::execution::{key::Key, scalar};
     use crate::namespace::Namespace;
     use crate::planner::resolver::{Checker, ConflictDetector};
 
     let owner = Address::with_last_byte(1);
-    let key = scalar::KeyCodec::encode(Namespace::U256, scalar::Property::Value as u8, Address::ZERO);
+    let key = scalar::KeyCodec::encode(
+        Namespace::U256,
+        scalar::Property::Value as u8,
+        Address::ZERO,
+    );
     let slots = scalar::Indexer::new(key);
     let mut checker = ConflictDetector::new();
 

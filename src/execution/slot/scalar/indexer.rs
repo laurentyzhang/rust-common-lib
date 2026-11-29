@@ -1,12 +1,13 @@
 //! Maps CRDT scalars to account-owned storage slots and encodes their pending deltas.
 
+use crate::crdt::codecs::abi::{self, Codec as _};
 use alloy_primitives::{Address, U256};
 
-use crate::crdt::state::DeltaOp;
-use crate::crdt::{self, codecs::abi::AbiCodec};
-use crate::store::SlotStore;
 use super::KeyCodec;
+use crate::crdt;
+use crate::crdt::state::DeltaOp;
 use crate::execution::{CallHookError, Recorder, key::Key};
+use crate::store::SlotStore;
 
 /// Scalar field IDs encoded in byte 7 of a slot key.
 #[derive(strum_macros::FromRepr)]
@@ -52,8 +53,8 @@ impl Indexer {
         owner: Address,
     ) -> Result<(crdt::Scalar<T>, Self), CallHookError>
     where
-        T: AbiCodec,
-        T::Magnitude: AbiCodec,
+        T: abi::Codec,
+        T::Magnitude: abi::Codec,
         S: SlotStore,
         S::Error: std::fmt::Display,
     {
@@ -111,8 +112,8 @@ impl Indexer {
         recorder: &mut Recorder,
     ) -> Result<(), CallHookError>
     where
-        T: AbiCodec,
-        T::Magnitude: AbiCodec,
+        T: abi::Codec,
+        T::Magnitude: abi::Codec,
         S: SlotStore,
         S::Error: std::fmt::Display,
     {

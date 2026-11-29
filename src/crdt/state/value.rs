@@ -1,4 +1,4 @@
-use super::CrdtError;
+use crate::crdt;
 use crate::crdt::Crdt;
 use crate::crdt::types::collections::SetDelta;
 use crate::crdt::{Scalar, Set};
@@ -140,7 +140,7 @@ impl<'a> CrdtValue<'a> {
     }
 
     /// Merges a matching delta into the value; returns whether the pending delta changed.
-    pub fn add_delta(&mut self, delta: &CrdtDelta) -> Result<bool, CrdtError> {
+    pub fn add_delta(&mut self, delta: &CrdtDelta) -> Result<bool, crdt::Error> {
         match (self, delta) {
             (_, CrdtDelta::None) => Ok(false),
             (Self::U64Set(value), CrdtDelta::U64Set(delta)) => value.to_mut().add_delta(delta),
@@ -148,7 +148,7 @@ impl<'a> CrdtValue<'a> {
             (Self::I256(value), CrdtDelta::I256(delta)) => value.to_mut().add_delta(delta),
             (Self::U256(value), CrdtDelta::U256(delta)) => value.to_mut().add_delta(delta),
 
-            _ => Err(CrdtError::TypeMismatch),
+            _ => Err(crdt::Error::TypeMismatch),
         }
     }
 

@@ -6,7 +6,8 @@ pub mod verdict;
 pub use detector::ConflictDetector;
 pub use verdict::{CommitDecision, CommitVerdict, accepted_ids, rejected_ids};
 
-use crate::crdt::state::{CrdtError, Status, Tracked};
+use crate::crdt;
+use crate::crdt::state::{Status, Tracked};
 use crate::execution::output::ExecutionOutput;
 use crate::planner::scheduler::ID;
 
@@ -24,7 +25,7 @@ pub enum AccessConflict {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reason<K = ()> {
     GasLimitExceeded,
-    NumericError(K, CrdtError),
+    NumericError(K, crdt::Error),
     AccessConflict(K, AccessConflict),
     /// A rejected job that this job depends on.
     Dependency(ID),

@@ -2,7 +2,8 @@ use super::super::{CallInput, CallOutput, CallScheme};
 use super::CallHandler;
 use crate::execution::key::Key;
 use crate::execution::{CallHookError, Recorder};
-use crate::planner::meta::{MetaCodec, MetaFieldId};
+use crate::planner::meta;
+use crate::planner::meta::MetaFieldId;
 use crate::store::SlotStore;
 use alloy_evm::EvmInternals;
 use alloy_primitives::{KECCAK256_EMPTY, U256};
@@ -20,7 +21,7 @@ pub struct RuntimeHandler;
 
 impl CallHandler for RuntimeHandler {
     fn is_valid_slot(&self, slot: U256) -> bool {
-        matches!(MetaCodec::decode(slot), Some((property, _, _, _)) if property == MetaFieldId::DeferredGasLimit as u8)
+        matches!(meta::Codec::decode(slot), Some((property, _, _, _)) if property == MetaFieldId::DeferredGasLimit as u8)
     }
 
     fn call(

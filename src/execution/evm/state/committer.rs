@@ -1,6 +1,8 @@
+use crate::store;
 use std::collections::{BTreeMap, HashSet};
 
 use alloy_evm::revm::{DatabaseRef, database_interface::EmptyDB, state::EvmState};
+use alloy_primitives::B256;
 use std::io::Error;
 
 use rayon::prelude::*;
@@ -12,7 +14,7 @@ use super::{
 };
 use crate::execution::slot::CrdtSlot;
 use crate::execution::workload::ID;
-use crate::store::traits::{Committer, StoreError};
+use crate::store::traits::Committer;
 
 /// Buffers transaction states and commits accepted changes.
 #[derive(Debug)]
@@ -92,7 +94,7 @@ impl<DB: DatabaseRef + Sync, Store: OverlayWrite> EvmStateCommitter<DB, Store> {
 
     /// Imports one accepted state: its CRDT slots join the collected deltas, its account fields
     /// and plain slots go through the overlay.
-    fn import(&mut self, id: ID, incoming: EvmState) -> Result<(), StoreError> {
+    fn import(&mut self, id: ID, incoming: EvmState) -> Result<(), store::Error> {
         let native = self.crdt.merge_delta_from(id, incoming)?;
         self.state
             .overlay
@@ -109,7 +111,7 @@ impl<DB: DatabaseRef + Sync, Store: OverlayWrite> Committer<ID, EvmState>
     }
 
     /// Imports the buffered states of the accepted transactions and drops the rest.
-    fn stage(&mut self, accepted: Vec<ID>) -> Result<(), StoreError> {
+    fn stage(&mut self, accepted: Vec<ID>) -> Result<(), store::Error> {
         let accepted = accepted.into_iter().map(Self::key).collect::<HashSet<_>>();
         for (key, (id, incoming)) in std::mem::take(&mut self.buffered) {
             if accepted.contains(&key) {
@@ -119,12 +121,14 @@ impl<DB: DatabaseRef + Sync, Store: OverlayWrite> Committer<ID, EvmState>
         Ok(())
     }
 
-    /// Imports any states still buffered, then applies the collected CRDT changes once.
-    fn flush(&mut self) -> Result<(), StoreError> {
+    /// Imports any states still buffered, then applies the collected CRDT changes once; keeps no
+    /// trie, so returns no root.
+    fn flush(&mut self) -> Result<Option<B256>, store::Error> {
         for (id, incoming) in std::mem::take(&mut self.buffered).into_values() {
             self.import(id, incoming)?;
         }
-        self.crdt.apply(&mut self.state)
+        self.crdt.apply(&mut self.state)?;
+        Ok(None)
     }
 }
 
@@ -133,7 +137,7 @@ impl<DB: DatabaseRef + Sync, Store: OverlayWrite> Committer<ID, EvmState>
 pub(crate) fn apply_crdt<DB: DatabaseRef + Sync, Store: OverlayWrite>(
     db: &mut StateDb<DB, Store>,
     crdt: &mut CrdtSlot,
-) -> Result<(), StoreError> {
+) -> Result<(), store::Error> {
     let fallback = db.fallback.as_ref();
     let store = db.overlay.inner_mut();
     let updates = {
@@ -153,7 +157,7 @@ pub(crate) fn apply_crdt<DB: DatabaseRef + Sync, Store: OverlayWrite>(
                 CrdtSlot::apply_owner(&mut store, owner, sets, scalars)?;
                 Ok(store)
             })
-            .collect::<Result<Vec<_>, StoreError>>()?;
+            .collect::<Result<Vec<_>, store::Error>>()?;
         let mut updates = EvmState::default();
         for store in stores {
             for (address, mut account) in store.into_inner() {

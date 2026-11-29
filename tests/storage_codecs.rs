@@ -1,8 +1,9 @@
 use alloy_primitives::{Address, U256};
+use rust_common_lib::planner::meta;
 use rust_common_lib::{
-    execution::{ApiAddress, CallHandler, scalar, U256Handler},
-    namespace::{Namespace, NamespaceCodec},
-    planner::meta::{MetaCodec, MetaFieldId as Property},
+    execution::{ApiAddress, CallHandler, U256Handler, scalar},
+    namespace::{self, Namespace},
+    planner::meta::MetaFieldId as Property,
 };
 use strum::IntoEnumIterator;
 
@@ -16,7 +17,7 @@ fn scalar_preserves_existing_layout() {
         for property in 0..=4 {
             let slot = scalar::KeyCodec::encode(namespace, property, handle);
             let bytes = slot.to_be_bytes::<32>();
-            assert_eq!(&bytes[..7], &NamespaceCodec::encode(namespace));
+            assert_eq!(&bytes[..7], &namespace::Codec::encode(namespace));
             assert_eq!(bytes[7], property);
             assert_eq!(&bytes[8..12], &[0; 4]);
             assert_eq!(&bytes[12..], handle.as_slice());
@@ -59,22 +60,22 @@ fn meta_encodes_selector_before_property() {
     for selector in [[0; 4], [0x12, 0x34, 0x56, 0x78], [0xff; 4]] {
         for property in [0, 1, 2, 4, 5] {
             for index in [0, 42, u32::MAX] {
-                let slot = MetaCodec::encode(property, host, selector, index);
+                let slot = meta::Codec::encode(property, host, selector, index);
                 let bytes = slot.to_be_bytes::<32>();
-                assert_eq!(&bytes[..7], &NamespaceCodec::encode(Namespace::Meta));
+                assert_eq!(&bytes[..7], &namespace::Codec::encode(Namespace::Meta));
                 assert_eq!(&bytes[7..11], &selector);
                 assert_eq!(bytes[11], property);
                 assert_eq!(&bytes[12..16], &index.to_be_bytes());
                 assert_eq!(&bytes[16..], &host[..16]);
                 assert_eq!(
-                    MetaCodec::decode(slot),
+                    meta::Codec::decode(slot),
                     Some((property, selector, index, host[..16].try_into().unwrap()))
                 );
             }
         }
         assert_eq!(
             Property::ConflictIndex.slot(host, selector, 42),
-            MetaCodec::encode(2, host, selector, 42)
+            meta::Codec::encode(2, host, selector, 42)
         );
     }
 }
@@ -82,18 +83,18 @@ fn meta_encodes_selector_before_property() {
 #[test]
 fn codecs_reject_other_namespaces_and_invalid_properties() {
     let scalar = scalar::KeyCodec::encode(Namespace::U256, 2, Address::ZERO);
-    let meta = MetaCodec::encode(2, Address::ZERO, [0; 4], 0);
+    let meta = meta::Codec::encode(2, Address::ZERO, [0; 4], 0);
     for namespace in Namespace::iter() {
         let mut bytes = scalar.to_be_bytes::<32>();
-        bytes[..7].copy_from_slice(&NamespaceCodec::encode(namespace));
+        bytes[..7].copy_from_slice(&namespace::Codec::encode(namespace));
         assert_eq!(
             scalar::KeyCodec::decode(U256::from_be_bytes(bytes)).is_some(),
             matches!(namespace, Namespace::U256 | Namespace::I256)
         );
         let mut bytes = meta.to_be_bytes::<32>();
-        bytes[..7].copy_from_slice(&NamespaceCodec::encode(namespace));
+        bytes[..7].copy_from_slice(&namespace::Codec::encode(namespace));
         assert_eq!(
-            MetaCodec::decode(U256::from_be_bytes(bytes)).is_some(),
+            meta::Codec::decode(U256::from_be_bytes(bytes)).is_some(),
             namespace == Namespace::Meta
         );
     }
@@ -108,7 +109,8 @@ fn codecs_reject_other_namespaces_and_invalid_properties() {
         );
         if property > Property::DeferredGasLimit as u8 {
             assert!(
-                MetaCodec::decode(MetaCodec::encode(property, Address::ZERO, [0; 4], 0)).is_none()
+                meta::Codec::decode(meta::Codec::encode(property, Address::ZERO, [0; 4], 0))
+                    .is_none()
             );
         }
     }
@@ -118,7 +120,7 @@ fn codecs_reject_other_namespaces_and_invalid_properties() {
             bytes[index] ^= 0xff;
             let invalid = U256::from_be_bytes(bytes);
             assert!(scalar::KeyCodec::decode(invalid).is_none());
-            assert!(MetaCodec::decode(invalid).is_none());
+            assert!(meta::Codec::decode(invalid).is_none());
         }
     }
 }
@@ -132,5 +134,5 @@ fn api_routing_uses_only_the_shared_prefix() {
     assert!(!ApiAddress::is_api_storage_key(meta));
     assert!(!U256Handler.is_valid_slot(meta));
     assert!(scalar::KeyCodec::decode(meta).is_none());
-    assert!(MetaCodec::decode(scalar).is_none());
+    assert!(meta::Codec::decode(scalar).is_none());
 }

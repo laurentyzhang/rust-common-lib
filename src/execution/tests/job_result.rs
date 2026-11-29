@@ -13,11 +13,19 @@ fn zero_deletes_only_ordinary_evm_slots() {
     let slots = [
         (U256::ZERO, true),
         (
-            scalar::KeyCodec::encode(Namespace::U256, scalar::Property::PosDelta as u8, Address::ZERO),
+            scalar::KeyCodec::encode(
+                Namespace::U256,
+                scalar::Property::PosDelta as u8,
+                Address::ZERO,
+            ),
             false,
         ),
         (
-            scalar::KeyCodec::encode(Namespace::I256, scalar::Property::NegDelta as u8, Address::ZERO),
+            scalar::KeyCodec::encode(
+                Namespace::I256,
+                scalar::Property::NegDelta as u8,
+                Address::ZERO,
+            ),
             false,
         ),
         (MetaProperty::DeferredGasLimit.slot(owner, [0; 4], 0), false),

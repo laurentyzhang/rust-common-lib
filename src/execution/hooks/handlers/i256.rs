@@ -1,9 +1,7 @@
 use super::super::{CallInput, CallOutput, CallScheme};
 use super::CallHandler;
 use crate::crdt::{self, Crdt, state::DeltaOp};
-use crate::execution::{
-    CallHookError, Recorder, scalar, key::Key,
-};
+use crate::execution::{CallHookError, Recorder, key::Key, scalar};
 use crate::namespace::Namespace;
 use alloy_evm::EvmInternals;
 use alloy_primitives::{I256, U256};
@@ -46,7 +44,10 @@ impl I256Handler {
 
 impl CallHandler for I256Handler {
     fn is_valid_slot(&self, slot: U256) -> bool {
-        matches!(scalar::KeyCodec::decode(slot), Some((scalar::Kind::I256, _, _)))
+        matches!(
+            scalar::KeyCodec::decode(slot),
+            Some((scalar::Kind::I256, _, _))
+        )
     }
 
     fn call(

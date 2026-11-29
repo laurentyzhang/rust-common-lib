@@ -1,3 +1,5 @@
+use crate::crdt;
+use crate::store;
 use alloy_evm::revm::{
     DatabaseRef,
     state::{Account, AccountStatus, EvmState, EvmStorageSlot},
@@ -6,9 +8,7 @@ use alloy_primitives::{Address, U256};
 use rayon::prelude::*;
 
 use super::store::OverlayWrite;
-use crate::crdt::state::CrdtError;
 use crate::crdt::{Crdt, Scalar, Type};
-use crate::store::traits::StoreError;
 
 /// Clones `account`'s info, original info, transaction id and status, leaving its storage out.
 pub(super) fn clone_without_storage(account: &Account) -> Account {
@@ -22,14 +22,14 @@ pub(super) fn clone_without_storage(account: &Account) -> Account {
 #[derive(Debug)]
 pub struct StateOverlay<Store = EvmState> {
     state: Store,
-    balance_nonce_handler: fn(&mut Account, &Account) -> Result<(), CrdtError>,
+    balance_nonce_handler: fn(&mut Account, &Account) -> Result<(), crdt::Error>,
 }
 
 impl<Store> StateOverlay<Store> {
     /// Wraps `state` with the balance and nonce strategy used when applying changes.
     pub fn new(
         state: Store,
-        balance_nonce_handler: fn(&mut Account, &Account) -> Result<(), CrdtError>,
+        balance_nonce_handler: fn(&mut Account, &Account) -> Result<(), crdt::Error>,
     ) -> Self {
         Self {
             state,
@@ -57,7 +57,7 @@ impl<Store: OverlayWrite> StateOverlay<Store> {
         &mut self,
         incoming: EvmState,
         fallback: Option<&DB>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), store::Error> {
         self.apply_with_fallbacks(incoming, fallback, fallback)
     }
 
@@ -67,7 +67,7 @@ impl<Store: OverlayWrite> StateOverlay<Store> {
         incoming: EvmState,
         fallback: Option<&DB>,
         slot_fallback: Option<&DB>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), store::Error> {
         // Step 1 (serial): pair each incoming account with its committed counterpart.
         let accounts = incoming
             .into_iter()
@@ -82,7 +82,7 @@ impl<Store: OverlayWrite> StateOverlay<Store> {
                             Some(db) => db
                                 .storage_ref(address, key)
                                 .map_err(|error| {
-                                    StoreError::Database(format!(
+                                    store::Error::Database(format!(
                                         "failed to read account {address} storage slot {key:#x} while applying EVM state. Cause {error:?}"
                                     ))
                                 })?,
@@ -93,7 +93,7 @@ impl<Store: OverlayWrite> StateOverlay<Store> {
                             .insert(key, EvmStorageSlot::new(original, slot.transaction_id));
                     }
                 }
-                Ok::<_, StoreError>((address, current, incoming))
+                Ok::<_, store::Error>((address, current, incoming))
             })
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -103,7 +103,7 @@ impl<Store: OverlayWrite> StateOverlay<Store> {
             .map(|(address, current, incoming)| {
                 Self::merge_account(address, current, incoming, self.balance_nonce_handler)
             })
-            .collect::<Result<_, StoreError>>()?;
+            .collect::<Result<_, store::Error>>()?;
 
         // Step 3: put the merged accounts and their slots back into the overlay.
         self.state
@@ -116,13 +116,13 @@ impl<Store: OverlayWrite> StateOverlay<Store> {
         address: Address,
         mut current: Account,
         incoming: Account,
-        balance_nonce_handler: fn(&mut Account, &Account) -> Result<(), CrdtError>,
-    ) -> Result<(Address, Account), StoreError> {
+        balance_nonce_handler: fn(&mut Account, &Account) -> Result<(), crdt::Error>,
+    ) -> Result<(Address, Account), store::Error> {
         let current_balance = current.info.balance; // For error msgs only
         let current_nonce = current.info.nonce;
         balance_nonce_handler(&mut current, &incoming).map_err(|error| {
             let original = incoming.original_info();
-            StoreError::Transition(format!(
+            store::Error::Transition(format!(
                 "failed to apply balance/nonce transition for account {address}. \
                  Baseline balance {current_balance}, nonce {current_nonce}. \
                  Incoming balance {} -> {}, nonce {} -> {}. Cause {error:?}",
@@ -175,7 +175,7 @@ impl<Store: OverlayWrite> StateOverlay<Store> {
         address: Address,
         fallback: Option<&DB>,
         incoming: &Account,
-    ) -> Result<Account, StoreError> {
+    ) -> Result<Account, store::Error> {
         if let Some(current) = self
             .state
             .account(address, |current| current.map(clone_without_storage))
@@ -186,7 +186,7 @@ impl<Store: OverlayWrite> StateOverlay<Store> {
         match fallback {
             Some(db) => Ok(
                 match db.basic_ref(address).map_err(|error| {
-                    StoreError::Database(format!(
+                    store::Error::Database(format!(
                         "failed to read account {address} while applying EVM state. Cause {error:?}"
                     ))
                 })? {
@@ -204,7 +204,7 @@ impl StateOverlay {
     pub fn add_balance_nonce_deltas(
         current: &mut Account,
         incoming: &Account,
-    ) -> Result<(), CrdtError> {
+    ) -> Result<(), crdt::Error> {
         // Add the balance delta to the initial account's balance.
         current.info.balance = Scalar::with_delta(
             current.info.balance,
@@ -224,7 +224,10 @@ impl StateOverlay {
     }
 
     /// Copies the incoming balance and nonce from a subsequent state.
-    pub fn copy_balance_nonce(current: &mut Account, incoming: &Account) -> Result<(), CrdtError> {
+    pub fn copy_balance_nonce(
+        current: &mut Account,
+        incoming: &Account,
+    ) -> Result<(), crdt::Error> {
         current.info.balance = incoming.info.balance;
         current.info.nonce = incoming.info.nonce;
         Ok(())

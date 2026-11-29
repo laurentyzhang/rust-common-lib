@@ -1,8 +1,8 @@
-use alloy_evm::revm::database_interface::EmptyDB;
 use super::{EvmStateCommitter, StateDb};
 use crate::execution::{ArcologyEvmFactory, ArcologyTx, CallRouter, Recorder, key::Key};
 use crate::planner::scheduler::ID;
 use crate::store::traits::Committer;
+use alloy_evm::revm::database_interface::EmptyDB;
 use alloy_evm::{
     Evm, EvmEnv, EvmFactory,
     revm::{
@@ -112,7 +112,10 @@ fn commit_writes_account_and_storage_to_accumulated_state() {
     changes.insert(address, account);
 
     // The change was executed against a base holding the account.
-    let base = StateDb::new(EvmState::from_iter([(address, Account::from(info.clone()))]));
+    let base = StateDb::new(EvmState::from_iter([(
+        address,
+        Account::from(info.clone()),
+    )]));
     let mut accumulator = EvmStateCommitter::new_parallel(base);
     accumulator.buffer(ID::new(0, 9), changes);
     accumulator.flush().unwrap();

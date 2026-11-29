@@ -1,3 +1,4 @@
+use crate::planner::meta;
 use std::collections::BTreeSet;
 
 use alloy_evm::{
@@ -9,7 +10,7 @@ use alloy_evm::{
 };
 use alloy_primitives::{Address, U256};
 
-use super::{CalleeId, MetaCodec, MetaFieldId};
+use super::{CalleeId, MetaFieldId};
 
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Meta {
@@ -90,8 +91,7 @@ impl Meta {
             id: CalleeId::new(contract, selector),
             ..Self::default()
         };
-        let deferred_peers =
-            Self::load_peers(db, contract, selector, MetaFieldId::DeferredIndex)?;
+        let deferred_peers = Self::load_peers(db, contract, selector, MetaFieldId::DeferredIndex)?;
         let deferred_gas_limit = db
             .storage(
                 contract,
@@ -176,7 +176,9 @@ impl Meta {
                 |slot, value| {
                     let original = match account.storage.get(&slot) {
                         Some(slot) => slot.original_value(),
-                        None => db.storage(contract, slot).map_err(BlockExecutionError::other)?,
+                        None => db
+                            .storage(contract, slot)
+                            .map_err(BlockExecutionError::other)?,
                     };
                     account.storage.insert(
                         slot,
@@ -190,7 +192,7 @@ impl Meta {
     }
 
     fn decode_u64(value: U256, field: &str) -> Result<u64, BlockExecutionError> {
-        MetaCodec::decode_u64(value)
+        meta::Codec::decode_u64(value)
             .ok_or_else(|| BlockExecutionError::msg(format!("{field} exceeds u64")))
     }
 
@@ -201,8 +203,9 @@ impl Meta {
         selector: [u8; 4],
         field: MetaFieldId,
     ) -> Result<Vec<u64>, BlockExecutionError> {
-        field
-            .codec(contract, selector)
-            .decode(|slot| db.storage(contract, slot).map_err(BlockExecutionError::other))
+        field.codec(contract, selector).decode(|slot| {
+            db.storage(contract, slot)
+                .map_err(BlockExecutionError::other)
+        })
     }
 }

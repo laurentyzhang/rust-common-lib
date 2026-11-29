@@ -1,6 +1,6 @@
+use crate::planner::scheduler;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::config::SchedulerConfig;
 use super::job_resolver::{ExecutionMode, ResolvedJob};
 use super::sender::Sender;
 use crate::execution::workload::{Generation, Job, JobSequence};
@@ -181,7 +181,7 @@ impl<'a, Tx> DraftGeneration<'a, Tx> {
         &self,
         source: &Self,
         source_seq_ind: usize,
-        config: &SchedulerConfig,
+        config: &scheduler::Config,
     ) -> Option<usize> {
         if self.job_count() >= config.merge_threshold {
             return None;
@@ -224,7 +224,7 @@ impl<'a, Tx> DraftGeneration<'a, Tx> {
     /// Moves eligible sequences from this source generation into the preceding generation.
     /// Each sequence is removed as a whole and appended to its target in transaction order.
     /// Sequences that cannot merge stay here and continue to constrain later candidates.
-    fn merge_into(&mut self, destination: &mut Self, config: &SchedulerConfig) {
+    fn merge_into(&mut self, destination: &mut Self, config: &scheduler::Config) {
         let mut source_seq_ind = 0;
         while source_seq_ind < self.sequences.len() {
             match destination.find_merge_target(self, source_seq_ind, config) {
@@ -258,7 +258,11 @@ impl<'a, Tx> DraftPlan<'a, Tx> {
     /// Appends generations for a conflict-compatible batch, splitting repeated
     /// deferrable callees when deferral is enabled and recording each job's deferred flag.
     /// A sender's later jobs stay in the same generation as its earlier jobs or a later one.
-    pub(super) fn push_batch(&mut self, batch: Vec<ResolvedJob<'a, Tx>>, config: &SchedulerConfig) {
+    pub(super) fn push_batch(
+        &mut self,
+        batch: Vec<ResolvedJob<'a, Tx>>,
+        config: &scheduler::Config,
+    ) {
         let mut generations = Vec::<DraftGeneration<'a, Tx>>::new();
         let mut sender_floor = BTreeMap::<Sender, usize>::new();
         let mut split_sources = BTreeSet::<usize>::new();
@@ -324,7 +328,7 @@ impl<'a, Tx> DraftPlan<'a, Tx> {
     /// Reduces execution rounds by merging into the immediately preceding retained generation.
     /// Drops generations emptied by merging; partially merged generations remain as
     /// boundaries for subsequent moves. A zero merge threshold disables this pass.
-    pub(super) fn compact(&mut self, config: &SchedulerConfig) {
+    pub(super) fn compact(&mut self, config: &scheduler::Config) {
         if config.merge_threshold == 0 {
             return;
         }

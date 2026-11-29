@@ -1,8 +1,8 @@
+use crate::store;
 use alloy_evm::revm::{database_interface::EmptyDB, state::EvmState};
 
 use super::overlay::StateOverlay;
 use super::store::OverlayWrite;
-use crate::store::StoreError;
 
 mod commit;
 mod database;
@@ -12,7 +12,7 @@ mod slot;
 pub struct StateDb<DB = EmptyDB, Store = EvmState> {
     pub(super) overlay: StateOverlay<Store>,
     pub(super) fallback: Option<DB>,
-    pub(super) commit_error: Option<StoreError>,
+    pub(super) commit_error: Option<store::Error>,
 }
 
 impl StateDb {
@@ -41,7 +41,7 @@ impl<DB, Store> StateDb<DB, Store> {
     }
 
     /// Returns the first commit error, which prevents subsequent commits.
-    pub fn commit_error(&self) -> Option<&StoreError> {
+    pub fn commit_error(&self) -> Option<&store::Error> {
         self.commit_error.as_ref()
     }
 

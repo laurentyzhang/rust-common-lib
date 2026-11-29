@@ -6,7 +6,8 @@ use crate::planner::resolver::{
 };
 use crate::planner::scheduler::{Generation, JobSequence};
 use crate::store::PhysicalStore;
-use crate::store::cache::{ByWeight, CacheKey, CacheVal, PersistentStore};
+use crate::store::key::Key;
+use crate::store::persistent::{ByWeight, CacheKey, CacheVal, PersistentStore};
 use alloy_evm::{
     Evm, EvmEnv, FromRecoveredTx, RecoveredTx,
     block::BlockExecutor,
@@ -25,7 +26,7 @@ use std::sync::Arc;
 
 /// The cache in front of `store`, as the caller keeps it across blocks.
 pub(super) fn cache<DB: PhysicalStore<CacheKey, CacheVal>>(store: &DB) -> PersistentStore<'_> {
-    PersistentStore::new(1 << 20, ByWeight, Default::default(), Some(store))
+    PersistentStore::new(1 << 20, 64, ByWeight, Default::default(), Some(store))
 }
 
 /// Builds the block state shared by a generation's sequences, as `Block::run` does.

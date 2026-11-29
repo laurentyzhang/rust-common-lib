@@ -50,7 +50,10 @@ fn reads_fallback_and_keeps_writes_local() {
     );
     db.commit(EvmState::from_iter([(owner, changes)]));
     assert_eq!(db.basic(owner).unwrap().unwrap().balance, U256::from(99));
-    assert_eq!(db.basic_ref(owner).unwrap().unwrap().balance, U256::from(99));
+    assert_eq!(
+        db.basic_ref(owner).unwrap().unwrap().balance,
+        U256::from(99)
+    );
     assert_eq!(db.read(owner, U256::from(7)).unwrap(), U256::ZERO);
     assert_eq!(db.read(owner, U256::from(8)).unwrap(), U256::from(80));
     assert_eq!(

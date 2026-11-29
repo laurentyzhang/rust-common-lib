@@ -28,8 +28,16 @@ fn commit_applies_scalar_materialization_and_keeps_other_slots() {
     fn requires_state_db<T: StateDB>() {}
     requires_state_db::<StateDb>();
 
-    let value = scalar::KeyCodec::encode(Namespace::U256, scalar::Property::Value as u8, Address::ZERO);
-    let delta = scalar::KeyCodec::encode(Namespace::U256, scalar::Property::PosDelta as u8, Address::ZERO);
+    let value = scalar::KeyCodec::encode(
+        Namespace::U256,
+        scalar::Property::Value as u8,
+        Address::ZERO,
+    );
+    let delta = scalar::KeyCodec::encode(
+        Namespace::U256,
+        scalar::Property::PosDelta as u8,
+        Address::ZERO,
+    );
     let ordinary = U256::from(7);
     let mut db = StateDb::new(changes(&[
         (value, U256::ZERO, U256::from(42)),
@@ -131,8 +139,16 @@ fn commit_updates_code_and_keeps_it_when_not_loaded_again() {
 
 #[test]
 fn commit_rebases_slots_on_fallback_and_keeps_their_originals() {
-    let delta = scalar::KeyCodec::encode(Namespace::U256, scalar::Property::PosDelta as u8, Address::ZERO);
-    let value = scalar::KeyCodec::encode(Namespace::U256, scalar::Property::Value as u8, Address::ZERO);
+    let delta = scalar::KeyCodec::encode(
+        Namespace::U256,
+        scalar::Property::PosDelta as u8,
+        Address::ZERO,
+    );
+    let value = scalar::KeyCodec::encode(
+        Namespace::U256,
+        scalar::Property::Value as u8,
+        Address::ZERO,
+    );
     let ordinary = U256::from(7);
     let fallback = StateDb::new(changes(&[
         (delta, U256::ZERO, U256::from(10)),

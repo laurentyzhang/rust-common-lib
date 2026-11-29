@@ -1,11 +1,10 @@
-use super::{Applier, Delta, Indexer, KeyCodec, Property, Converter};
-use std::collections::BTreeMap;
-use crate::store::SlotStore;
+use super::{Applier, Converter, Delta, Indexer, KeyCodec, Property};
 use crate::execution::{
-    ApiAddress, ApplyDelta, CallInput, CallOutput, CallRouter, CallScheme, FormatConverter, EvmStateCommitter, ISet,
-    Recorder, SetHandler, StateDb,
+    ApiAddress, ApplyDelta, CallInput, CallOutput, CallRouter, CallScheme, EvmStateCommitter,
+    FormatConverter, ISet, Recorder, SetHandler, StateDb,
 };
 use crate::planner::scheduler::ID;
+use crate::store::SlotStore;
 use crate::store::traits::Committer;
 use alloy_evm::{
     EvmInternals,
@@ -18,6 +17,7 @@ use alloy_evm::{
 };
 use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_sol_types::{SolCall, SolValue};
+use std::collections::BTreeMap;
 
 const OWNER: Address = Address::repeat_byte(0x11);
 
@@ -56,7 +56,10 @@ fn call<T: SolValue + From<<T::SolType as alloy_sol_types::SolType>::RustType>>(
 }
 
 /// Runs `f` against OWNER's storage through a fresh `EvmInternals` over `journal`.
-fn with_internals<R>(journal: &mut Journal<EmptyDB>, f: impl FnOnce(&mut EvmInternals<'_>) -> R) -> R {
+fn with_internals<R>(
+    journal: &mut Journal<EmptyDB>,
+    f: impl FnOnce(&mut EvmInternals<'_>) -> R,
+) -> R {
     let (block, tx) = (BlockEnv::default(), TxEnv::default());
     let cfg: CfgEnv = CfgEnv::default();
     f(&mut EvmInternals::new(journal, &block, &cfg, &tx))
@@ -67,13 +70,23 @@ fn with_internals<R>(journal: &mut Journal<EmptyDB>, f: impl FnOnce(&mut EvmInte
 fn commit(journal: &mut Journal<EmptyDB>, set: B256, elements: &[u64]) {
     let id = KeyCodec::derive_key(set.into());
     with_internals(journal, |internals| {
-        let write = |internals: &mut EvmInternals<'_>, key, value| internals.write(OWNER, key, value).unwrap();
+        let write = |internals: &mut EvmInternals<'_>, key, value| {
+            internals.write(OWNER, key, value).unwrap()
+        };
         write(internals, KeyCodec::length(id), U256::from(elements.len()));
         write(internals, KeyCodec::head(id), U256::from(elements[0]));
-        write(internals, KeyCodec::tail(id), U256::from(*elements.last().unwrap()));
+        write(
+            internals,
+            KeyCodec::tail(id),
+            U256::from(*elements.last().unwrap()),
+        );
         for pair in elements.windows(2) {
             // A Node of 0 stays empty.
-            write(internals, KeyCodec::element(Property::Node, id, U256::from(pair[0])), U256::from(pair[1]));
+            write(
+                internals,
+                KeyCodec::element(Property::Node, id, U256::from(pair[0])),
+                U256::from(pair[1]),
+            );
         }
         Converter::expand(internals, OWNER, KeyCodec::length(id)).unwrap();
     });
@@ -105,17 +118,23 @@ fn length(journal: &mut Journal<EmptyDB>, set: B256) -> U256 {
     call::<U256>(journal, &ISet::lengthCall { set })
 }
 
-/// Traverses `set` with first/next through the handler.
+/// Reads `set`'s live elements in order with `at` through the handler, up to the first position
+/// past the end.
 fn elements(journal: &mut Journal<EmptyDB>, set: B256) -> Vec<u64> {
     let decode = |output: CallOutput| <(bool, U256)>::abi_decode_params(&output.output).unwrap();
     let mut found = Vec::new();
-    let mut cursor = decode(invoke(journal, &ISet::firstCall { set }, CallScheme::StaticCall));
-    while cursor.0 {
-        found.push(cursor.1.to::<u64>());
-        let call = ISet::nextCall { set, element: cursor.1 };
-        cursor = decode(invoke(journal, &call, CallScheme::StaticCall));
+    loop {
+        let index = U256::from(found.len());
+        let (live, element) = decode(invoke(
+            journal,
+            &ISet::atCall { set, index },
+            CallScheme::StaticCall,
+        ));
+        if !live {
+            return found;
+        }
+        found.push(element.to::<u64>());
     }
-    found
 }
 
 #[test]
@@ -136,7 +155,10 @@ fn key_layout_groups_slots_by_set() {
     );
 
     // Log keys carry the index in the 16-byte field.
-    let log = KeyCodec::delta(Property::DeltaAdded, set).key(3).unwrap().to_be_bytes::<32>();
+    let log = KeyCodec::delta(Property::DeltaAdded, set)
+        .key(3)
+        .unwrap()
+        .to_be_bytes::<32>();
     assert_eq!(&log[7..13], &set);
     assert_eq!(log[13], Property::DeltaAdded as u8);
     assert_eq!(&log[14..30], &3u128.to_be_bytes());
@@ -151,7 +173,10 @@ fn key_layout_groups_slots_by_set() {
         bad[reserved] = 1;
         assert_eq!(KeyCodec::decode(U256::from_be_bytes(bad)), None);
     }
-    assert_ne!(KeyCodec::length(set), KeyCodec::length(KeyCodec::derive_key(U256::from(2))));
+    assert_ne!(
+        KeyCodec::length(set),
+        KeyCodec::length(KeyCodec::derive_key(U256::from(2)))
+    );
 }
 
 #[test]
@@ -196,7 +221,10 @@ fn pending_additions_cancel_and_re_add_at_new_positions() {
     assert_eq!(elements(&mut journal, set), [8, 7]);
 
     let id = KeyCodec::derive_key(set.into());
-    let delta = with_internals(&mut journal, |internals| Indexer::delta(internals, OWNER, id)).unwrap();
+    let delta = with_internals(&mut journal, |internals| {
+        Indexer::delta(internals, OWNER, id)
+    })
+    .unwrap();
     assert_eq!(
         delta.added.slots(),
         &[None, Some(U256::from(8)), Some(U256::from(7))]
@@ -230,9 +258,15 @@ fn committed_elements_are_staged_for_removal_and_restored_by_insert() {
     assert_eq!(elements(&mut journal, set), [9, 10, 12]);
 
     let id = KeyCodec::derive_key(set.into());
-    let delta = with_internals(&mut journal, |internals| Indexer::delta(internals, OWNER, id)).unwrap();
+    let delta = with_internals(&mut journal, |internals| {
+        Indexer::delta(internals, OWNER, id)
+    })
+    .unwrap();
     assert_eq!(delta.added.slots(), &[Some(U256::from(12))]);
-    assert_eq!(delta.removed.iter().copied().collect::<Vec<_>>(), [U256::from(11)]);
+    assert_eq!(
+        delta.removed.iter().copied().collect::<Vec<_>>(),
+        [U256::from(11)]
+    );
 }
 
 #[test]
@@ -258,8 +292,8 @@ fn element_zero_is_a_regular_member() {
 fn pending_logs_keep_one_element_per_word() {
     let mut journal: Journal<EmptyDB> = Journal::new(EmptyDB::default());
     let set = B256::repeat_byte(1);
-    commit(&mut journal, set, &[30, 10, 20]);
-    for (element, insert) in [(7, true), (8, true), (7, false), (20, false), (10, false)] {
+    commit(&mut journal, set, &[30, 20, 10]);
+    for (element, insert) in [(7, true), (8, true), (7, false), (10, false), (20, false)] {
         assert!(stage(&mut journal, set, element, insert));
     }
 
@@ -269,12 +303,40 @@ fn pending_logs_keep_one_element_per_word() {
         let key = KeyCodec::delta(property, id).key(index).unwrap();
         with_internals(journal, |internals| internals.read(OWNER, key).unwrap())
     };
-    let added = (0..3).map(|i| read(&mut journal, Property::DeltaAdded, i)).collect::<Vec<_>>();
+    let added = (0..3)
+        .map(|i| read(&mut journal, Property::DeltaAdded, i))
+        .collect::<Vec<_>>();
     assert_eq!(added, [U256::from(64), U256::ZERO, U256::from(8)]); // 7 cancelled: zero word.
-    let cancelled = (0..2).map(|i| read(&mut journal, Property::DeltaCancelled, i)).collect::<Vec<_>>();
+    let cancelled = (0..2)
+        .map(|i| read(&mut journal, Property::DeltaCancelled, i))
+        .collect::<Vec<_>>();
     assert_eq!(cancelled, [U256::from(32), U256::from(0b1)]); // Position 0 is cancelled.
-    let removals = (0..3).map(|i| read(&mut journal, Property::PendingRemovals, i)).collect::<Vec<_>>();
-    assert_eq!(removals, [U256::from(64), U256::from(10), U256::from(20)]); // Ascending.
+    let removals = (0..3)
+        .map(|i| read(&mut journal, Property::PendingRemovals, i))
+        .collect::<Vec<_>>();
+    assert_eq!(removals, [U256::from(64), U256::from(20), U256::from(10)]); // By index position.
+}
+
+#[test]
+fn at_skips_pending_removals_and_cancelled_additions() {
+    let mut journal: Journal<EmptyDB> = Journal::new(EmptyDB::default());
+    let set = B256::repeat_byte(1);
+    commit(&mut journal, set, &[1, 2, 3, 4, 5, 6]);
+    exist(&mut journal);
+    for (element, insert) in [
+        (5, false),
+        (2, false),
+        (9, true),
+        (7, true),
+        (9, false),
+        (3, false),
+        (8, true),
+    ] {
+        assert!(stage(&mut journal, set, element, insert));
+    }
+    // 2, 3 and 5 are pending removal; 9 is cancelled.
+    assert_eq!(elements(&mut journal, set), vec![1, 4, 6, 7, 8]);
+    assert_eq!(length(&mut journal, set), U256::from(5));
 }
 
 /// Returns a journal seeded with `set` committed as `elements`, standing in for one sequence.
@@ -310,7 +372,14 @@ fn reload(state: &EvmState) -> Journal<EmptyDB> {
         }
     });
     // The slots are the base's, as a load through the fallback would read them.
-    for slot in journal.inner.state.get_mut(&OWNER).unwrap().storage.values_mut() {
+    for slot in journal
+        .inner
+        .state
+        .get_mut(&OWNER)
+        .unwrap()
+        .storage
+        .values_mut()
+    {
         slot.original_value = slot.present_value;
     }
     exist(&mut journal);
@@ -327,7 +396,10 @@ fn compact(merged: EvmState) -> EvmState {
     let storage = &mut persisted.get_mut(&OWNER).unwrap().storage;
     storage.retain(|&key, _| {
         KeyCodec::decode(key).is_some_and(|(_, property, ..)| {
-            matches!(property, Property::Length | Property::Head | Property::Tail | Property::Node)
+            matches!(
+                property,
+                Property::Length | Property::Head | Property::Tail | Property::Node
+            )
         })
     });
     storage.extend(list);
@@ -356,15 +428,30 @@ fn sequences_merge_into_the_block_index_and_persist_as_the_committed_list() {
     assert!(stage(&mut b, set, 1, false));
 
     let mut committer = EvmStateCommitter::with_target(base, EmptyDB::default());
-    committer.buffer(ID { sequence: 1, ..ID::new(0, 1) }, a.inner.state);
-    committer.buffer(ID { sequence: 2, ..ID::new(0, 2) }, b.inner.state);
+    committer.buffer(
+        ID {
+            sequence: 1,
+            ..ID::new(0, 1)
+        },
+        a.inner.state,
+    );
+    committer.buffer(
+        ID {
+            sequence: 2,
+            ..ID::new(0, 2)
+        },
+        b.inner.state,
+    );
     committer.flush().unwrap();
     let merged = committer.into_inner();
 
     // The generation only merges the pending changes: the committed index stays as it was.
     let index = KeyCodec::delta(Property::Index, id);
     for (at, element) in [(0, 96), (1, 1), (2, 2), (3, 3)] {
-        assert_eq!(merged[&OWNER].storage[&index.key(at).unwrap()].present_value, U256::from(element));
+        assert_eq!(
+            merged[&OWNER].storage[&index.key(at).unwrap()].present_value,
+            U256::from(element)
+        );
     }
     let mut next = reload(&merged);
     assert_eq!(elements(&mut next, set), vec![3, 4, 5]);
@@ -390,7 +477,10 @@ fn sequences_merge_into_the_block_index_and_persist_as_the_committed_list() {
     assert!(db.inner()[&OWNER].storage.iter().all(|(&key, value)| {
         value.present_value.is_zero()
             || KeyCodec::decode(key).is_some_and(|(_, property, ..)| {
-                matches!(property, Property::Length | Property::Head | Property::Tail | Property::Node)
+                matches!(
+                    property,
+                    Property::Length | Property::Head | Property::Tail | Property::Node
+                )
             })
     }));
     assert_eq!(elements(&mut reload(db.inner()), set), vec![2, 3, 4, 5]);
@@ -403,7 +493,8 @@ fn persist_links_element_zero_as_an_empty_node() {
     let mut journal = sequence(set, &[7]);
     assert!(stage(&mut journal, set, 0, true));
     assert!(stage(&mut journal, set, 8, true));
-    let mut committer = EvmStateCommitter::with_target(sequence(set, &[7]).inner.state, EmptyDB::default());
+    let mut committer =
+        EvmStateCommitter::with_target(sequence(set, &[7]).inner.state, EmptyDB::default());
     committer.buffer(ID::new(0, 1), journal.inner.state);
     committer.flush().unwrap();
 
@@ -429,7 +520,22 @@ fn merged_deltas_apply_like_the_sequences_in_turn() {
     assert!(stage(&mut b, set, 6, true));
     assert!(stage(&mut b, set, 6, false));
     assert!(stage(&mut b, set, 1, false));
-    let states = [(ID { sequence: 1, ..ID::new(0, 1) }, &a.inner.state), (ID { sequence: 2, ..ID::new(0, 2) }, &b.inner.state)];
+    let states = [
+        (
+            ID {
+                sequence: 1,
+                ..ID::new(0, 1)
+            },
+            &a.inner.state,
+        ),
+        (
+            ID {
+                sequence: 2,
+                ..ID::new(0, 2)
+            },
+            &b.inner.state,
+        ),
+    ];
 
     // Applied one sequence at a time.
     let mut in_turn = StateDb::new(base.clone());
@@ -471,8 +577,24 @@ fn the_same_addition_from_two_states_is_indexed_once() {
 
     // Both states add 4; the lower ID's copy is kept and Length counts it once.
     let mut delta = Delta::default();
-    Applier::merge_delta_from(&mut delta, ID { sequence: 2, ..ID::new(0, 2) }, &b.inner.state[&OWNER].storage).unwrap();
-    Applier::merge_delta_from(&mut delta, ID { sequence: 1, ..ID::new(0, 1) }, &a.inner.state[&OWNER].storage).unwrap();
+    Applier::merge_delta_from(
+        &mut delta,
+        ID {
+            sequence: 2,
+            ..ID::new(0, 2)
+        },
+        &b.inner.state[&OWNER].storage,
+    )
+    .unwrap();
+    Applier::merge_delta_from(
+        &mut delta,
+        ID {
+            sequence: 1,
+            ..ID::new(0, 1)
+        },
+        &a.inner.state[&OWNER].storage,
+    )
+    .unwrap();
     let mut db = StateDb::new(base);
     Applier::apply(&mut db, OWNER, delta).unwrap();
     let mut next = reload(db.inner());

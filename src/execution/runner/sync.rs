@@ -1,0 +1,106 @@
+//! Synchronous end-to-end runner: executes a batch, then commits it to the persistent store before
+//! the next batch runs.
+
+use crate::store;
+use alloy_evm::block::{BlockExecutorFactory, ExecutableTxParts};
+use alloy_evm::revm::context_interface::Transaction;
+use alloy_evm::{Database, EvmFactory};
+use alloy_op_evm::OpBlockExecutionCtx;
+use alloy_primitives::B256;
+use rayon::ThreadPool;
+use std::io::Error;
+use std::path::Path;
+
+use super::genesis;
+use crate::execution::{
+    ArcologyEvmFactory, ArcologyParaBlockExecutor, ParaBlockConfig,
+    op::backend::PostExecEvmFactoryAdapter,
+    workload::{JobResult, ReceiptStatus},
+};
+use crate::planner::Planner;
+use crate::store::committer::PersistentStoreCommitter;
+use crate::store::persistent::PersistentStore;
+use crate::store::traits::Committer;
+
+/// Everything a batch needs from execution to the persistent store: the executor's inputs, the
+/// planner, the persistent store execution reads, and the committer that writes it.
+pub struct SyncBlockRunner<'a, F, PDB: Database, S> {
+    pub factory: F,
+    pub pool: ThreadPool,
+    pub set_cumulative: S,
+    pub planner: Planner<PDB>,
+    pub store: &'a PersistentStore<'a>,
+    pub committer: PersistentStoreCommitter<'a>,
+}
+
+/// Runs batches end to end, one at a time.
+impl<F, PDB, S> SyncBlockRunner<'_, F, PDB, S>
+where
+    F: BlockExecutorFactory<EvmFactory = PostExecEvmFactoryAdapter<ArcologyEvmFactory>>
+        + Send
+        + Sync,
+    for<'b> F: BlockExecutorFactory<ExecutionCtx<'b> = OpBlockExecutionCtx>,
+    <F::EvmFactory as EvmFactory>::Spec: Clone + Send + Sync,
+    <F::EvmFactory as EvmFactory>::BlockEnv: Clone + Send + Sync,
+    PDB: Database,
+    F::Receipt: Clone + Send + ReceiptStatus,
+    S: Fn(&mut F::Receipt, u64),
+{
+    /// Executes `transactions` as the batch numbered by the block env over `store`, buffers its
+    /// changes in the committer, and commits it; returns the results and the state root.
+    pub fn run<TxEnv, R>(
+        &mut self,
+        config: &ParaBlockConfig<F>,
+        transactions: impl IntoIterator<Item = (TxEnv, R)>,
+    ) -> Result<
+        (
+            Vec<JobResult<F::Receipt, <F::EvmFactory as EvmFactory>::HaltReason>>,
+            Option<B256>,
+        ),
+        Error,
+    >
+    where
+        TxEnv: Transaction,
+        (TxEnv, R): Send + ExecutableTxParts<<F::EvmFactory as EvmFactory>::Tx, F::Transaction>,
+    {
+        let batch: u64 = config
+            .env
+            .block_env
+            .number
+            .try_into()
+            .map_err(|_| Error::other("block number exceeds u64"))?;
+        let (results, changes) = ArcologyParaBlockExecutor::execute_block(
+            &self.factory,
+            config,
+            &self.pool,
+            &self.set_cumulative,
+            self.store,
+            &mut self.planner,
+            transactions,
+        )?;
+        self.committer.buffer(batch, changes);
+        let root = self
+            .commit_block(vec![batch])
+            .map_err(|error| Error::other(format!("failed to commit batch {batch}. {error}")))?;
+        Ok((results, root))
+    }
+
+    /// At block end, stages the `accepted` batches in the committer, then flushes it; returns the
+    /// state root. Nothing may read until it returns.
+    pub fn commit_block(&mut self, accepted: Vec<u64>) -> Result<Option<B256>, store::Error> {
+        self.committer.stage(accepted)?;
+        self.committer.flush()
+    }
+
+    /// Commits the accounts of the genesis file at `path` as batch 0, before any block runs;
+    /// returns the genesis state root.
+    pub fn genesis(&mut self, path: impl AsRef<Path>) -> Result<Option<B256>, Error> {
+        self.committer.buffer(0, genesis::load(path)?);
+        self.commit_block(vec![0])
+            .map_err(|error| Error::other(format!("failed to commit the genesis. {error}")))
+    }
+}
+
+#[cfg(all(test, feature = "mdbx"))]
+#[path = "tests/sync.rs"]
+mod tests;

@@ -1,16 +1,16 @@
-pub mod cache;
-pub mod codec;
+pub mod committer;
 pub mod error;
 pub mod key;
 #[cfg(feature = "mdbx")]
 pub mod mdbx;
+pub mod persistent;
 pub mod traits;
-pub mod writer;
 
-pub use codec::{IdentityCodec, StoreCodec};
-pub use error::StoreError;
+pub use committer::PersistentStoreCommitter;
+pub use error::Error;
 #[cfg(feature = "mdbx")]
-pub use mdbx::local::store::{LocalMdbxCommitter, LocalMdbxStore};
+pub use mdbx::local::db::LocalMdbxStore;
+#[cfg(feature = "mdbx")]
+pub use mdbx::local::store::LocalMdbxCommitter;
+pub use persistent::PhysicalStoreCacheCommitter;
 pub use traits::{PhysicalStore, SlotStore};
-pub use cache::PhysicalStoreCacheCommitter;
-pub use writer::CachedStoreWriter;

@@ -1,6 +1,6 @@
 use strum_macros::{EnumIter, FromRepr};
 
-use crate::namespace::{Namespace, NamespaceCodec};
+use crate::namespace::{self, Namespace};
 
 use alloy_primitives::{Address, U256};
 
@@ -25,7 +25,8 @@ impl ApiAddress {
     }
 
     pub fn is_api_storage_key(key: U256) -> bool {
-        NamespaceCodec::decode(key).is_some_and(|(namespace, _)| Self::try_from(namespace).is_ok())
+        namespace::Codec::decode(key)
+            .is_some_and(|(namespace, _)| Self::try_from(namespace).is_ok())
     }
 
     /// Builds the canonical low Arcology address for a one-byte suffix.

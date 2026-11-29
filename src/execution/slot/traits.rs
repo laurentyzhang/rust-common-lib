@@ -1,14 +1,14 @@
 //! Traits implemented by the CRDT namespaces stored in EVM slots.
 
+use crate::common::codec;
+use crate::store;
 use std::fmt::Debug;
 
 use alloy_evm::revm::state::EvmStorage;
 use alloy_primitives::{Address, U256};
 
-use crate::common::codec::CodecError;
-use crate::store::SlotStore;
 use crate::execution::workload::ID;
-use crate::store::StoreError;
+use crate::store::SlotStore;
 
 /// Collects accepted states' changes to one CRDT namespace and writes them once into the shared
 /// EVM state's pending deltas; only the persistent store applies them. Every CRDT namespace has
@@ -19,11 +19,19 @@ pub trait ApplyDelta {
 
     /// Reads one accepted state's own changes over its base, among `slots` in this namespace, into
     /// `delta`, tagged with the state's `id`; touches no store.
-    fn merge_delta_from(delta: &mut Self::Delta, id: ID, slots: &EvmStorage) -> Result<(), CodecError>;
+    fn merge_delta_from(
+        delta: &mut Self::Delta,
+        id: ID,
+        slots: &EvmStorage,
+    ) -> Result<(), codec::Error>;
 
     /// Writes `owner`'s collected `delta` into the pending deltas in `store`; the committed values
     /// stay unchanged.
-    fn apply<S: SlotStore>(store: &mut S, owner: Address, delta: Self::Delta) -> Result<(), StoreError>
+    fn apply<S: SlotStore>(
+        store: &mut S,
+        owner: Address,
+        delta: Self::Delta,
+    ) -> Result<(), store::Error>
     where
         S::Error: Debug;
 }
@@ -38,7 +46,7 @@ pub trait FormatConverter {
     /// expanded.
     fn expand<S: SlotStore>(store: &mut S, owner: Address, key: U256) -> Result<(), S::Error>
     where
-        S::Error: From<CodecError>;
+        S::Error: From<codec::Error>;
 
     /// Applies `owner`'s `delta` to its committed values in `store` and returns the changed ones in
     /// the compact format.
@@ -46,7 +54,7 @@ pub trait FormatConverter {
         store: &mut S,
         owner: Address,
         delta: Self::Delta,
-    ) -> Result<EvmStorage, StoreError>
+    ) -> Result<EvmStorage, store::Error>
     where
         S::Error: Debug;
 
@@ -56,7 +64,7 @@ pub trait FormatConverter {
         store: &mut S,
         owner: Address,
         delta: Self::Delta,
-    ) -> Result<EvmStorage, StoreError>
+    ) -> Result<EvmStorage, store::Error>
     where
         S::Error: Debug;
 }

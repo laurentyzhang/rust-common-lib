@@ -1,4 +1,5 @@
-use crate::crdt::state::{CrdtError, DeltaOp, NumericError};
+use crate::crdt;
+use crate::crdt::state::{DeltaOp, NumericError};
 
 /// A value type that can be stored in a [`super::Scalar`] CRDT.
 pub trait Type: Copy + std::fmt::Debug + std::fmt::Display + Ord {
@@ -20,5 +21,5 @@ pub trait Type: Copy + std::fmt::Debug + std::fmt::Display + Ord {
         }
     }
 
-    fn state_error(error: NumericError) -> CrdtError;
+    fn state_error(error: NumericError) -> crdt::Error;
 }

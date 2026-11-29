@@ -1,13 +1,15 @@
+use crate::store;
 use std::collections::HashMap;
 
 use super::*;
 use crate::execution::set::{Indexer, KeyCodec, Property};
 use alloy_evm::revm::state::{Account, AccountInfo, EvmStorageSlot};
+use quick_cache::UnitWeighter;
 
 struct MapStore(HashMap<u64, u64>);
 
 impl PhysicalStore<u64, u64> for MapStore {
-    fn get(&self, key: &u64) -> Result<Option<u64>, StoreError> {
+    fn get(&self, key: &u64) -> Result<Option<u64>, store::Error> {
         Ok(self.0.get(key).copied())
     }
 }
@@ -15,14 +17,19 @@ impl PhysicalStore<u64, u64> for MapStore {
 #[test]
 fn consuming_and_rebuilding_cached_store_preserves_cache_and_fallback() {
     let mut fallback = MapStore(HashMap::from([(1, 10)]));
-    let store =
-        PhysicalCachedStore::<_, _>::new(4, UnitWeighter, Default::default(), Some(&fallback));
+    let store = PersistentStore::<_, _, UnitWeighter, unsync::DefaultLifecycle<_, _>, Plain>::new(
+        4,
+        64,
+        UnitWeighter,
+        Default::default(),
+        Some(&fallback),
+    );
 
     assert_eq!(store.get_with(&1, |value| *value), Ok(Some(10)));
     let cache = store.into_cache();
 
     fallback.0.insert(2, 20);
-    let store = PhysicalCachedStore::from_cache(cache, Some(&fallback));
+    let store = PersistentStore::from_cache(cache, Some(&fallback));
 
     assert_eq!(store.get_with(&1, |value| *value), Ok(Some(10)));
     assert_eq!(store.get_with(&2, |value| *value), Ok(Some(20)));
@@ -70,7 +77,9 @@ fn cached_set(cache: &PersistentStore<'_>) -> Vec<(Property, U256)> {
         .get_with(&CacheKey::Set(OWNER, SET), |value| match value {
             CacheVal::Set(slots) => slots
                 .iter()
-                .filter_map(|(&key, slot)| KeyCodec::decode(key).map(|(_, property, _)| (property, slot.present_value)))
+                .filter_map(|(&key, slot)| {
+                    KeyCodec::decode(key).map(|(_, property, _)| (property, slot.present_value))
+                })
                 .collect(),
             _ => Vec::new(),
         })
@@ -81,12 +90,8 @@ fn cached_set(cache: &PersistentStore<'_>) -> Vec<(Property, U256)> {
 #[test]
 fn the_cache_commits_deltas_into_its_index_without_holes() {
     let store = store();
-    let mut committer = PhysicalStoreCacheCommitter::new(PersistentStore::new(
-        1 << 20,
-        ByWeight,
-        Default::default(),
-        Some(&store),
-    ));
+    let cache = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&store));
+    let mut committer = PhysicalStoreCacheCommitter::new(&cache);
     let read = |committer: &PhysicalStoreCacheCommitter<'_>, key: U256| {
         committer.cache().storage_ref(OWNER, key).unwrap()
     };
@@ -123,7 +128,10 @@ fn the_cache_commits_deltas_into_its_index_without_holes() {
     committer.flush().unwrap();
     assert_eq!(read(&committer, KeyCodec::length(SET)), U256::from(3));
     for (at, element) in [(1, 20), (2, 30), (3, 40)] {
-        assert_eq!(read(&committer, index.key(at).unwrap()), U256::from(element));
+        assert_eq!(
+            read(&committer, index.key(at).unwrap()),
+            U256::from(element)
+        );
         assert_eq!(read(&committer, position(element)), U256::from(at));
     }
 }
@@ -131,8 +139,8 @@ fn the_cache_commits_deltas_into_its_index_without_holes() {
 #[test]
 fn a_write_skips_sets_the_cache_does_not_hold() {
     let store = store();
-    let mut cache = PersistentStore::<1>::new(1 << 20, ByWeight, Default::default(), Some(&store));
-    let cached = |cache: &PersistentStore<'_, 1>, key: &CacheKey| {
+    let cache = <PersistentStore>::new(1 << 20, 1, ByWeight, Default::default(), Some(&store));
+    let cached = |cache: &PersistentStore<'_>, key: &CacheKey| {
         cache.shards[0].read().unwrap().contains_key(key)
     };
     let length = KeyCodec::length(SET);
@@ -159,4 +167,34 @@ fn a_write_skips_sets_the_cache_does_not_hold() {
         U256::from(1)
     );
     assert_eq!(cache.storage_ref(OWNER, length).unwrap(), U256::from(2));
+}
+
+#[test]
+fn a_scalar_delta_reads_as_zero_and_is_never_loaded() {
+    use crate::execution::scalar;
+    use crate::namespace::Namespace;
+
+    let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::U256, U256::from(9)));
+    // A store that still holds a delta, as one written before deltas stopped reaching it.
+    let mut account = Account::from(AccountInfo {
+        balance: U256::from(1),
+        ..Default::default()
+    });
+    let slot = |value: u64| EvmStorageSlot::new(U256::from(value), Default::default());
+    account.storage.insert(slots.pos_delta, slot(5));
+    account.storage.insert(slots.value, slot(3));
+    let store = StateDb::new(EvmState::from_iter([(OWNER, account)]));
+    let cache = <PersistentStore>::new(1 << 20, 1, ByWeight, Default::default(), Some(&store));
+
+    assert_eq!(
+        cache.storage_ref(OWNER, slots.pos_delta).unwrap(),
+        U256::ZERO
+    );
+    assert_eq!(
+        cache.storage_ref(OWNER, slots.value).unwrap(),
+        U256::from(3)
+    );
+    let shard = cache.shards[0].read().unwrap();
+    assert!(!shard.contains_key(&CacheKey::Slot(OWNER, slots.pos_delta)));
+    assert!(shard.contains_key(&CacheKey::Slot(OWNER, slots.value)));
 }

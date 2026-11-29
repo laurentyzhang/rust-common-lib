@@ -1,5 +1,6 @@
 use super::Type;
-use crate::crdt::state::{CrdtError, DeltaOp, NumericError};
+use crate::crdt;
+use crate::crdt::state::{DeltaOp, NumericError};
 
 impl Type for u64 {
     type Magnitude = u64;
@@ -19,7 +20,7 @@ impl Type for u64 {
         larger - smaller
     }
 
-    fn state_error(error: NumericError) -> CrdtError {
-        CrdtError::U64(error)
+    fn state_error(error: NumericError) -> crdt::Error {
+        crdt::Error::U64(error)
     }
 }

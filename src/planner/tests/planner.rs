@@ -1,8 +1,10 @@
-use crate::crdt::state::{CrdtError, NumericError};
-use alloy_evm::revm::database_interface::EmptyDB;
 use super::*;
+use crate::common::codec;
+use crate::crdt;
+use crate::crdt::state::NumericError;
+use crate::planner::meta;
+use crate::planner::scheduler;
 use crate::{
-    common::codec::CodecError,
     crdt::{
         Scalar,
         state::{CrdtDelta, CrdtValue, DeltaOp, Status, Tracked, status::reduce_to_statuses},
@@ -10,15 +12,16 @@ use crate::{
     execution::{EvmStateCommitter, StateDb, output::ExecutionOutput},
     namespace::Namespace,
     planner::{
-        meta::{CalleeId, Meta, MetaCodec, MetaFieldId as Property},
+        meta::{CalleeId, Meta, MetaFieldId as Property},
         resolver::{
-            AccessConflict, Checker, CommitDecision, CommitVerdict, Reason,
-            accepted_ids, rejected_ids,
+            AccessConflict, Checker, CommitDecision, CommitVerdict, Reason, accepted_ids,
+            rejected_ids,
         },
         scheduler::ID,
     },
-    store::traits::Committer,
+    store::{key::Key, traits::Committer},
 };
+use alloy_evm::revm::database_interface::EmptyDB;
 use alloy_evm::revm::{
     DatabaseCommit,
     state::{Account, EvmState, EvmStorageSlot},
@@ -53,7 +56,7 @@ fn store_peers(
             account
                 .storage
                 .insert(slot, EvmStorageSlot::new(value, Default::default()));
-            Ok::<_, CodecError>(())
+            Ok::<_, codec::Error>(())
         })
         .unwrap();
 }
@@ -70,11 +73,23 @@ fn meta_loads_all_stored_fields_for_a_function() {
     let host = Address::repeat_byte(0x11);
     let selector = 10u32.to_be_bytes();
     let mut account = Account::default();
-    store_peers(&mut account, Property::ConflictIndex, host, selector, vec![1, 2, 3, 4, 5]);
-    store_peers(&mut account, Property::DeferredIndex, host, selector, vec![6, 7]);
+    store_peers(
+        &mut account,
+        Property::ConflictIndex,
+        host,
+        selector,
+        vec![1, 2, 3, 4, 5],
+    );
+    store_peers(
+        &mut account,
+        Property::DeferredIndex,
+        host,
+        selector,
+        vec![6, 7],
+    );
     account.storage.insert(
         Property::DeferredGasLimit.slot(host, selector, 0),
-        EvmStorageSlot::new(MetaCodec::encode_u64(123), Default::default()),
+        EvmStorageSlot::new(meta::Codec::encode_u64(123), Default::default()),
     );
     let mut db = StateDb::new(EvmState::from_iter([(host, account)]));
 
@@ -102,7 +117,7 @@ fn job(id: u64, contract: Address, selector: u32) -> Job<()> {
     }
 }
 
-fn record(id: u64, key: u64, remove: bool) -> ExecutionOutput<u64, Tracked<Status, Status>> {
+fn record(id: u64, key: u64, remove: bool) -> ExecutionOutput<Key, Tracked<Status, Status>> {
     let mut tracked = Tracked::new_owned_existing(CrdtValue::from(Scalar::<U256>::default()), id);
     if remove {
         tracked.remove().unwrap();
@@ -115,7 +130,7 @@ fn record(id: u64, key: u64, remove: bool) -> ExecutionOutput<u64, Tracked<Statu
             sequence: id,
             ..ID::new(0, id)
         },
-        key,
+        key: Key::Block(key),
         gas_used: 0,
         accumulated_gas: 0,
         data: tracked.clone_with_states(snapshots),
@@ -129,7 +144,7 @@ fn deposits_run_first_in_original_order() {
     let mut second = job(3, contract, 3);
     first.is_l1_deposit = true;
     second.is_l1_deposit = true;
-    let mut planner = Planner::<_, u64>::new(StateDb::default(), Default::default());
+    let mut planner = Planner::new(StateDb::default(), Default::default());
     let plan = planner
         .plan([second, job(2, contract, 2), first, job(0, contract, 0)])
         .unwrap();
@@ -159,7 +174,7 @@ fn deposits_run_first_in_original_order() {
 
 #[test]
 fn deposit_only_and_empty_plans() {
-    let mut planner = Planner::<_, u64>::new(StateDb::default(), Default::default());
+    let mut planner = Planner::new(StateDb::default(), Default::default());
     assert!(
         planner
             .plan(Vec::<Job<()>>::new())
@@ -178,7 +193,7 @@ fn deposit_only_and_empty_plans() {
 fn contract_metadata_survives_generations_and_keeps_functions_separate() {
     let a = Address::repeat_byte(0x11);
     let b = Address::repeat_byte(0x22);
-    let config = SchedulerConfig {
+    let config = scheduler::Config {
         merge_threshold: 0,
         ..Default::default()
     };
@@ -190,7 +205,7 @@ fn contract_metadata_survives_generations_and_keeps_functions_separate() {
     );
     let mut db = StateDb::new(EvmState::from_iter([(a, account)]));
     for round in 0..2 {
-        let mut planner = Planner::<_, u64>::new(&mut db, config);
+        let mut planner = Planner::new(&mut db, config);
         let plan = planner.plan([job(1, a, 10), job(2, b, 20)]).unwrap();
         assert_eq!(plan.generations.len(), if round == 0 { 1 } else { 2 });
         planner
@@ -247,7 +262,7 @@ fn contract_metadata_survives_generations_and_keeps_functions_separate() {
 
         committer.flush().unwrap();
         db = StateDb::new(committer.into_inner());
-        let mut planner = Planner::<_, u64>::new(&mut db, config);
+        let mut planner = Planner::new(&mut db, config);
         assert_eq!(
             Meta::load(&mut planner.db, a, 10u32.to_be_bytes())
                 .unwrap()
@@ -270,7 +285,7 @@ fn contract_metadata_survives_generations_and_keeps_functions_separate() {
         );
     }
 
-    let mut planner = Planner::<_, u64>::new(&mut db, config);
+    let mut planner = Planner::new(&mut db, config);
     assert_eq!(
         planner
             .plan([job(1, a, 11), job(2, b, 21)])
@@ -309,7 +324,7 @@ fn contract_metadata_survives_generations_and_keeps_functions_separate() {
     committer.buffer(ID::new(0, u64::MAX), result);
 
     committer.flush().unwrap();
-    let mut planner = Planner::<_, u64>::new(StateDb::new(committer.into_inner()), config);
+    let mut planner = Planner::new(StateDb::new(committer.into_inner()), config);
     assert_eq!(
         Meta::load(&mut planner.db, a, 10u32.to_be_bytes())
             .unwrap()
@@ -332,11 +347,11 @@ fn contract_metadata_survives_generations_and_keeps_functions_separate() {
 #[test]
 fn same_contract_metadata_keeps_each_function_pair_separate() {
     let a = Address::repeat_byte(0x11);
-    let config = SchedulerConfig {
+    let config = scheduler::Config {
         merge_threshold: 0,
         ..Default::default()
     };
-    let mut planner = Planner::<_, u64>::new(StateDb::default(), config);
+    let mut planner = Planner::new(StateDb::default(), config);
     planner.plan([job(1, a, 10), job(2, a, 11)]).unwrap();
     planner
         .checker
@@ -356,7 +371,7 @@ fn same_contract_metadata_keeps_each_function_pair_separate() {
     committer.buffer(ID::new(0, u64::MAX), result);
 
     committer.flush().unwrap();
-    let mut planner = Planner::<_, u64>::new(StateDb::new(committer.into_inner()), config);
+    let mut planner = Planner::new(StateDb::new(committer.into_inner()), config);
     assert_eq!(
         Meta::load(&mut planner.db, a, 10u32.to_be_bytes())
             .unwrap()
@@ -392,7 +407,7 @@ fn resolve_returns_metadata_with_a_read_only_database() {
     let a = Address::repeat_byte(0x11);
     let b = Address::repeat_byte(0x22);
     let db: Box<dyn Database<Error = std::convert::Infallible>> = Box::new(StateDb::default());
-    let mut planner = Planner::<_, u64>::new(db, SchedulerConfig::default());
+    let mut planner = Planner::new(db, scheduler::Config::default());
     planner.plan([job(1, a, 10), job(2, b, 20)]).unwrap();
     planner
         .checker
@@ -435,7 +450,7 @@ fn resolve_returns_metadata_with_a_read_only_database() {
 fn conflict_metadata_is_committed_alongside_accepted_job_state() {
     let a = Address::repeat_byte(0x11);
     let b = Address::repeat_byte(0x22);
-    let mut planner = Planner::<_, u64>::new(StateDb::default(), SchedulerConfig::default());
+    let mut planner = Planner::new(StateDb::default(), scheduler::Config::default());
     planner
         .plan([job(1, a, 10), job(2, b, 20), job(3, a, 11)])
         .unwrap();
@@ -505,7 +520,7 @@ fn metadata_combines_generation_diagnostics_and_preserves_deleted_accounts() {
     let a = Address::repeat_byte(0x11);
     let b = Address::repeat_byte(0x22);
     let c = Address::repeat_byte(0x33);
-    let mut planner = Planner::<_, u64>::new(StateDb::default(), SchedulerConfig::default());
+    let mut planner = Planner::new(StateDb::default(), scheduler::Config::default());
     planner
         .plan([job(1, a, 10), job(2, b, 20), job(3, a, 10), job(4, c, 30)])
         .unwrap();
@@ -515,7 +530,7 @@ fn metadata_combines_generation_diagnostics_and_preserves_deleted_accounts() {
             decision: CommitDecision::Accepted,
             conflicts: vec![(
                 ID::new(0, 2),
-                Reason::AccessConflict(7, AccessConflict::ReadConflict("test".into())),
+                Reason::AccessConflict(Key::Block(7), AccessConflict::ReadConflict("test".into())),
             )],
         },
         CommitVerdict {
@@ -529,7 +544,7 @@ fn metadata_combines_generation_diagnostics_and_preserves_deleted_accounts() {
                     generation: 1,
                     ..ID::new(0, 4)
                 },
-                Reason::AccessConflict(7, AccessConflict::ReadConflict("test".into())),
+                Reason::AccessConflict(Key::Block(7), AccessConflict::ReadConflict("test".into())),
             )],
         },
     ];
@@ -570,7 +585,7 @@ fn metadata_combines_generation_diagnostics_and_preserves_deleted_accounts() {
 fn shared_reads_do_not_create_contract_metadata() {
     let a = Address::repeat_byte(0x11);
     let b = Address::repeat_byte(0x22);
-    let mut planner = Planner::<_, u64>::new(StateDb::default(), SchedulerConfig::default());
+    let mut planner = Planner::new(StateDb::default(), scheduler::Config::default());
     planner.plan([job(1, a, 10), job(2, b, 20)]).unwrap();
     planner
         .checker
@@ -611,7 +626,7 @@ fn numeric_conflicts_report_contributing_transactions() {
                     sequence: id,
                     ..ID::new(0, id)
                 },
-                key: 7_u64,
+                key: Key::Block(7),
                 gas_used: 0,
                 accumulated_gas: 0,
                 data: tracked.clone_with_states(snapshots),
@@ -638,18 +653,17 @@ fn numeric_conflicts_report_contributing_transactions() {
 
 #[test]
 fn contract_metadata_keys_encode_field_selector_index_and_host() {
-    use super::meta::MetaCodec;
     use crate::execution::{ApiAddress, CallHandler, U256Handler};
     let host = Address::repeat_byte(0x11);
     let function_selector = 0x12345678_u32.to_be_bytes();
     let count = Property::ConflictCount.slot(host, function_selector, 0);
     let entry = Property::ConflictIndex.slot(host, function_selector, 42);
-    let (field, selector, index, host_prefix) = MetaCodec::decode(count).unwrap();
+    let (field, selector, index, host_prefix) = meta::Codec::decode(count).unwrap();
     assert_eq!(field, 1);
     assert_eq!(selector, 0x12345678_u32.to_be_bytes());
     assert_eq!(index, 0);
     assert_eq!(host_prefix, host[..16]);
-    let (field, selector, index, host_prefix) = MetaCodec::decode(entry).unwrap();
+    let (field, selector, index, host_prefix) = meta::Codec::decode(entry).unwrap();
     assert_eq!(field, 2);
     assert_eq!(selector, 0x12345678_u32.to_be_bytes());
     assert_eq!(index, 42);
@@ -661,12 +675,14 @@ fn contract_metadata_keys_encode_field_selector_index_and_host() {
     assert_eq!(Property::Reserved as u8, 0);
     assert_eq!(Property::DeferredIndex as u8, 4);
     assert_eq!(
-        Property::ConflictIndex.codec(host, function_selector).key(42),
+        Property::ConflictIndex
+            .codec(host, function_selector)
+            .key(42),
         Ok(entry)
     );
     let deferred = Property::DeferredIndex.slot(host, function_selector, 42);
     assert_eq!(
-        MetaCodec::decode(deferred).unwrap(),
+        meta::Codec::decode(deferred).unwrap(),
         (4, selector, index, host_prefix)
     );
     assert!(!ApiAddress::is_api_storage_key(count));
@@ -680,7 +696,7 @@ fn contract_metadata_keys_encode_field_selector_index_and_host() {
 fn packed_metadata_appends_across_partial_and_full_slots() {
     let a = Address::repeat_byte(0x11);
     let b = Address::repeat_byte(0x22);
-    let mut planner = Planner::<_, u64>::new(StateDb::default(), SchedulerConfig::default());
+    let mut planner = Planner::new(StateDb::default(), scheduler::Config::default());
     let mut jobs = vec![job(1, a, 10)];
     jobs.extend((20..23).map(|selector| job(u64::from(selector), b, selector)));
     planner.plan(jobs).unwrap();
@@ -691,7 +707,7 @@ fn packed_metadata_appends_across_partial_and_full_slots() {
             .map(|id| {
                 (
                     ID::new(0, id),
-                    Reason::AccessConflict(7, AccessConflict::ReadConflict("test".into())),
+                    Reason::AccessConflict(Key::Block(7), AccessConflict::ReadConflict("test".into())),
                 )
             })
             .collect(),
@@ -704,9 +720,9 @@ fn packed_metadata_appends_across_partial_and_full_slots() {
 
     committer.flush().unwrap();
 
-    let mut planner = Planner::<_, u64>::new(
+    let mut planner = Planner::new(
         StateDb::new(committer.into_inner()),
-        SchedulerConfig::default(),
+        scheduler::Config::default(),
     );
     let mut jobs = vec![job(1, a, 10)];
     jobs.extend((20..26).map(|selector| job(u64::from(selector), b, selector)));
@@ -718,7 +734,7 @@ fn packed_metadata_appends_across_partial_and_full_slots() {
             .map(|id| {
                 (
                     ID::new(0, id),
-                    Reason::AccessConflict(7, AccessConflict::ReadConflict("test".into())),
+                    Reason::AccessConflict(Key::Block(7), AccessConflict::ReadConflict("test".into())),
                 )
             })
             .collect(),
@@ -750,9 +766,9 @@ fn packed_metadata_appends_across_partial_and_full_slots() {
     committer.buffer(ID::new(0, u64::MAX), result);
 
     committer.flush().unwrap();
-    let mut planner = Planner::<_, u64>::new(
+    let mut planner = Planner::new(
         StateDb::new(committer.into_inner()),
-        SchedulerConfig::default(),
+        scheduler::Config::default(),
     );
     assert_eq!(
         Meta::load(&mut planner.db, a, selector)
@@ -786,9 +802,9 @@ fn max_conflict_count_means_sequential_only() {
     account
         .storage
         .insert(slot, EvmStorageSlot::new(U256::MAX, Default::default()));
-    let mut planner = Planner::<_, u64>::new(
+    let mut planner = Planner::new(
         StateDb::new(EvmState::from_iter([(a, account)])),
-        SchedulerConfig {
+        scheduler::Config {
             merge_threshold: 0,
             ..Default::default()
         },
@@ -818,7 +834,7 @@ fn max_conflict_count_means_sequential_only() {
         decision: CommitDecision::Accepted,
         conflicts: vec![(
             ID::new(0, 2),
-            Reason::AccessConflict(7, AccessConflict::ReadConflict("test".into())),
+            Reason::AccessConflict(Key::Block(7), AccessConflict::ReadConflict("test".into())),
         )],
     }];
     let result = planner
@@ -832,7 +848,7 @@ fn max_conflict_count_means_sequential_only() {
 #[test]
 fn dependency_diagnostics_do_not_update_conflict_metadata() {
     let contract = Address::repeat_byte(0x11);
-    let mut planner = Planner::<_, u64>::new(StateDb::default(), SchedulerConfig::default());
+    let mut planner = Planner::new(StateDb::default(), scheduler::Config::default());
     planner.plan([job(1, contract, 10)]).unwrap();
     let id = ID::new(0, 1);
     let verdicts = [CommitVerdict {
@@ -853,14 +869,17 @@ fn dependency_diagnostics_do_not_update_conflict_metadata() {
 fn numeric_diagnostics_do_not_update_conflict_metadata() {
     let a = Address::repeat_byte(0x11);
     let b = Address::repeat_byte(0x22);
-    let mut planner = Planner::<_, u64>::new(StateDb::default(), SchedulerConfig::default());
+    let mut planner = Planner::new(StateDb::default(), scheduler::Config::default());
     planner.plan([job(1, a, 10), job(2, b, 20)]).unwrap();
     let verdicts = [CommitVerdict {
         id: ID::new(0, 1),
         decision: CommitDecision::Rejected,
         conflicts: vec![(
             ID::new(0, 2),
-            Reason::NumericError(7, CrdtError::U256(NumericError::AboveUpperLimit("limit".into()))),
+            Reason::NumericError(
+                Key::Block(7),
+                crdt::Error::U256(NumericError::AboveUpperLimit("limit".into())),
+            ),
         )],
     }];
 
@@ -875,7 +894,7 @@ fn numeric_diagnostics_do_not_update_conflict_metadata() {
 fn complete_verdicts_preserve_the_checked_block_and_generation() {
     let a = Address::repeat_byte(0x11);
     let b = Address::repeat_byte(0x22);
-    let mut planner = Planner::<_, u64>::new(StateDb::default(), SchedulerConfig::default());
+    let mut planner = Planner::new(StateDb::default(), scheduler::Config::default());
     let mut jobs = [job(1, a, 10), job(2, b, 20)];
     for job in &mut jobs {
         job.id.block = 42;

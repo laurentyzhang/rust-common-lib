@@ -1,8 +1,9 @@
-use crate::crdt::state::CrdtError;
+use crate::common::codec;
+use crate::crdt;
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum StoreError {
-    State(CrdtError),
+pub enum Error {
+    State(crdt::Error),
     Transition(String),
     SetNoneToValue,
     DeleteNonexistingEntry,
@@ -14,7 +15,7 @@ pub enum StoreError {
     Codec(String),
 }
 
-impl std::fmt::Display for StoreError {
+impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Transition(message) => f.write_str(message),
@@ -23,19 +24,19 @@ impl std::fmt::Display for StoreError {
     }
 }
 
-impl std::error::Error for StoreError {}
+impl std::error::Error for Error {}
 
-impl alloy_evm::revm::database_interface::DBErrorMarker for StoreError {}
+impl alloy_evm::revm::database_interface::DBErrorMarker for Error {}
 
-impl From<crate::common::codec::CodecError> for StoreError {
+impl From<codec::Error> for Error {
     /// Reports a slot codec failure as a store codec error.
-    fn from(error: crate::common::codec::CodecError) -> Self {
+    fn from(error: codec::Error) -> Self {
         Self::Codec(error.to_string())
     }
 }
 
-impl From<CrdtError> for StoreError {
-    fn from(error: CrdtError) -> Self {
+impl From<crdt::Error> for Error {
+    fn from(error: crdt::Error) -> Self {
         Self::State(error)
     }
 }

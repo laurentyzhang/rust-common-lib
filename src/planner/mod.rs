@@ -5,6 +5,7 @@ pub mod scheduler;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::execution::workload::{Block, Generation, JobSequence, TransactionGasLimit};
+use crate::store::key::Key;
 use alloy_evm::{
     block::BlockExecutionError,
     revm::{Database, state::EvmState},
@@ -12,26 +13,26 @@ use alloy_evm::{
 
 use meta::{CalleeId, Meta};
 use resolver::{CommitVerdict, ConflictDetector, Reason};
-use scheduler::{CalleeProfile, GreedyScheduler, Job, Scheduler, SchedulerConfig};
+use scheduler::{CalleeProfile, Job, Scheduler};
 
 /// Scheduling and conflict detection state for one generation.
-pub struct Planner<DB: Database, K> {
+pub struct Planner<DB: Database> {
     pub db: DB,
-    pub scheduler: GreedyScheduler,
-    pub checker: ConflictDetector<K>,
+    pub scheduler: scheduler::Greedy,
+    pub checker: ConflictDetector,
     pub block_gas_limit: u64,
     callees: BTreeMap<u64, Option<CalleeId>>,
     meta_lookup: BTreeSet<Meta>,
 }
 
 // Planner manages the scheduling and conflict detection for transactions within a generation.
-impl<DB: Database, K> Planner<DB, K> {
+impl<DB: Database> Planner<DB> {
     /// Creates a planner with the supplied database and scheduler configuration.
     /// The block executor sets the gas limit before planning a block.
-    pub fn new(db: DB, config: SchedulerConfig) -> Self {
+    pub fn new(db: DB, config: scheduler::Config) -> Self {
         Self {
             db,
-            scheduler: GreedyScheduler::with_config(config),
+            scheduler: scheduler::Greedy::with_config(config),
             checker: ConflictDetector::new(),
             block_gas_limit: u64::MAX,
             callees: BTreeMap::new(),
@@ -104,12 +105,9 @@ impl<DB: Database, K> Planner<DB, K> {
     /// Converts verdict conflicts into meta_lookup changes for the caller to commit.
     pub fn build_conflict_meta_updates<'a>(
         &mut self,
-        verdicts: impl IntoIterator<Item = &'a CommitVerdict<K>>,
+        verdicts: impl IntoIterator<Item = &'a CommitVerdict<Key>>,
         current: &EvmState,
-    ) -> Result<EvmState, BlockExecutionError>
-    where
-        K: 'a,
-    {
+    ) -> Result<EvmState, BlockExecutionError> {
         let mut updates = EvmState::default();
         for verdict in verdicts {
             // Map the verdict's job ID to the callee recorded during planning.

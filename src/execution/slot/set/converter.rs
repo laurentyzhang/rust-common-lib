@@ -1,6 +1,8 @@
 //! Converts Sets between the compact format, a linked list, and the indexed format, and applies
 //! their pending changes at the persistent store.
 
+use crate::common::codec;
+use crate::store;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 
@@ -9,10 +11,8 @@ use alloy_primitives::map::{HashMap, HashSet};
 use alloy_primitives::{Address, U256};
 
 use super::{Delta, KeyCodec, Property};
-use crate::common::codec::CodecError;
-use crate::store::SlotStore;
 use crate::execution::slot::{FormatConverter, database};
-use crate::store::StoreError;
+use crate::store::SlotStore;
 
 /// Converts a Set between the compact format (a linked list) and the indexed format (an array).
 pub struct Converter;
@@ -24,15 +24,15 @@ impl FormatConverter for Converter {
     /// Position(x) each one's position + 1, and Length stays.
     fn expand<S: SlotStore>(storage: &mut S, owner: Address, key: U256) -> Result<(), S::Error>
     where
-        S::Error: From<CodecError>,
+        S::Error: From<codec::Error>,
     {
-        let (set, ..) = KeyCodec::decode(key).ok_or(CodecError::Invalid)?;
+        let (set, ..) = KeyCodec::decode(key).ok_or(codec::Error::Invalid)?;
         let indexed = KeyCodec::indexed(set);
         if !storage.read(owner, indexed)?.is_zero() {
             return Ok(());
         }
         let length = storage.read(owner, KeyCodec::length(set))?;
-        let len = u64::try_from(length).map_err(|_| CodecError::Invalid)?;
+        let len = u64::try_from(length).map_err(|_| codec::Error::Invalid)?;
         // Walk Length elements from Head; an empty Node before the last element reads as 0.
         let mut current = storage.read(owner, KeyCodec::head(set))?;
         let mut elements = Vec::new();
@@ -57,7 +57,7 @@ impl FormatConverter for Converter {
         store: &mut S,
         owner: Address,
         delta: Delta,
-    ) -> Result<EvmStorage, StoreError>
+    ) -> Result<EvmStorage, store::Error>
     where
         S::Error: Debug,
     {
@@ -75,13 +75,20 @@ impl FormatConverter for Converter {
             let ([head, tail], [new_head, new_tail]) = (ends(&base), ends(&new));
             let mut changed = |key: U256, current: U256, value: U256| {
                 if current != value {
-                    compacted.insert(key, EvmStorageSlot::new_changed(current, value, Default::default()));
+                    compacted.insert(
+                        key,
+                        EvmStorageSlot::new_changed(current, value, Default::default()),
+                    );
                 }
             };
             for element in base.iter().chain(&new) {
                 let [current, value] =
                     [&before, &after].map(|next| next.get(element).copied().unwrap_or_default());
-                changed(KeyCodec::element(Property::Node, set, *element), current, value);
+                changed(
+                    KeyCodec::element(Property::Node, set, *element),
+                    current,
+                    value,
+                );
             }
             changed(KeyCodec::head(set), head, new_head);
             changed(KeyCodec::tail(set), tail, new_tail);
@@ -102,7 +109,7 @@ impl FormatConverter for Converter {
         store: &mut S,
         owner: Address,
         delta: Delta,
-    ) -> Result<EvmStorage, StoreError>
+    ) -> Result<EvmStorage, store::Error>
     where
         S::Error: Debug,
     {
@@ -110,14 +117,21 @@ impl FormatConverter for Converter {
         let mut reindexed = EvmStorage::default();
         for (set, base, new) in Self::commit(store, owner, delta)? {
             let index = KeyCodec::delta(Property::Index, set);
-            let at = base.iter().zip(&new).take_while(|(old, new)| old == new).count();
+            let at = base
+                .iter()
+                .zip(&new)
+                .take_while(|(old, new)| old == new)
+                .count();
             for position in at..base.len().max(new.len()) {
                 let element = new.get(position).copied().unwrap_or_default();
                 reindexed.insert(index.key(position as u64 + 1)?, slot(element));
             }
             let live: HashSet<U256> = new.iter().copied().collect();
             for &element in base[at..].iter().filter(|element| !live.contains(*element)) {
-                reindexed.insert(KeyCodec::element(Property::Position, set, element), slot(U256::ZERO));
+                reindexed.insert(
+                    KeyCodec::element(Property::Position, set, element),
+                    slot(U256::ZERO),
+                );
             }
             for (position, &element) in new.iter().enumerate().skip(at) {
                 let key = KeyCodec::element(Property::Position, set, element);
@@ -138,7 +152,7 @@ impl Converter {
         store: &mut S,
         owner: Address,
         mut delta: Delta,
-    ) -> Result<Vec<([u8; 6], Vec<U256>, Vec<U256>)>, StoreError>
+    ) -> Result<Vec<([u8; 6], Vec<U256>, Vec<U256>)>, store::Error>
     where
         S::Error: Debug,
     {
@@ -178,12 +192,12 @@ impl Converter {
         store: &mut S,
         owner: Address,
         set: [u8; 6],
-    ) -> Result<Vec<U256>, StoreError>
+    ) -> Result<Vec<U256>, store::Error>
     where
         S::Error: Debug,
     {
         let mut read = |key: U256| store.read(owner, key).map_err(database);
-        let len = u64::try_from(read(KeyCodec::length(set))?).map_err(|_| CodecError::Invalid)?;
+        let len = u64::try_from(read(KeyCodec::length(set))?).map_err(|_| codec::Error::Invalid)?;
         if !read(KeyCodec::indexed(set))?.is_zero() {
             let index = KeyCodec::delta(Property::Index, set);
             return (1..=len).map(|at| read(index.key(at)?)).collect();

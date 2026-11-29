@@ -1,3 +1,4 @@
+use crate::planner::meta;
 use std::collections::HashMap;
 
 use alloy_evm::block::BlockExecutionError;
@@ -8,9 +9,7 @@ use op_revm::OpHaltReason as EvmHaltReason;
 
 use super::ID;
 use crate::crdt::Scalar;
-use crate::execution::{
-    scalar, RecorderOutput, key::Key, output::ExecutionOutput,
-};
+use crate::execution::{RecorderOutput, key::Key, output::ExecutionOutput, scalar};
 
 use crate::{
     crdt::state::{
@@ -19,11 +18,8 @@ use crate::{
         status::{Status, Tag},
         value::ValueSnapshots,
     },
-    namespace::{NamespaceCodec, crdt::CrdtKeyCodec},
-    planner::{
-        meta::MetaCodec,
-        resolver::{CommitDecision, CommitVerdict},
-    },
+    namespace,
+    planner::resolver::{CommitDecision, CommitVerdict},
 };
 use alloy_primitives::{Address, Bytes, I256, U256};
 
@@ -351,14 +347,16 @@ impl<R, H> JobResult<R, H> {
                     Status::Tag(original)
                 } else if !value.original_value().is_zero()
                     && value.present_value().is_zero()
-                    && NamespaceCodec::decode(*slot_key).is_none()
+                    && namespace::Codec::decode(*slot_key).is_none()
                 {
                     // For evm native slot. None zero => Zero is considered a removal.
                     operations.removes.increment();
                     Status::Tag(Tag::Deleted)
                 } else {
                     // All
-                    if CrdtKeyCodec::decode(*slot_key).is_some() || MetaCodec::is_crdt(*slot_key) {
+                    if crate::crdt::KeyCodec::decode(*slot_key).is_some()
+                        || meta::Codec::is_crdt(*slot_key)
+                    {
                         operations.deltas.increment();
                     } else {
                         operations.writes.increment();
