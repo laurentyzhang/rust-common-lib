@@ -31,7 +31,7 @@ impl<T: Type> Default for Scalar<T> {
 
 impl<T: Type> Scalar<T> {
     pub fn new(lower: T, upper: T) -> Result<Self, crdt::Error> {
-        Self::check_against_limits(lower, upper, T::ZERO)?;
+        Self::check_against_bounds(lower, upper, T::ZERO)?;
         Ok(Self {
             value: T::ZERO,
             delta: None,
@@ -96,7 +96,7 @@ impl<T: Type> Scalar<T> {
         let projected = T::checked_apply(current, operation)
             .ok_or_else(|| Self::arithmetic_error(&self.value, &pending, operation))?;
 
-        Self::check_against_limits(self.min, self.max, projected)?;
+        Self::check_against_bounds(self.min, self.max, projected)?;
         Ok(T::delta_between(self.value, projected))
     }
 
@@ -112,17 +112,17 @@ impl<T: Type> Scalar<T> {
         T::state_error(error)
     }
 
-    fn check_against_limits(lower: T, upper: T, value: T) -> Result<(), crdt::Error> {
+    fn check_against_bounds(lower: T, upper: T, value: T) -> Result<(), crdt::Error> {
         if lower > upper {
-            return Err(T::state_error(NumericError::invalid_limits(&lower, &upper)));
+            return Err(T::state_error(NumericError::invalid_bounds(&lower, &upper)));
         }
         if value < lower {
-            return Err(T::state_error(NumericError::below_lower_limit(
+            return Err(T::state_error(NumericError::lower_bound(
                 &value, &lower, &upper,
             )));
         }
         if value > upper {
-            return Err(T::state_error(NumericError::above_upper_limit(
+            return Err(T::state_error(NumericError::upper_bound(
                 &value, &lower, &upper,
             )));
         }
@@ -156,16 +156,13 @@ impl<T: Type> Crdt<T, DeltaOp<T::Magnitude>> for Scalar<T> {
         self
     }
 
-    fn limits(&self) -> Option<(&T, &T)> {
+    fn bounds(&self) -> Option<(&T, &T)> {
         Some((&self.min, &self.max))
     }
 
-    fn is_numeric(&self) -> bool {
-        true
-    }
-
-    fn is_commutative(&self) -> bool {
-        true
+    /// Compares the value and the bounds; the pending delta is ignored.
+    fn equal_base(&self, other: &Self) -> bool {
+        self.value == other.value && self.min == other.min && self.max == other.max
     }
 }
 

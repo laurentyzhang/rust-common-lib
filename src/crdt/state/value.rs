@@ -95,19 +95,15 @@ impl<'a> CrdtValue<'a> {
         }
     }
 
-    pub fn is_numeric(&self) -> bool {
-        match self {
-            Self::I256(_) | Self::U256(_) => true,
+    /// Whether both hold the same CRDT type with the same base, ignoring pending deltas.
+    pub fn equal_base(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::U64Set(a), Self::U64Set(b)) => a.equal_base(b),
+            (Self::U256Set(a), Self::U256Set(b)) => a.equal_base(b),
+            (Self::I256(a), Self::I256(b)) => a.equal_base(b),
+            (Self::U256(a), Self::U256(b)) => a.equal_base(b),
+            (Self::None, Self::None) => true,
             _ => false,
-        }
-    }
-
-    pub fn is_commutative(&self) -> bool {
-        match self {
-            Self::U64Set(value) => value.is_commutative(),
-            Self::U256Set(value) => value.is_commutative(),
-            Self::I256(_) | Self::U256(_) => true,
-            Self::None => false,
         }
     }
 

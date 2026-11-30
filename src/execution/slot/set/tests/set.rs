@@ -5,7 +5,6 @@ use crate::execution::{
 };
 use crate::planner::scheduler::ID;
 use crate::store::SlotStore;
-use crate::store::traits::Committer;
 use alloy_evm::{
     EvmInternals,
     revm::{
@@ -442,8 +441,7 @@ fn sequences_merge_into_the_block_index_and_persist_as_the_committed_list() {
         },
         b.inner.state,
     );
-    committer.flush().unwrap();
-    let merged = committer.into_inner();
+    let merged = committer.commit().unwrap().into_inner();
 
     // The generation only merges the pending changes: the committed index stays as it was.
     let index = KeyCodec::delta(Property::Index, id);
@@ -462,10 +460,9 @@ fn sequences_merge_into_the_block_index_and_persist_as_the_committed_list() {
     assert!(stage(&mut next, set, 2, true));
     let mut committer = EvmStateCommitter::with_target(merged, EmptyDB::default());
     committer.buffer(ID::new(0, 3), next.inner.state);
-    committer.flush().unwrap();
 
     // Block end applies the deltas to the committed list; the index never leaves the Set.
-    let mut db = StateDb::new(compact(committer.into_inner()));
+    let mut db = StateDb::new(compact(committer.commit().unwrap().into_inner()));
     let node = |element: u64| KeyCodec::element(Property::Node, id, U256::from(element));
     assert_eq!(slot(&mut db, KeyCodec::head(id)), U256::from(2));
     assert_eq!(slot(&mut db, KeyCodec::tail(id)), U256::from(5));
@@ -496,9 +493,8 @@ fn persist_links_element_zero_as_an_empty_node() {
     let mut committer =
         EvmStateCommitter::with_target(sequence(set, &[7]).inner.state, EmptyDB::default());
     committer.buffer(ID::new(0, 1), journal.inner.state);
-    committer.flush().unwrap();
 
-    let mut db = StateDb::new(compact(committer.into_inner()));
+    let mut db = StateDb::new(compact(committer.commit().unwrap().into_inner()));
     // 7 -> 0 leaves Node[7] empty; 0 -> 8 is a plain link.
     let node = |element: u64| KeyCodec::element(Property::Node, id, U256::from(element));
     assert_eq!(slot(&mut db, node(7)), U256::ZERO);

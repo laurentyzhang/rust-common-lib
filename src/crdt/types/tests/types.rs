@@ -20,7 +20,7 @@ fn with_delta_keeps_the_initial_value_until_applied() {
     let mut unsigned = Scalar::with_delta(U256::from(10), delta).unwrap();
     assert_eq!(unsigned.value(), Some(&U256::from(10)));
     assert_eq!(unsigned.delta(), Some(&delta));
-    assert_eq!(unsigned.limits(), Some((&U256::ZERO, &U256::MAX)));
+    assert_eq!(unsigned.bounds(), Some((&U256::ZERO, &U256::MAX)));
     assert_eq!(unsigned.apply_delta().value(), Some(&U256::from(7)));
     assert_eq!(unsigned.delta(), None);
 
@@ -87,7 +87,7 @@ fn u64_deltas_use_the_full_range_and_reject_overflow_and_underflow() {
 }
 
 #[test]
-fn u64_nonce_deltas_accumulate_and_respect_limits() {
+fn u64_nonce_deltas_accumulate_and_respect_bounds() {
     let mut nonce = Scalar::with_delta(7u64, u64::delta_between(7, 8)).unwrap();
     nonce.add_delta(&u64::delta_between(8, 10)).unwrap();
     assert_eq!(nonce.delta(), Some(&DeltaOp::Add(3)));
@@ -98,7 +98,47 @@ fn u64_nonce_deltas_accumulate_and_respect_limits() {
     let before = bounded.clone();
     assert!(matches!(
         bounded.add_delta(&DeltaOp::Add(3)),
-        Err(crdt::Error::U64(NumericError::AboveUpperLimit(_)))
+        Err(crdt::Error::U64(NumericError::UpperBound(_)))
     ));
     assert_eq!(bounded, before);
+}
+
+#[test]
+fn equal_base_ignores_the_pending_delta() {
+    let base = Scalar::<U256>::new(U256::ZERO, U256::from(100)).unwrap();
+    let mut first = base.clone();
+    first.add_delta(&DeltaOp::Add(U256::from(3))).unwrap();
+    let mut second = base.clone();
+    second.add_delta(&DeltaOp::Add(U256::from(5))).unwrap();
+
+    assert!(first.equal_base(&second));
+    assert!(first.equal_base(&base));
+    // Full equality still sees the deltas.
+    assert!(first != second);
+
+    // Opposite signed deltas over one base.
+    let mut up = Scalar::<I256>::default();
+    up.add_delta(&DeltaOp::Add(U256::from(1))).unwrap();
+    let mut down = Scalar::<I256>::default();
+    down.add_delta(&DeltaOp::Sub(U256::from(1))).unwrap();
+    assert!(up.equal_base(&down));
+}
+
+#[test]
+fn equal_base_compares_the_value_and_both_bounds() {
+    let base = Scalar::<I256>::new(I256::unchecked_from(-5), I256::unchecked_from(5)).unwrap();
+    let mut applied = base.clone();
+    applied.add_delta(&DeltaOp::Add(U256::from(3))).unwrap();
+    applied.apply_delta();
+    let mut pending = base.clone();
+    pending.add_delta(&DeltaOp::Add(U256::from(3))).unwrap();
+    let lower = Scalar::<I256>::new(I256::unchecked_from(-6), I256::unchecked_from(5)).unwrap();
+    let upper = Scalar::<I256>::new(I256::unchecked_from(-5), I256::unchecked_from(6)).unwrap();
+
+    assert!(base.equal_base(&base.clone()));
+    assert!(!base.equal_base(&applied));
+    // The same total, but one holds it as its base and the other as a pending delta.
+    assert!(!pending.equal_base(&applied));
+    assert!(!base.equal_base(&lower));
+    assert!(!base.equal_base(&upper));
 }

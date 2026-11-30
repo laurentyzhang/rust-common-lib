@@ -7,7 +7,7 @@
 //! committer, from the same accepted batches.
 
 use crate::store;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::hash::{BuildHasher, Hash};
 use std::marker::PhantomData;
@@ -326,15 +326,17 @@ impl PersistentStore<'_> {
     }
 }
 
-/// Commits accepted batches into the cache in front of MDBX, in parallel with MDBX's committer,
-/// with the same buffer, stage and flush: native values as they are, CRDT values with their
-/// deltas applied and Sets reindexed. A value the cache doesn't hold is skipped; it loads from MDBX
-/// on its next read. The cache is shared with its readers, which wait until a flush returns.
+/// Commits a block into the cache in front of MDBX, in parallel with MDBX's committer, with the
+/// same buffer, commit and flush: native values as they are, CRDT values with their deltas applied
+/// and Sets reindexed. Nothing is written before consensus accepts the block. A value the cache
+/// doesn't hold is skipped; it loads from MDBX on its next read. The cache is shared with its
+/// readers, which wait until a flush returns.
 #[derive(Debug)]
 pub struct PhysicalStoreCacheCommitter<'a> {
     buffered: BTreeMap<u64, EvmState>,
-    staged: Vec<(u64, EvmState)>,
     cache: &'a PersistentStore<'a>,
+    /// What `commit` prepared: the entries to write and the accounts to drop.
+    prepared: Option<(Vec<(CacheKey, CacheVal)>, Vec<CacheKey>)>,
 }
 
 /// Construction over a shared cache.
@@ -343,43 +345,32 @@ impl<'a> PhysicalStoreCacheCommitter<'a> {
     pub fn new(cache: &'a PersistentStore<'a>) -> Self {
         Self {
             buffered: BTreeMap::new(),
-            staged: Vec::new(),
             cache,
+            prepared: None,
         }
-    }
-
-    /// Returns the cache, for reads between commits.
-    pub fn cache(&self) -> &PersistentStore<'a> {
-        self.cache
     }
 }
 
-/// Buffers, stages and flushes accepted batches into the cache.
+/// Buffers, prepares and flushes a block into the cache.
 impl Committer<u64, EvmState> for PhysicalStoreCacheCommitter<'_> {
-    /// Holds a batch's changes until it is accepted or rejected.
+    /// Holds a batch's changes; a later call for the same batch replaces them.
     fn buffer(&mut self, batch: u64, changes: EvmState) {
         self.buffered.insert(batch, changes);
     }
 
-    /// Keeps the accepted batches, in batch order, and drops the rest.
-    fn stage(&mut self, accepted: Vec<u64>) -> Result<(), store::Error> {
-        let accepted = accepted.into_iter().collect::<HashSet<_>>();
-        for (batch, changes) in std::mem::take(&mut self.buffered) {
-            if accepted.contains(&batch) {
-                self.staged.push((batch, changes));
-            }
-        }
+    /// A placeholder; ignores `accepted`.
+    fn stage(&mut self, _accepted: Vec<u64>) -> Result<(), store::Error> {
         Ok(())
     }
 
-    /// Merges the staged batches, applies their CRDT deltas to the values the cache holds, and
-    /// writes the cache. An account the batches created, destroyed or left empty is dropped, so it
-    /// loads again from MDBX without the batches' status, as MDBX deleted an empty one. The cache
-    /// keeps no trie, so it returns no root.
-    fn flush(&mut self) -> Result<Option<B256>, store::Error> {
+    /// Merges the buffered batches and applies their CRDT deltas to the values the cache holds,
+    /// keeping the entries to write; writes nothing. An account the batches created, destroyed or
+    /// left empty is to be dropped, so it loads again from MDBX without the batches' status, as
+    /// MDBX deletes an empty one. The cache keeps no trie, so it returns no root.
+    fn commit(&mut self) -> Result<Option<B256>, store::Error> {
         let mut crdt = CrdtSlot::default();
         let mut merged = EvmState::default();
-        for (batch, changes) in std::mem::take(&mut self.staged) {
+        for (batch, changes) in std::mem::take(&mut self.buffered) {
             let id = ID {
                 block: batch,
                 ..Default::default()
@@ -415,9 +406,22 @@ impl Committer<u64, EvmState> for PhysicalStoreCacheCommitter<'_> {
             })
             .map(|(&address, _)| CacheKey::Account(address))
             .collect();
-        self.cache.write(entries(merged))?;
-        self.cache.remove(&wiped);
+        self.prepared = Some((entries(merged), wiped));
         Ok(None)
+    }
+
+    /// Writes the prepared entries and drops the prepared accounts when `accept`, or discards
+    /// them.
+    fn flush(&mut self, accept: bool) -> Result<(), store::Error> {
+        self.buffered.clear();
+        let prepared = self.prepared.take();
+        if accept {
+            let (entries, wiped) = prepared
+                .ok_or_else(|| store::Error::Transition("flush(true) before commit".into()))?;
+            self.cache.write(entries)?;
+            self.cache.remove(&wiped);
+        }
+        Ok(())
     }
 }
 

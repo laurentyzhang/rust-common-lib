@@ -1,8 +1,7 @@
 use crate::store;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use alloy_evm::revm::{DatabaseRef, database_interface::EmptyDB, state::EvmState};
-use alloy_primitives::B256;
 use std::io::Error;
 
 use rayon::prelude::*;
@@ -14,15 +13,14 @@ use super::{
 };
 use crate::execution::slot::CrdtSlot;
 use crate::execution::workload::ID;
-use crate::store::traits::Committer;
 
-/// Buffers transaction states and commits accepted changes.
+/// Buffers accepted states and merges them into its target on `commit`.
 #[derive(Debug)]
 pub struct EvmStateCommitter<DB = EmptyDB, Store = EvmState> {
     /// Merged target over the readonly base; the overlay carries the balance and nonce rule.
     state: StateDb<DB, Store>,
     buffered: BTreeMap<(u64, u64, u64, u64, u64), (ID, EvmState)>,
-    /// CRDT changes of the imported states, applied once by `flush` or `commit`.
+    /// CRDT changes of the imported states, applied once by `commit`.
     crdt: CrdtSlot,
 }
 
@@ -82,6 +80,11 @@ impl<DB: DatabaseRef + Sync, Store: OverlayWrite> EvmStateCommitter<DB, Store> {
         self.state.into_inner()
     }
 
+    /// Holds an accepted state until `commit`.
+    pub fn buffer(&mut self, id: ID, state: EvmState) {
+        self.buffered.insert(Self::key(id), (id, state));
+    }
+
     /// Merges the buffered states against the shared base and returns the merged state; nothing
     /// is written back to `readonly`.
     pub(crate) fn commit(mut self) -> Result<StateDb<DB, Store>, Error> {
@@ -99,36 +102,6 @@ impl<DB: DatabaseRef + Sync, Store: OverlayWrite> EvmStateCommitter<DB, Store> {
         self.state
             .overlay
             .apply(native, self.state.fallback.as_ref())
-    }
-}
-
-impl<DB: DatabaseRef + Sync, Store: OverlayWrite> Committer<ID, EvmState>
-    for EvmStateCommitter<DB, Store>
-{
-    /// Holds a transaction's state until its verdict is known.
-    fn buffer(&mut self, id: ID, state: EvmState) {
-        self.buffered.insert(Self::key(id), (id, state));
-    }
-
-    /// Imports the buffered states of the accepted transactions and drops the rest.
-    fn stage(&mut self, accepted: Vec<ID>) -> Result<(), store::Error> {
-        let accepted = accepted.into_iter().map(Self::key).collect::<HashSet<_>>();
-        for (key, (id, incoming)) in std::mem::take(&mut self.buffered) {
-            if accepted.contains(&key) {
-                self.import(id, incoming)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Imports any states still buffered, then applies the collected CRDT changes once; keeps no
-    /// trie, so returns no root.
-    fn flush(&mut self) -> Result<Option<B256>, store::Error> {
-        for (id, incoming) in std::mem::take(&mut self.buffered).into_values() {
-            self.import(id, incoming)?;
-        }
-        self.crdt.apply(&mut self.state)?;
-        Ok(None)
     }
 }
 

@@ -17,6 +17,17 @@ pub enum Status {
     Value(CrdtValue<'static>),
 }
 
+/// Compares statuses for conflict detection.
+impl Status {
+    /// Values compare by their CRDT base, ignoring pending deltas; tags compare as they are.
+    pub fn equal_base(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Status::Value(a), Status::Value(b)) => a.equal_base(b),
+            _ => self == other,
+        }
+    }
+}
+
 /// Strips the given `ValueSnapshots` by converting them into `Status` representations.
 /// This is mainly for reducing the memory footprint when checking conflicts.
 pub fn reduce_to_statuses(

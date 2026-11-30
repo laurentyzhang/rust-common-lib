@@ -153,3 +153,92 @@ fn rejected_execution_error_is_preserved() {
         "execution failed"
     );
 }
+
+#[test]
+fn scalar_value_records_carry_the_combined_scalar_and_ordinary_slots_are_stripped() {
+    use crate::{
+        crdt::state::{DeltaOp, value::CrdtValue},
+        execution::Recorder,
+        namespace::Namespace,
+    };
+
+    let original = [0, 100, 42, 0, 0];
+    let current = [0, 100, 42, 5, 0];
+    let slots = scalar::Indexer::new(scalar::KeyCodec::encode(
+        Namespace::U256,
+        scalar::Property::Value as u8,
+        Address::ZERO,
+    ));
+    let mut account = Account::default().with_touched_mark();
+    for ((key, original), current) in [
+        slots.min,
+        slots.max,
+        slots.value,
+        slots.pos_delta,
+        slots.neg_delta,
+    ]
+    .into_iter()
+    .zip(original)
+    .zip(current)
+    {
+        account.storage.insert(
+            key,
+            EvmStorageSlot::new_changed(
+                U256::from(original),
+                U256::from(current),
+                Default::default(),
+            ),
+        );
+    }
+    account.storage.insert(
+        U256::from(7),
+        EvmStorageSlot::new_changed(U256::from(10), U256::from(11), Default::default()),
+    );
+    let mut reads = Recorder::new(7);
+    reads.log_read(Key::Storage(Address::ZERO, slots.value));
+    let job = JobResult::<()>::new(
+        ID::new(0, 7),
+        Ok(ResultAndState::new(
+            ExecutionResult::Success {
+                reason: SuccessReason::Stop,
+                gas: ResultGas::default(),
+                logs: Vec::new(),
+                output: Output::Call(Bytes::new()),
+            },
+            EvmState::from_iter([(Address::ZERO, account)]),
+        )),
+        None,
+        reads.drain(),
+    );
+
+    let records = job.to_records(job.id);
+    assert_eq!(records.len(), 7); // Account, five scalar slots, and the ordinary slot.
+    let scalar = &records
+        .iter()
+        .find(|record| record.key == Key::Storage(Address::ZERO, slots.value))
+        .unwrap()
+        .data;
+    assert_eq!(scalar.operations.reads.count(), 1);
+    assert_eq!(scalar.operations.deltas.count(), 1);
+    assert_eq!(scalar.operations.removes.count(), 0);
+    assert!(matches!(scalar.original(), Status::Tag(Tag::Stripped)));
+    let Status::Value(CrdtValue::U256(value)) = scalar.current() else {
+        panic!("the value slot must carry the combined scalar");
+    };
+    assert_eq!(
+        (value.min, value.max, value.value, value.delta),
+        (
+            U256::ZERO,
+            U256::from(100),
+            U256::from(42),
+            Some(DeltaOp::Add(U256::from(5)))
+        )
+    );
+    let ordinary = &records
+        .iter()
+        .find(|record| record.key == Key::Storage(Address::ZERO, U256::from(7)))
+        .unwrap()
+        .data;
+    assert_eq!(ordinary.operations.writes.count(), 1);
+    assert!(matches!(ordinary.current(), Status::Tag(Tag::Stripped)));
+}

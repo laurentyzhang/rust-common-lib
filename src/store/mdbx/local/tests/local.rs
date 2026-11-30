@@ -34,7 +34,10 @@ fn mdbx_state_serves_the_cache_with_sets_expanded() {
         slot(20),
     );
     let state = EvmState::from_iter([(owner, account)]);
-    mdbx.write(&encode(&state).collect::<Vec<_>>()).unwrap();
+    let (_, prepared) = mdbx
+        .prepare(encode(&state).collect(), &mut Revealed::new())
+        .unwrap();
+    mdbx.write(&prepared).unwrap();
 
     let cache = <PersistentStore>::new(1 << 20, 8, ByWeight, Default::default(), Some(&mdbx));
     let info = cache.basic_ref(owner).unwrap().unwrap();
@@ -76,7 +79,8 @@ fn mdbx_state_replaces_and_deletes_slots() {
         batch += 1;
         committer.buffer(batch, EvmState::from_iter([(owner, account)]));
         committer.stage(vec![batch]).unwrap();
-        committer.flush().unwrap();
+        committer.commit().unwrap();
+        committer.flush(true).unwrap();
     };
 
     write(1, 7);
@@ -115,7 +119,10 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
     account.storage.insert(KeyCodec::tail(set), slot(20));
     account.storage.insert(node(10), slot(20));
     let state = EvmState::from_iter([(owner, account)]);
-    mdbx.write(&encode(&state).collect::<Vec<_>>()).unwrap();
+    let (_, prepared) = mdbx
+        .prepare(encode(&state).collect(), &mut Revealed::new())
+        .unwrap();
+    mdbx.write(&prepared).unwrap();
 
     // The cache's committer and MDBX's are registered together, get the same batches and flush in
     // parallel.
@@ -143,15 +150,15 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
             committer.buffer(batch, changes);
         }
         committer.stage(accepted).unwrap();
-        committer.flush().unwrap();
+        committer.commit().unwrap();
+        committer.flush(true).unwrap();
     };
     let stored = |key: U256| mdbx.storage_ref(owner, key).unwrap();
     let cached = |cache: &PersistentStore<'_>, key: U256| cache.storage_ref(owner, key).unwrap();
 
-    // Batch 1 removes 20 and is accepted; batch 2 adds 30 and is rejected: MDBX holds the list 10.
+    // Batch 1 removes 20: MDBX holds the list 10.
     let first = run(&store, false, 20);
-    let rejected = run(&store, true, 30);
-    commit(&mut committer, vec![(1, first), (2, rejected)], vec![1]);
+    commit(&mut committer, vec![(1, first)], vec![1]);
     assert_eq!(stored(KeyCodec::head(set)), U256::from(10));
     assert_eq!(stored(KeyCodec::tail(set)), U256::from(10));
     assert_eq!(stored(node(10)), U256::ZERO);
@@ -178,7 +185,8 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
     }
     commit(&mut committer, vec![(4, fourth), (5, fifth)], vec![4, 5]);
     cold.stage(vec![4, 5]).unwrap();
-    cold.flush().unwrap();
+    cold.commit().unwrap();
+    cold.flush(true).unwrap();
     for (element, successor) in [(10, 20), (20, 40), (40, 50)] {
         assert_eq!(stored(node(element)), U256::from(successor));
     }
@@ -209,8 +217,13 @@ fn an_account_created_over_a_funded_address_loads_its_slots_from_mdbx() {
         balance: U256::from(5),
         ..Default::default()
     });
-    mdbx.write(&encode(&EvmState::from_iter([(owner, funded)])).collect::<Vec<_>>())
+    let (_, prepared) = mdbx
+        .prepare(
+            encode(&EvmState::from_iter([(owner, funded)])).collect(),
+            &mut Revealed::new(),
+        )
         .unwrap();
+    mdbx.write(&prepared).unwrap();
     let store = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&mdbx));
     let mut committer = PersistentStoreCommitter::default();
     committer.register(Box::new(PhysicalStoreCacheCommitter::new(&store)));
@@ -231,7 +244,8 @@ fn an_account_created_over_a_funded_address_loads_its_slots_from_mdbx() {
     let changes = EvmState::from_iter([(owner, created)]);
     committer.buffer(1, changes);
     committer.stage(vec![1]).unwrap();
-    committer.flush().unwrap();
+    committer.commit().unwrap();
+    committer.flush(true).unwrap();
 
     // Later reads load the slot from MDBX instead of treating the account as created.
     assert_eq!(mdbx.storage_ref(owner, key).unwrap(), U256::from(7));
@@ -255,8 +269,13 @@ fn committers_fold_scalar_deltas_and_keep_bounds() {
         nonce: 1,
         ..Default::default()
     });
-    mdbx.write(&encode(&EvmState::from_iter([(owner, contract)])).collect::<Vec<_>>())
+    let (_, prepared) = mdbx
+        .prepare(
+            encode(&EvmState::from_iter([(owner, contract)])).collect(),
+            &mut Revealed::new(),
+        )
         .unwrap();
+    mdbx.write(&prepared).unwrap();
     let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::U256, U256::from(9)));
     let store = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&mdbx));
     let mut committer = PersistentStoreCommitter::default();
@@ -273,7 +292,8 @@ fn committers_fold_scalar_deltas_and_keep_bounds() {
     let commit = |committer: &mut PersistentStoreCommitter<'_>, batch: u64, changes: EvmState| {
         committer.buffer(batch, changes);
         committer.stage(vec![batch]).unwrap();
-        committer.flush().unwrap();
+        committer.commit().unwrap();
+        committer.flush(true).unwrap();
     };
 
     // One block sets the bounds, the next adds 5.
@@ -365,7 +385,9 @@ fn committed_state_root_matches_the_reference_root() {
     let mut commit = |batch: u64, changes: EvmState| {
         committer.buffer(batch, changes);
         committer.stage(vec![batch]).unwrap();
-        committer.flush().unwrap().unwrap()
+        let root = committer.commit().unwrap().unwrap();
+        committer.flush(true).unwrap();
+        root
     };
 
     // Batch 1 creates A with two slots and B with none.
@@ -397,4 +419,80 @@ fn committed_state_root_matches_the_reference_root() {
         second,
         reference(&[(a, 1, &[(2, 20), (3, 30)]), (c, 3, &[])])
     );
+}
+
+#[test]
+fn buffered_snapshots_and_discarded_blocks_leave_the_root_unchanged() {
+    use alloy_evm::revm::state::{Account, EvmStorageSlot};
+
+    // An account with `balance` whose slots change from their original to their present value.
+    let account = |balance: u64, slots: &[(u64, u64, u64)]| {
+        let mut account = Account::from(AccountInfo {
+            balance: U256::from(balance),
+            ..Default::default()
+        });
+        for &(key, original, present) in slots {
+            account.storage.insert(
+                U256::from(key),
+                EvmStorageSlot::new_changed(
+                    U256::from(original),
+                    U256::from(present),
+                    Default::default(),
+                ),
+            );
+        }
+        account
+    };
+    let (a, b, c) = (
+        Address::repeat_byte(0x61),
+        Address::repeat_byte(0x62),
+        Address::repeat_byte(0x63),
+    );
+    let base = || {
+        EvmState::from_iter([
+            (a, account(1, &[(1, 0, 10), (2, 0, 20)])),
+            (b, account(2, &[(5, 0, 50)])),
+        ])
+    };
+    // Block 2: A clears slot 1 and adds slot 3; C is created.
+    let full = || {
+        EvmState::from_iter([
+            (a, account(1, &[(1, 10, 0), (3, 0, 30)])),
+            (c, account(3, &[(7, 0, 70)])),
+        ])
+    };
+    // Each run commits block 1, then block 2 after the buffer calls `before` makes.
+    let run = |before: &dyn Fn(&mut LocalMdbxCommitter)| {
+        let directory = tempfile::tempdir().unwrap();
+        let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
+        let mut committer = LocalMdbxCommitter::new(&mdbx, 1 << 20, 64);
+        committer.buffer(1, base());
+        committer.stage(vec![1]).unwrap();
+        committer.commit().unwrap();
+        committer.flush(true).unwrap();
+        before(&mut committer);
+        committer.buffer(2, full());
+        committer.stage(vec![2]).unwrap();
+        let root = committer.commit().unwrap().unwrap();
+        committer.flush(true).unwrap();
+        root
+    };
+
+    let plain = run(&|_| {});
+    let prefetched = run(&|committer| {
+        // A block consensus rejects: prepared, then discarded without writing anything.
+        committer.buffer(
+            2,
+            EvmState::from_iter([
+                (a, account(1, &[(2, 20, 0)])),
+                (b, account(9, &[(5, 50, 0), (6, 0, 60)])),
+            ]),
+        );
+        committer.stage(vec![2]).unwrap();
+        committer.commit().unwrap();
+        committer.flush(false).unwrap();
+        // An earlier generation's snapshot of block 2, replaced by the full changes.
+        committer.buffer(2, EvmState::from_iter([(a, account(1, &[(1, 10, 0)]))]));
+    });
+    assert_eq!(prefetched, plain);
 }

@@ -15,7 +15,6 @@ use crate::planner::{
     scheduler::{ID, Job},
 };
 use crate::store::SlotStore;
-use crate::store::traits::Committer;
 use alloy_evm::{
     Evm, EvmEnv, EvmFactory, EvmInternals,
     revm::{
@@ -2041,17 +2040,9 @@ fn constructor_configuration_persists_and_drives_scheduling() {
     );
     assert_ne!(result.state[&host].info.code_hash, KECCAK256_EMPTY);
     let id = ID::new(0, 7);
-    let mut rejected = EvmStateCommitter::new_parallel(EmptyDB::default());
-    rejected.buffer(id, result.state.clone());
-    rejected.stage(Vec::new()).unwrap();
-    rejected.flush().unwrap();
-    assert!(rejected.inner().is_empty());
-
     let mut accepted = EvmStateCommitter::new_parallel(EmptyDB::default());
     accepted.buffer(id, result.state);
-    accepted.stage(vec![id]).unwrap();
-    accepted.flush().unwrap();
-    let db = StateDb::new(accepted.into_inner());
+    let db = StateDb::new(accepted.commit().unwrap().into_inner());
     let mut planner = Planner::new(db, Default::default());
     for (gas, expected) in [(123_456, true), (0, false)] {
         planner.db.write(host, slot, U256::from(gas)).unwrap();

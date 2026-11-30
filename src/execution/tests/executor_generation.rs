@@ -329,7 +329,6 @@ fn single_sequence_gets_accepted_verdicts_from_checker() {
 #[test]
 fn sequence_nonce_offsets_are_local_and_checked() {
     use crate::execution::EvmStateCommitter;
-    use crate::store::traits::Committer;
 
     let factory = ArcologyBlockExecutorFactory::new(
         OpAlloyReceiptBuilder::default(),
@@ -545,6 +544,7 @@ fn detects_conflicts_in_serial_and_parallel_generations_without_reusing_records(
             &cache(&*persistent),
             &mut planner,
             [job(1, contract).tx, job(2, contract).tx],
+            &mut |_| {},
         )
         .unwrap();
         assert_eq!(outcomes.len(), 2);
@@ -668,6 +668,7 @@ fn block_execution_carries_the_environment_block_number_into_ids() {
         &cache(&fallback),
         &mut planner,
         [job(1, Address::repeat_byte(0x99)).tx],
+        &mut |_| {},
     )
     .unwrap();
     let id = ID::new(42, 0);
@@ -742,6 +743,7 @@ fn deposits_run_in_order_and_preserve_storage_and_sender_nonces() {
                 &|_, gas| cumulative.borrow_mut().push(gas),
                 &cache(&fallback),
                 &mut planner,
+                &mut |_| {},
             )
             .unwrap();
         assert_eq!(outcomes.len(), 2);

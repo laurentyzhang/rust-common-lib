@@ -3,7 +3,6 @@
 
 use crate::store;
 use std::path::Path;
-use std::sync::Arc;
 
 use alloy_evm::revm::{
     DatabaseRef,
@@ -23,14 +22,16 @@ use reth_db::{
     transaction::{DbTx, DbTxMut},
 };
 use reth_primitives_traits::{Account as RethAccount, Bytecode as RethBytecode, StorageEntry};
-use reth_trie::{HashedPostState, HashedStorage};
+use reth_trie::{HashedPostState, HashedStorage, updates::TrieUpdatesSorted};
+
+use super::trie::Revealed;
 
 /// EVM state in MDBX, in reth's tables and codec, with its hashed state and Merkle trie; the cache
 /// loads its misses from it.
 #[derive(Debug)]
 pub struct LocalMdbxStore {
-    /// Shared with the read transactions the state root is computed through.
-    pub(super) db: Arc<reth_db::DatabaseEnv>,
+    /// The environment holding reth's tables.
+    pub(super) db: reth_db::DatabaseEnv,
 }
 
 /// Opening MDBX, and writing committed changes into its plain and hashed tables and trie.
@@ -39,7 +40,7 @@ impl LocalMdbxStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, store::Error> {
         let db = init_db(path, DatabaseArguments::default())
             .map_err(|error| store::Error::Database(error.to_string()))?;
-        Ok(Self { db: Arc::new(db) })
+        Ok(Self { db })
     }
 
     /// Opens, or creates, a test database at `path` with a small map.
@@ -58,14 +59,39 @@ impl LocalMdbxStore {
             .with_growth_step(Some(4 << 20));
         let db =
             init_db(path, arguments).map_err(|error| store::Error::Database(error.to_string()))?;
-        Ok(Self { db: Arc::new(db) })
+        Ok(Self { db })
     }
 
-    /// Writes `staged` and its hashed state in one transaction, then updates the trie from the
-    /// hashed state; returns the state root.
-    pub(super) fn write(&self, staged: &[Staged]) -> Result<B256, store::Error> {
-        let tx = self.db.tx_mut().map_err(database_error)?;
+    /// Computes, writing nothing, the state root `staged` leads to and the trie nodes it changes,
+    /// through `revealed`, the block's sparse trie; returns the root and what `write` writes.
+    pub(super) fn prepare(
+        &self,
+        staged: Vec<Staged>,
+        revealed: &mut Revealed,
+    ) -> Result<(B256, Prepared), store::Error> {
         let mut hashed = HashedPostState::default();
+        for account in &staged {
+            let hashed_address = keccak256(account.address);
+            let storage = hashed
+                .storages
+                .entry(hashed_address)
+                .or_insert_with(|| HashedStorage::new(account.wipe));
+            hashed.accounts.insert(hashed_address, account.account);
+            // A removed account's slots go with it.
+            if account.account.is_some() {
+                for entry in &account.slots {
+                    storage.storage.insert(keccak256(entry.key), entry.value);
+                }
+            }
+        }
+        let (root, updates) = self.state_root(&hashed, revealed)?;
+        Ok((root, Prepared { staged, updates }))
+    }
+
+    /// Writes the prepared state and its hashed state in one transaction, then the trie nodes in a
+    /// second.
+    pub(super) fn write(&self, prepared: &Prepared) -> Result<(), store::Error> {
+        let tx = self.db.tx_mut().map_err(database_error)?;
         {
             let mut slots = tx
                 .cursor_dup_write::<PlainStorageState>()
@@ -73,7 +99,7 @@ impl LocalMdbxStore {
             let mut hashed_slots = tx
                 .cursor_dup_write::<HashedStorages>()
                 .map_err(database_error)?;
-            for account in staged {
+            for account in &prepared.staged {
                 let address = account.address;
                 let hashed_address = keccak256(address);
                 if account.wipe && slots.seek_exact(address).map_err(database_error)?.is_some() {
@@ -89,23 +115,17 @@ impl LocalMdbxStore {
                         .delete_current_duplicates()
                         .map_err(database_error)?;
                 }
-                let storage = hashed
-                    .storages
-                    .entry(hashed_address)
-                    .or_insert_with(|| HashedStorage::new(account.wipe));
                 let Some(info) = account.account else {
                     tx.delete::<PlainAccountState>(address, None)
                         .map_err(database_error)?;
                     tx.delete::<HashedAccounts>(hashed_address, None)
                         .map_err(database_error)?;
-                    hashed.accounts.insert(hashed_address, None);
                     continue;
                 };
                 tx.put::<PlainAccountState>(address, info)
                     .map_err(database_error)?;
                 tx.put::<HashedAccounts>(hashed_address, info)
                     .map_err(database_error)?;
-                hashed.accounts.insert(hashed_address, Some(info));
                 if let Some((hash, code)) = &account.code {
                     tx.put::<Bytecodes>(*hash, code.clone())
                         .map_err(database_error)?;
@@ -139,13 +159,20 @@ impl LocalMdbxStore {
                             .upsert(hashed_address, &hashed_entry)
                             .map_err(database_error)?;
                     }
-                    storage.storage.insert(hashed_entry.key, entry.value);
                 }
             }
         }
         tx.commit().map_err(database_error)?;
-        self.update_trie(&hashed)
+        self.write_trie(&prepared.updates)
     }
+}
+
+/// A block's changes in reth's types, with the trie nodes they change: what `prepare` computed for
+/// `write`.
+#[derive(Debug)]
+pub(super) struct Prepared {
+    staged: Vec<Staged>,
+    updates: TrieUpdatesSorted,
 }
 
 /// One account's changes in reth's types, staged for MDBX.

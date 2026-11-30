@@ -54,7 +54,9 @@ impl ArcologyParaBlockExecutor {
     }
 
     /// Prepares jobs, validates and schedules them against the block gas limit, and executes them
-    /// over `cache`; returns the results and the changes, committed once consensus accepts them.
+    /// over `cache`, handing `buffer` the merged transitions after each generation but the last;
+    /// returns the results and the changes, committed once consensus accepts them.
+    #[allow(clippy::too_many_arguments)]
     pub fn execute_block<F, PDB, TxEnv, R>(
         factory: &F,
         config: &ParaBlockConfig<F>,
@@ -63,6 +65,7 @@ impl ArcologyParaBlockExecutor {
         cache: &PersistentStore<'_>,
         planner: &mut Planner<PDB>,
         transactions: impl IntoIterator<Item = (TxEnv, R)>,
+        buffer: &mut impl FnMut(EvmState),
     ) -> Result<
         (
             Vec<JobResult<F::Receipt, <F::EvmFactory as EvmFactory>::HaltReason>>,
@@ -96,7 +99,15 @@ impl ArcologyParaBlockExecutor {
 
         planner.block_gas_limit = config.env.block_env.gas_limit;
         let block = planner.plan(jobs).map_err(Error::other)?;
-        block.run(factory, config, pool, set_cumulative, cache, planner)
+        block.run(
+            factory,
+            config,
+            pool,
+            set_cumulative,
+            cache,
+            planner,
+            buffer,
+        )
     }
 }
 

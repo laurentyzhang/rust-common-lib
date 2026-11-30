@@ -8,8 +8,8 @@ use rayon::prelude::*;
 
 use crate::store::traits::Committer;
 
-/// Commits accepted batches into the persistent store through every registered committer, such as
-/// the cache's and MDBX's, all fed the same batches and flushed in parallel.
+/// Commits a block into the persistent store through every registered committer, such as the
+/// cache's and MDBX's, all fed the same batches, prepared and flushed in parallel.
 #[derive(Default)]
 pub struct PersistentStoreCommitter<'a> {
     committers: Vec<Box<dyn Committer<u64, EvmState> + Send + 'a>>,
@@ -45,14 +45,22 @@ impl Committer<u64, EvmState> for PersistentStoreCommitter<'_> {
         Ok(())
     }
 
-    /// Flushes every committer in parallel and returns the first error, or else the first state
-    /// root a committer returns; nothing may read until it returns.
-    fn flush(&mut self) -> Result<Option<B256>, store::Error> {
+    /// Prepares every committer in parallel and returns the first error, or else the first state
+    /// root a committer returns.
+    fn commit(&mut self) -> Result<Option<B256>, store::Error> {
         let roots = self
             .committers
             .par_iter_mut()
-            .map(|committer| committer.flush())
+            .map(|committer| committer.commit())
             .collect::<Result<Vec<_>, _>>()?;
         Ok(roots.into_iter().flatten().next())
+    }
+
+    /// Flushes every committer in parallel with consensus's answer and returns the first error;
+    /// nothing may read until it returns.
+    fn flush(&mut self, accept: bool) -> Result<(), store::Error> {
+        self.committers
+            .par_iter_mut()
+            .try_for_each(|committer| committer.flush(accept))
     }
 }

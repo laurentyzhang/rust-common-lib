@@ -145,15 +145,12 @@ where
         self
     }
 
-    fn limits(&self) -> Option<(&DeltaSet<T>, &DeltaSet<T>)> {
+    fn bounds(&self) -> Option<(&DeltaSet<T>, &DeltaSet<T>)> {
         None
     }
 
-    fn is_numeric(&self) -> bool {
-        false
-    }
-
-    fn is_commutative(&self) -> bool {
-        true
+    /// Compares the committed entries; the pending delta is ignored.
+    fn equal_base(&self, other: &Self) -> bool {
+        self.entries == other.entries
     }
 }

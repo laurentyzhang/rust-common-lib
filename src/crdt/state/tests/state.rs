@@ -86,7 +86,7 @@ macro_rules! unsigned_delta_tests {
             }
 
             #[test]
-            fn limits_are_checked_before_mutating_pending_delta() {
+            fn bounds_are_checked_before_mutating_pending_delta() {
                 type TestCrdt = $crdt;
                 let mut value = TestCrdt {
                     value: n(10),
@@ -98,14 +98,14 @@ macro_rules! unsigned_delta_tests {
                 let before = value.clone();
                 assert!(matches!(
                     value.add_delta(&DeltaOp::Sub(n(1))),
-                    Err(crdt::Error::$error(NumericError::BelowLowerLimit(_)))
+                    Err(crdt::Error::$error(NumericError::LowerBound(_)))
                 ));
                 assert!(value == before);
                 value.add_delta(&DeltaOp::Add(n(10))).unwrap();
                 let before = value.clone();
                 assert!(matches!(
                     value.add_delta(&DeltaOp::Add(n(1))),
-                    Err(crdt::Error::$error(NumericError::AboveUpperLimit(_)))
+                    Err(crdt::Error::$error(NumericError::UpperBound(_)))
                 ));
                 assert!(value == before);
                 value.apply_delta();
@@ -353,5 +353,56 @@ mod u256_set {
         assert!(matches!(&borrowed, CrdtValue::U256Set(Cow::Borrowed(_))));
         assert_eq!(borrowed, value);
         assert_eq!(borrowed.into_owned(), value);
+    }
+}
+
+mod equal_base {
+    use crate::crdt::state::{CrdtDelta, DeltaOp, Status, status::Tag, value::CrdtValue};
+    use crate::crdt::{Scalar, Set};
+    use alloy_primitives::{I256, U256};
+    use std::borrow::Cow;
+
+    /// A U256 scalar holding `delta` over the default base.
+    fn scalar_with(delta: u64) -> CrdtValue<'static> {
+        let mut value = CrdtValue::from(Scalar::<U256>::default());
+        value
+            .add_delta(&CrdtDelta::U256(DeltaOp::Add(U256::from(delta))))
+            .unwrap();
+        value
+    }
+
+    #[test]
+    fn values_of_different_types_never_share_a_base() {
+        let u256 = CrdtValue::from(Scalar::<U256>::default());
+        let i256 = CrdtValue::from(Scalar::<I256>::default());
+        let u64_set = CrdtValue::from(Set::<u64>::default());
+        let u256_set = CrdtValue::U256Set(Cow::Owned(Set::<U256>::default()));
+
+        assert!(!u256.equal_base(&i256));
+        assert!(!u64_set.equal_base(&u256_set));
+        assert!(!u256.equal_base(&u256_set));
+        assert!(!u256.equal_base(&CrdtValue::None));
+        assert!(!CrdtValue::None.equal_base(&u64_set));
+        assert!(CrdtValue::None.equal_base(&CrdtValue::None));
+    }
+
+    #[test]
+    fn values_of_one_type_ignore_pending_deltas() {
+        let (first, second) = (scalar_with(3), scalar_with(5));
+
+        assert!(first.equal_base(&second));
+        assert!(first != second);
+    }
+
+    #[test]
+    fn statuses_compare_values_by_base_and_tags_as_they_are() {
+        let first = Status::Value(scalar_with(3));
+        let second = Status::Value(scalar_with(5));
+
+        assert!(first.equal_base(&second));
+        assert!(Status::Tag(Tag::Missing).equal_base(&Status::Tag(Tag::Missing)));
+        assert!(!Status::Tag(Tag::Missing).equal_base(&Status::Tag(Tag::Deleted)));
+        assert!(!Status::Tag(Tag::Default).equal_base(&first));
+        assert!(!first.equal_base(&Status::Tag(Tag::Default)));
     }
 }

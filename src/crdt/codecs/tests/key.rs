@@ -1,6 +1,6 @@
 use super::*;
-use alloy_primitives::Address;
 use crate::namespace::codec::PREFIX_LEN;
+use alloy_primitives::Address;
 
 #[test]
 fn accepts_scalar_and_container_keys() {
@@ -39,8 +39,14 @@ fn tells_delta_keys_from_the_others() {
     // A scalar's delta slots are deltas; its value and bounds are not.
     for namespace in [Namespace::U256, Namespace::I256] {
         let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(namespace, U256::from(9)));
-        assert!(KeyCodec::is_delta(&Key::Storage(Address::ZERO, slots.pos_delta)));
-        assert!(KeyCodec::is_delta(&Key::Storage(Address::ZERO, slots.neg_delta)));
+        assert!(KeyCodec::is_delta(&Key::Storage(
+            Address::ZERO,
+            slots.pos_delta
+        )));
+        assert!(KeyCodec::is_delta(&Key::Storage(
+            Address::ZERO,
+            slots.neg_delta
+        )));
         for key in [slots.value, slots.min, slots.max] {
             assert!(!KeyCodec::is_delta(&Key::Storage(Address::ZERO, key)));
         }
@@ -79,5 +85,8 @@ fn tells_delta_keys_from_the_others() {
     }
 
     // A native slot is not a delta.
-    assert!(!KeyCodec::is_delta(&Key::Storage(Address::ZERO, U256::from(1))));
+    assert!(!KeyCodec::is_delta(&Key::Storage(
+        Address::ZERO,
+        U256::from(1)
+    )));
 }

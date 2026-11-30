@@ -50,7 +50,9 @@ fn proofs_of_native_and_crdt_slots_verify_against_the_root() {
     let mut commit = |batch: u64, changes: EvmState| {
         committer.buffer(batch, changes);
         committer.stage(vec![batch]).unwrap();
-        committer.flush().unwrap().unwrap()
+        let root = committer.commit().unwrap().unwrap();
+        committer.flush(true).unwrap();
+        root
     };
     // Runs `f` over the store as one batch and returns its changes.
     let run = |f: &dyn Fn(&mut StateDb<&PersistentStore<'_>>)| {
@@ -434,5 +436,161 @@ fn proofs_verify_across_two_blocks_that_rewrite_slots() {
         }
         roots.push(root);
         proofs.push(proof);
+    }
+}
+
+/// Two transactions add to the same zero-based scalar in one block: both land and the value is
+/// their sum. A later pair whose sum breaks the upper bound loses one transaction. After each
+/// block, the scalar's slots verify against the root and the cache holds what MDBX holds.
+#[test]
+fn concurrent_adds_to_a_zero_based_scalar_land_within_the_bounds() {
+    use crate::execution::{ApiAddress, IU256, U256Handler};
+    use alloy_sol_types::SolCall;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
+    let store = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&mdbx));
+    let mut committer = PersistentStoreCommitter::default();
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(&store)));
+    committer.register(Box::new(LocalMdbxCommitter::new(&mdbx, 1 << 20, 64)));
+    let api = ApiAddress::U256.address();
+    let mut router = CallRouter::new();
+    router.register(api, U256Handler).unwrap();
+    let mut runner = SyncBlockRunner {
+        factory: ArcologyBlockExecutorFactory::new(
+            OpAlloyReceiptBuilder::default(),
+            OpChainHardforks::op_mainnet(),
+            ArcologyEvmFactory::try_new(router).unwrap(),
+        ),
+        pool: rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap(),
+        set_cumulative: ignore_cumulative,
+        planner: Planner::new(StateDb::default(), Default::default()),
+        store: &store,
+        committer,
+    };
+
+    // Batch 0: two funded senders, the fee recipients, and a contract that forwards its calldata
+    // to the U256 API, so the scalar lives in the contract's storage: CALLDATACOPY the input,
+    // CALL the API with it, and revert if that call failed.
+    let (alice, bob) = (Address::repeat_byte(0x11), Address::repeat_byte(0x12));
+    let contract = Address::repeat_byte(0x31);
+    let mut forward = vec![
+        0x36, 0x60, 0x00, 0x60, 0x00, 0x37, // CALLDATACOPY(0, 0, CALLDATASIZE)
+        0x60, 0x00, 0x60, 0x00, 0x36, 0x60, 0x00, 0x60, 0x00, // out 0/0, in 0/size, value 0
+        0x73, // PUSH20 api
+    ];
+    forward.extend_from_slice(api.as_slice());
+    forward.extend_from_slice(&[
+        0x5a, 0xf1, // CALL(GAS, ...)
+        0x60, 0x2e, 0x57, // JUMPI to the STOP on success
+        0x60, 0x00, 0x60, 0x00, 0xfd, // REVERT(0, 0)
+        0x5b, 0x00, // JUMPDEST STOP
+    ]);
+    let code = Bytecode::new_raw(Bytes::from(forward));
+    let funded = |balance: u64| {
+        Account::from(AccountInfo {
+            balance: U256::from(balance),
+            ..Default::default()
+        })
+    };
+    let mut genesis = EvmState::from_iter([alice, bob].map(|sender| (sender, funded(10_000_000))));
+    for recipient in [
+        Address::repeat_byte(0x88),
+        op_revm::constants::BASE_FEE_RECIPIENT,
+    ] {
+        genesis.insert(recipient, funded(1));
+    }
+    genesis.insert(
+        contract,
+        Account::from(AccountInfo {
+            nonce: 1,
+            code_hash: code.hash_slow(),
+            code: Some(code),
+            ..Default::default()
+        }),
+    );
+    runner.committer.buffer(0, genesis);
+    runner.commit_block(vec![0]).unwrap();
+
+    let key = scalar::KeyCodec::encode(Namespace::U256, 2, Address::with_last_byte(7));
+    let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::U256, key));
+    let fields = [
+        slots.min,
+        slots.max,
+        slots.value,
+        slots.pos_delta,
+        slots.neg_delta,
+    ];
+    let init = IU256::initCall {
+        key: key.into(),
+        min: U256::ZERO,
+        max: U256::from(100),
+    };
+    let add = |delta: u64| {
+        Bytes::from(
+            IU256::addCall {
+                key: key.into(),
+                delta: U256::from(delta),
+            }
+            .abi_encode(),
+        )
+    };
+    // (block, transactions, accepted count, the scalar's min, max, value and deltas after it)
+    let blocks = [
+        (
+            1,
+            vec![call(alice, 0, contract, 0, init.abi_encode().into())],
+            1,
+            [0, 100, 0, 0, 0],
+        ),
+        // The value is still 0: both adds create its slot, and they commute.
+        (
+            2,
+            vec![
+                call(alice, 1, contract, 0, add(3)),
+                call(bob, 0, contract, 0, add(5)),
+            ],
+            2,
+            [0, 100, 8, 0, 0],
+        ),
+        // 8 + 60 + 60 breaks the bound of 100, so one add is rejected.
+        (
+            3,
+            vec![
+                call(alice, 2, contract, 0, add(60)),
+                call(bob, 1, contract, 0, add(60)),
+            ],
+            1,
+            [0, 100, 68, 0, 0],
+        ),
+    ];
+    for (block, transactions, accepted, expected) in blocks {
+        let config = ParaBlockConfig {
+            env: env(block),
+            ctx: OpBlockExecutionCtx::default(),
+        };
+        let (results, root) = runner.run(&config, transactions).unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| result.verdict.decision == CommitDecision::Accepted)
+                .count(),
+            accepted,
+            "block {block}"
+        );
+
+        let proof = prove(&mdbx, contract, &fields);
+        proof.verify(root.unwrap()).unwrap();
+        for ((field, storage), value) in fields.iter().zip(&proof.storage_proofs).zip(expected) {
+            assert_eq!(storage.value, U256::from(value), "block {block}");
+            assert_eq!(
+                store.storage_ref(contract, *field).unwrap(),
+                U256::from(value),
+                "block {block}"
+            );
+        }
     }
 }

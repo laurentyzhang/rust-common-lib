@@ -15,7 +15,6 @@ use std::{
 
 use crate::execution::{ArcologyEvmFactory, EvmStateCommitter, ParaBlockConfig, StateDb, key::Key};
 use crate::planner::resolver::Checker;
-use crate::store::traits::Committer;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Generation<Tx> {

@@ -1,6 +1,6 @@
 use super::util::run_parallel;
-use crate::crdt::state::{Tracked, status::Status};
 use crate::crdt;
+use crate::crdt::state::{Tracked, status::Status};
 use crate::execution::output::ExecutionOutput;
 use crate::planner::resolver::{AccessConflict, Diagnostic, Reason};
 use crate::store::key::Key;
@@ -8,7 +8,8 @@ use std::collections::{BTreeSet, HashMap};
 
 /// Checks access conflicts for both numeric and nonnumeric records.
 pub struct Access {
-    pub(in crate::planner::resolver) entries: BTreeSet<ExecutionOutput<Key, Tracked<Status, Status>>>,
+    pub(in crate::planner::resolver) entries:
+        BTreeSet<ExecutionOutput<Key, Tracked<Status, Status>>>,
     counts: HashMap<Key, usize>,
 }
 
@@ -211,14 +212,14 @@ impl Tracked<Status, Status> {
 
 /// The rules a pair of accesses to one key is checked against.
 impl Tracked<Status, Status> {
-    /// Checks that two creations of `key` produced the same value; a delta key's values don't
-    /// matter, as deltas commute.
+    /// Checks that two creations of `key` produced the same base, ignoring pending deltas, as
+    /// deltas commute; a delta key's values don't matter.
     fn created_value_conflict(
         &self,
         key: &Key,
         other: &Tracked<Status, Status>,
     ) -> Result<(), AccessConflict> {
-        if !crdt::KeyCodec::is_delta(key) && self.value.current != other.value.current {
+        if !crdt::KeyCodec::is_delta(key) && !self.value.current.equal_base(&other.value.current) {
             return Err(AccessConflict::CreationConflict(
                 "Creation conflict with differing values".to_string(),
             ));

@@ -19,8 +19,10 @@ pub struct Block<Tx> {
 
 impl<Tx> Block<Tx> {
     /// Executes planned generations over `cache`, carrying unused gas forward after each
-    /// generation. Returns the results and the changes in the execution format; they are committed
-    /// only once consensus accepts the block.
+    /// generation, and hands `buffer` the merged transitions of the generations so far after each
+    /// one but the last. Returns the results and the changes in the execution format; they are
+    /// committed only once consensus accepts the block.
+    #[allow(clippy::too_many_arguments)]
     pub fn run<F, PDB>(
         self,
         factory: &F,
@@ -29,6 +31,7 @@ impl<Tx> Block<Tx> {
         set_cumulative: &impl Fn(&mut F::Receipt, u64),
         cache: &PersistentStore<'_>,
         planner: &mut Planner<PDB>,
+        buffer: &mut impl FnMut(EvmState),
     ) -> Result<
         (
             Vec<JobResult<F::Receipt, <F::EvmFactory as EvmFactory>::HaltReason>>,
@@ -60,11 +63,18 @@ impl<Tx> Block<Tx> {
         );
         let mut results = Vec::new();
         let mut remaining_gas = config.env.block_env.gas_limit;
-        for generation in self.generations {
+        let last = self.generations.len().saturating_sub(1);
+        for (index, generation) in self.generations.into_iter().enumerate() {
             planner.checker.set_gas_limit(remaining_gas);
             let (raws, next) =
                 generation.run(factory, config, pool, &mut planner.checker, state)?;
             state = next;
+            // A copy of the merged transitions so far; the last generation's go out with the block.
+            if index < last {
+                let mut merged = state.inner().clone().into_inner();
+                merged.retain(|_, account| account.is_touched());
+                buffer(merged);
+            }
             remaining_gas -= raws.iter().filter_map(|raw| raw.gas_used()).sum::<u64>();
             results.extend(raws);
         }

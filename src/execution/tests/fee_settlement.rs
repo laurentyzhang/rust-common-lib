@@ -346,6 +346,7 @@ fn planner_rejects_blocks_exceeding_total_gas_limit() {
             &cache(&fallback),
             &mut planner,
             transactions,
+            &mut |_| {},
         )
         .map(|(outcomes, _)| {
             outcomes

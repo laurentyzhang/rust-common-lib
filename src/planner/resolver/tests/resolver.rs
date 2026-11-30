@@ -1,5 +1,6 @@
 use crate::crdt;
 use crate::crdt::state::NumericError;
+use crate::store::key::Key;
 use crate::{
     crdt::{
         Crdt, Scalar,
@@ -16,8 +17,7 @@ use crate::{
         scheduler::ID,
     },
 };
-use alloy_primitives::{I256, U256};
-use crate::store::key::Key;
+use alloy_primitives::{Address, I256, U256};
 use std::collections::BTreeSet;
 
 fn pairs<K>(verdicts: &[CommitVerdict<K>]) -> BTreeSet<(ID, ID)> {
@@ -474,9 +474,9 @@ fn combines_access_and_numeric_rejections_sorted_by_transaction_id() {
                 _,
                 Reason::NumericError(
                     Key::Block(20),
-                    crdt::Error::I256(NumericError::AboveUpperLimit(_))
-                        | crdt::Error::U256(NumericError::AboveUpperLimit(_))
-                        | crdt::Error::U64(NumericError::AboveUpperLimit(_))
+                    crdt::Error::I256(NumericError::UpperBound(_))
+                        | crdt::Error::U256(NumericError::UpperBound(_))
+                        | crdt::Error::U64(NumericError::UpperBound(_))
                 )
             )]
         ));
@@ -570,9 +570,9 @@ fn preserves_access_and_numeric_reasons_for_the_same_job() {
         reason,
         Reason::NumericError(
             Key::Block(7),
-            crdt::Error::I256(NumericError::AboveUpperLimit(_))
-                | crdt::Error::U256(NumericError::AboveUpperLimit(_))
-                | crdt::Error::U64(NumericError::AboveUpperLimit(_))
+            crdt::Error::I256(NumericError::UpperBound(_))
+                | crdt::Error::U256(NumericError::UpperBound(_))
+                | crdt::Error::U64(NumericError::UpperBound(_))
         )
     )));
 }
@@ -898,7 +898,8 @@ fn rolling_back_one_job_preserves_its_nonconflicting_peers() {
             conflicts
                 .iter()
                 .filter_map(|(_, reason)| match reason {
-                    Reason::AccessConflict(key, _) | Reason::NumericError(key, _) => Some(key.clone()),
+                    Reason::AccessConflict(key, _) | Reason::NumericError(key, _) =>
+                        Some(key.clone()),
                     _ => None,
                 })
                 .collect::<BTreeSet<_>>(),
@@ -935,9 +936,13 @@ fn rejected_jobs_preserve_their_direct_conflicts() {
     let result = detector.check();
     assert_eq!(rejected_ids(&result), vec![rejected, dependent]);
     assert_eq!(result[1].decision, CommitDecision::Rejected);
-    assert!(result[1].conflicts.iter().any(
-        |(related, reason)| *related == peer && matches!(reason, Reason::AccessConflict(Key::Block(7), _))
-    ));
+    assert!(
+        result[1]
+            .conflicts
+            .iter()
+            .any(|(related, reason)| *related == peer
+                && matches!(reason, Reason::AccessConflict(Key::Block(7), _)))
+    );
     assert_eq!(result[2].decision, CommitDecision::Rejected);
     assert!(
         result[2]
@@ -956,4 +961,360 @@ fn rejected_jobs_preserve_their_direct_conflicts() {
         pairs(&result),
         BTreeSet::from([(rejected, peer), (dependent, dependent_peer)])
     );
+}
+
+/// Imports `records` into a fresh detector and returns its verdicts.
+fn verdicts_of(records: Vec<Record>) -> Vec<CommitVerdict<Key>> {
+    let mut detector = ConflictDetector::new();
+    detector.import(records);
+    detector.check()
+}
+
+/// Whether any verdict carries a creation conflict on `key`.
+fn has_creation_conflict(verdicts: &[CommitVerdict<Key>], key: &Key) -> bool {
+    verdicts.iter().any(|verdict| {
+        verdict.conflicts.iter().any(|(_, reason)| {
+            matches!(reason, Reason::AccessConflict(conflicting, AccessConflict::CreationConflict(_)) if conflicting == key)
+        })
+    })
+}
+
+/// Two sequences create the same scalar and only add deltas to it: the bases agree, so both land
+/// whatever the deltas.
+#[test]
+fn concurrent_deltas_to_a_new_scalar_do_not_conflict() {
+    for (value, first_delta, second_delta) in [
+        (
+            CrdtValue::from(Scalar::<U256>::default()),
+            CrdtDelta::U256(DeltaOp::Add(U256::from(3))),
+            CrdtDelta::U256(DeltaOp::Add(U256::from(5))),
+        ),
+        (
+            CrdtValue::from(Scalar::<I256>::default()),
+            CrdtDelta::I256(DeltaOp::Add(U256::from(3))),
+            CrdtDelta::I256(DeltaOp::Sub(U256::from(5))),
+        ),
+    ] {
+        let mut first = Tracked::new_owned(value.clone(), 1);
+        first.add_delta(first_delta).unwrap();
+        let mut second = Tracked::new_owned(value, 2);
+        second.add_delta(second_delta).unwrap();
+        let (first, second) = (transition(7, first), transition(7, second));
+        assert!(first.data.is_newly_created() && second.data.is_newly_created());
+
+        let verdicts = verdicts_of(vec![first, second]);
+
+        assert!(rejected_ids(&verdicts).is_empty());
+        assert!(verdicts.iter().all(|verdict| verdict.conflicts.is_empty()));
+    }
+}
+
+/// Two sequences create the same scalar with different bounds: the bases disagree, so one is
+/// rejected even though both only add deltas.
+#[test]
+fn new_scalars_with_different_bounds_conflict() {
+    let created = |max: u64, id: u64| {
+        let scalar = Scalar::<U256>::new(U256::ZERO, U256::from(max)).unwrap();
+        let mut record = Tracked::new_owned(CrdtValue::from(scalar), id);
+        record
+            .add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(3))))
+            .unwrap();
+        transition(7, record)
+    };
+
+    let verdicts = verdicts_of(vec![created(100, 1), created(200, 2)]);
+
+    assert_eq!(rejected_ids(&verdicts).len(), 1);
+    assert!(has_creation_conflict(&verdicts, &Key::Block(7)));
+}
+
+/// Two sequences create the same scalar with different values and add the same delta: the bases
+/// disagree, so one is rejected.
+#[test]
+fn new_scalars_with_different_values_conflict() {
+    let created = |value: u64, id: u64| {
+        let scalar =
+            Scalar::<U256>::with_delta(U256::from(value), DeltaOp::Add(U256::ZERO)).unwrap();
+        let mut record = Tracked::new_owned(CrdtValue::from(scalar), id);
+        record
+            .add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(1))))
+            .unwrap();
+        transition(7, record)
+    };
+
+    let verdicts = verdicts_of(vec![created(3, 1), created(5, 2)]);
+
+    assert_eq!(rejected_ids(&verdicts).len(), 1);
+    assert!(has_creation_conflict(&verdicts, &Key::Block(7)));
+}
+
+/// Two sequences create the same delta key with different values: a delta key's values don't
+/// matter, so both land.
+#[test]
+fn new_delta_key_values_do_not_conflict() {
+    let balance = Key::Balance(Address::repeat_byte(1));
+    let created = |value: u64, id: u64| {
+        let scalar =
+            Scalar::<U256>::with_delta(U256::from(value), DeltaOp::Add(U256::ZERO)).unwrap();
+        let mut record = Tracked::new_owned(CrdtValue::from(scalar), id);
+        record
+            .add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(1))))
+            .unwrap();
+        let mut record = transition(0, record);
+        record.key = balance.clone();
+        record
+    };
+
+    let verdicts = verdicts_of(vec![created(3, 1), created(5, 2)]);
+
+    assert!(rejected_ids(&verdicts).is_empty());
+    assert!(!has_creation_conflict(&verdicts, &balance));
+}
+
+/// A read of a scalar another sequence creates still conflicts, even when the bases agree.
+#[test]
+fn reading_a_concurrently_created_scalar_conflicts() {
+    let value = CrdtValue::from(Scalar::<U256>::default());
+    let mut reader = Tracked::new_owned(value.clone(), 1);
+    assert!(reader.get().is_some());
+    reader
+        .add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(3))))
+        .unwrap();
+    let mut adder = Tracked::new_owned(value, 2);
+    adder
+        .add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(5))))
+        .unwrap();
+
+    let verdicts = verdicts_of(vec![transition(7, reader), transition(7, adder)]);
+
+    assert_eq!(rejected_ids(&verdicts).len(), 1);
+}
+
+/// A record of sequence `id` adding `delta` to the scalar `value` at key 7; `created` makes the
+/// scalar new in this batch, otherwise it already exists. `read` also reads it.
+fn adding(
+    value: &CrdtValue<'static>,
+    delta: CrdtDelta,
+    id: u64,
+    created: bool,
+    read: bool,
+) -> Record {
+    let mut record = if created {
+        Tracked::new_owned(value.clone(), id)
+    } else {
+        Tracked::new_owned_existing(value.clone(), id)
+    };
+    if read {
+        assert!(record.get().is_some());
+    }
+    record.add_delta(delta).unwrap();
+    transition(7, record)
+}
+
+/// The rejected globals, whether any access conflict was reported, and each verdict's numeric
+/// error; a verdict lists its error once per contributing peer, so it is taken once.
+fn outcome(verdicts: &[CommitVerdict<Key>]) -> (Vec<u64>, bool, Vec<&crdt::Error>) {
+    let rejected = rejected_ids(verdicts).iter().map(|id| id.global).collect();
+    let access = verdicts.iter().any(|verdict| {
+        verdict
+            .conflicts
+            .iter()
+            .any(|(_, reason)| matches!(reason, Reason::AccessConflict(_, _)))
+    });
+    let numeric = verdicts
+        .iter()
+        .filter_map(|verdict| {
+            verdict
+                .conflicts
+                .iter()
+                .find_map(|(_, reason)| match reason {
+                    Reason::NumericError(_, error) => Some(error),
+                    _ => None,
+                })
+        })
+        .collect();
+    (rejected, access, numeric)
+}
+
+/// `U256` deltas to a scalar bounded by `[0, 10]`.
+fn unsigned_add(amount: u64) -> CrdtDelta {
+    CrdtDelta::U256(DeltaOp::Add(U256::from(amount)))
+}
+
+/// `I256` deltas to a scalar bounded by `[-5, 5]`; a negative `amount` subtracts.
+fn signed_add(amount: i64) -> CrdtDelta {
+    let magnitude = U256::from(amount.unsigned_abs());
+    CrdtDelta::I256(if amount < 0 {
+        DeltaOp::Sub(magnitude)
+    } else {
+        DeltaOp::Add(magnitude)
+    })
+}
+
+/// Accesses that commute but whose sum reaches or breaks the bounds, for a new and an existing
+/// scalar: only the bounds decide, and the first sequence to break them is the one rejected.
+#[test]
+fn commuting_deltas_are_rejected_only_by_the_bounds() {
+    let unsigned = CrdtValue::from(Scalar::<U256>::new(U256::ZERO, U256::from(10)).unwrap());
+    let signed = CrdtValue::from(
+        Scalar::<I256>::new(I256::unchecked_from(-5), I256::unchecked_from(5)).unwrap(),
+    );
+    let upper = |error: &crdt::Error| {
+        matches!(
+            error,
+            crdt::Error::U256(NumericError::UpperBound(_))
+                | crdt::Error::I256(NumericError::UpperBound(_))
+        )
+    };
+    let lower =
+        |error: &crdt::Error| matches!(error, crdt::Error::I256(NumericError::LowerBound(_)));
+    // (name, value, deltas by sequence, rejected sequences, upper errors, lower errors)
+    let cases: [(
+        &str,
+        &CrdtValue<'static>,
+        Vec<CrdtDelta>,
+        Vec<u64>,
+        usize,
+        usize,
+    ); 7] = [
+        (
+            "sum exactly at the upper bound",
+            &unsigned,
+            vec![unsigned_add(5), unsigned_add(5)],
+            vec![],
+            0,
+            0,
+        ),
+        (
+            "sum above the upper bound",
+            &unsigned,
+            vec![unsigned_add(6), unsigned_add(6)],
+            vec![2],
+            1,
+            0,
+        ),
+        (
+            "third delta breaks the upper bound",
+            &unsigned,
+            vec![unsigned_add(4), unsigned_add(4), unsigned_add(4)],
+            vec![3],
+            1,
+            0,
+        ),
+        (
+            "sum exactly at the lower bound",
+            &signed,
+            vec![signed_add(-2), signed_add(-3)],
+            vec![],
+            0,
+            0,
+        ),
+        (
+            "sum below the lower bound",
+            &signed,
+            vec![signed_add(-3), signed_add(-3)],
+            vec![2],
+            0,
+            1,
+        ),
+        (
+            "opposite deltas each within a bound",
+            &signed,
+            vec![signed_add(5), signed_add(-5)],
+            vec![],
+            0,
+            0,
+        ),
+        (
+            "both bounds broken",
+            &signed,
+            vec![signed_add(3), signed_add(3), signed_add(-3), signed_add(-3)],
+            vec![2, 4],
+            1,
+            1,
+        ),
+    ];
+
+    for created in [true, false] {
+        for (name, value, deltas, rejected, uppers, lowers) in &cases {
+            let records = deltas
+                .iter()
+                .enumerate()
+                .map(|(index, delta)| {
+                    adding(value, delta.clone(), index as u64 + 1, created, false)
+                })
+                .collect();
+
+            let verdicts = verdicts_of(records);
+            let (actual, access, numeric) = outcome(&verdicts);
+
+            assert_eq!(&actual, rejected, "{name}, created {created}");
+            assert!(!access, "{name}, created {created}: the deltas commute");
+            assert_eq!(
+                numeric.iter().filter(|error| upper(error)).count(),
+                *uppers,
+                "{name}, created {created}"
+            );
+            assert_eq!(
+                numeric.iter().filter(|error| lower(error)).count(),
+                *lowers,
+                "{name}, created {created}"
+            );
+        }
+    }
+}
+
+/// An access conflict within the bounds: the read rejects one side and no numeric error is
+/// reported, for a new and an existing scalar.
+#[test]
+fn a_read_conflict_within_the_bounds_rejects_one_side() {
+    let value = CrdtValue::from(Scalar::<U256>::new(U256::ZERO, U256::from(10)).unwrap());
+    for created in [true, false] {
+        let verdicts = verdicts_of(vec![
+            adding(&value, unsigned_add(2), 1, created, true),
+            adding(&value, unsigned_add(3), 2, created, false),
+        ]);
+        let (rejected, access, numeric) = outcome(&verdicts);
+
+        assert_eq!(rejected.len(), 1, "created {created}");
+        assert!(access, "created {created}");
+        assert!(numeric.is_empty(), "created {created}");
+    }
+}
+
+/// An access conflict and a broken bound between the same two sequences: rejecting the later one
+/// settles both, for a new and an existing scalar, whichever side reads.
+#[test]
+fn a_read_conflict_and_a_broken_bound_reject_one_side() {
+    let value = CrdtValue::from(Scalar::<U256>::new(U256::ZERO, U256::from(10)).unwrap());
+    for created in [true, false] {
+        for reader in [1, 2] {
+            let verdicts = verdicts_of(vec![
+                adding(&value, unsigned_add(6), 1, created, reader == 1),
+                adding(&value, unsigned_add(6), 2, created, reader == 2),
+            ]);
+            let (rejected, access, numeric) = outcome(&verdicts);
+
+            assert_eq!(rejected, vec![2], "created {created}, reader {reader}");
+            assert!(access, "created {created}, reader {reader}");
+            assert_eq!(numeric.len(), 1, "created {created}, reader {reader}");
+        }
+    }
+}
+
+/// New scalars with different bounds whose sum also breaks the first one's bound: the creation
+/// conflict and the numeric error both land on the later sequence, which alone is rejected.
+#[test]
+fn a_creation_conflict_and_a_broken_bound_reject_one_side() {
+    let created = |max: u64, id: u64| {
+        let value = CrdtValue::from(Scalar::<U256>::new(U256::ZERO, U256::from(max)).unwrap());
+        adding(&value, unsigned_add(6), id, true, false)
+    };
+
+    let verdicts = verdicts_of(vec![created(10, 1), created(20, 2)]);
+    let (rejected, access, numeric) = outcome(&verdicts);
+
+    assert_eq!(rejected, vec![2]);
+    assert!(access && has_creation_conflict(&verdicts, &Key::Block(7)));
+    assert_eq!(numeric.len(), 1);
 }

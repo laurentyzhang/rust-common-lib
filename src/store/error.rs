@@ -6,11 +6,7 @@ pub enum Error {
     State(crdt::Error),
     Transition(String),
     SetNoneToValue,
-    DeleteNonexistingEntry,
     ValueCannotBeRecreated,
-    ValueCannotBeStripped,
-    NotFound,
-    EntryNotFound,
     Database(String),
     Codec(String),
 }

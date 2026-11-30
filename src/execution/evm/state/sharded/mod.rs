@@ -26,6 +26,7 @@ fn slot_shard<const N: usize>(hasher: &DefaultHashBuilder, address: Address, key
 /// slot lives in the shard of its (address, key), so one account may appear in several shards,
 /// each holding part of its storage. It takes no lock: reads go through `&self` while nothing
 /// writes, and writes through `&mut self`.
+#[derive(Clone)]
 pub struct Sharded<const N: usize = 64> {
     shards: [EvmState; N],
     hasher: DefaultHashBuilder,

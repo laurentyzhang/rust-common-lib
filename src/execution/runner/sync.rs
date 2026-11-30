@@ -69,6 +69,9 @@ where
             .number
             .try_into()
             .map_err(|_| Error::other("block number exceeds u64"))?;
+        // The persistent store takes each generation's merged transitions as they come, to
+        // prefetch for them; the block's final changes replace them.
+        let committer = &mut self.committer;
         let (results, changes) = ArcologyParaBlockExecutor::execute_block(
             &self.factory,
             config,
@@ -77,19 +80,24 @@ where
             self.store,
             &mut self.planner,
             transactions,
+            &mut |changes| committer.buffer(batch, changes),
         )?;
-        self.committer.buffer(batch, changes);
+        committer.buffer(batch, changes);
         let root = self
             .commit_block(vec![batch])
             .map_err(|error| Error::other(format!("failed to commit batch {batch}. {error}")))?;
         Ok((results, root))
     }
 
-    /// At block end, stages the `accepted` batches in the committer, then flushes it; returns the
-    /// state root. Nothing may read until it returns.
+    /// At block end, stages `accepted` (a placeholder), prepares the block for its state root, and
+    /// flushes it as if consensus accepted that root; returns the root. Nothing may read until it
+    /// returns.
     pub fn commit_block(&mut self, accepted: Vec<u64>) -> Result<Option<B256>, store::Error> {
         self.committer.stage(accepted)?;
-        self.committer.flush()
+        let root = self.committer.commit()?;
+        // No consensus yet: the root is taken as accepted.
+        self.committer.flush(true)?;
+        Ok(root)
     }
 
     /// Commits the accounts of the genesis file at `path` as batch 0, before any block runs;

@@ -465,7 +465,6 @@ fn a_sharded_committer_applies_crdt_deltas_like_a_plain_one() {
     use crate::execution::scalar;
     use crate::execution::workload::ID;
     use crate::namespace::Namespace;
-    use crate::store::traits::Committer;
 
     let owners: Vec<Address> = (1..=20u8).map(Address::with_last_byte).collect();
     let key =

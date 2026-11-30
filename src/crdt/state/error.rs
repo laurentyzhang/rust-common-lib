@@ -2,9 +2,9 @@ use std::fmt::Display;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NumericError {
-    InvalidLimits(String),
-    BelowLowerLimit(String),
-    AboveUpperLimit(String),
+    InvalidBounds(String),
+    LowerBound(String),
+    UpperBound(String),
     Overflow(String),
     Underflow(String),
 }
@@ -19,16 +19,16 @@ pub enum Error {
 }
 
 impl NumericError {
-    pub(crate) fn invalid_limits<T: Display>(lower: &T, upper: &T) -> Self {
-        Self::InvalidLimits(format!("lower limit {lower} exceeds upper limit {upper}"))
+    pub(crate) fn invalid_bounds<T: Display>(lower: &T, upper: &T) -> Self {
+        Self::InvalidBounds(format!("lower bound {lower} exceeds upper bound {upper}"))
     }
 
-    pub(crate) fn below_lower_limit<T: Display>(value: &T, lower: &T, upper: &T) -> Self {
-        Self::BelowLowerLimit(format!("value {value} is below limits [{lower}, {upper}]"))
+    pub(crate) fn lower_bound<T: Display>(value: &T, lower: &T, upper: &T) -> Self {
+        Self::LowerBound(format!("value {value} is below bounds [{lower}, {upper}]"))
     }
 
-    pub(crate) fn above_upper_limit<T: Display>(value: &T, lower: &T, upper: &T) -> Self {
-        Self::AboveUpperLimit(format!("value {value} is above limits [{lower}, {upper}]"))
+    pub(crate) fn upper_bound<T: Display>(value: &T, lower: &T, upper: &T) -> Self {
+        Self::UpperBound(format!("value {value} is above bounds [{lower}, {upper}]"))
     }
 
     pub(crate) fn overflow<V: Display, P: Display, D: Display>(

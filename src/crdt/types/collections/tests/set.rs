@@ -19,8 +19,6 @@ fn default_is_empty() {
 
     assert_eq!(set.value().unwrap().len(), 0);
     assert_eq!(set.delta.as_ref(), None);
-    assert!(!set.is_numeric());
-    assert!(set.is_commutative());
 }
 
 #[test]
@@ -178,4 +176,50 @@ fn get_at_reads_committed_then_pending_with_holes() {
     assert!(!set.contains(&3)); // Cancelled addition.
     assert!(set.contains(&4));
     assert!(!set.contains(&5));
+}
+
+#[test]
+fn equal_base_ignores_pending_changes() {
+    let mut committed = Set::<u64>::default();
+    committed.add_delta(&delta(&[1, 2], &[])).unwrap();
+    committed.apply_delta();
+    let mut adding = committed.clone();
+    adding.add_delta(&delta(&[3], &[])).unwrap();
+    let mut removing = committed.clone();
+    removing.add_delta(&delta(&[], &[1])).unwrap();
+
+    assert!(adding.equal_base(&removing));
+    assert!(adding.equal_base(&committed));
+    // Full equality still sees the deltas.
+    assert!(adding != removing);
+}
+
+#[test]
+fn equal_base_compares_the_committed_entries() {
+    let mut committed = Set::<u64>::default();
+    committed.add_delta(&delta(&[1], &[])).unwrap();
+    committed.apply_delta();
+    let mut pending = Set::<u64>::default();
+    pending.add_delta(&delta(&[1], &[])).unwrap();
+
+    // The same element, committed on one side and only pending on the other.
+    assert!(!committed.equal_base(&pending));
+    pending.apply_delta();
+    assert!(committed.equal_base(&pending));
+
+    let mut other = Set::<u64>::default();
+    other.add_delta(&delta(&[2], &[])).unwrap();
+    other.apply_delta();
+    assert!(!committed.equal_base(&other));
+}
+
+#[test]
+fn equal_base_holds_for_sets_emptied_by_removals() {
+    let mut emptied = Set::<u64>::default();
+    emptied.add_delta(&delta(&[1], &[])).unwrap();
+    emptied.apply_delta();
+    emptied.add_delta(&delta(&[], &[1])).unwrap();
+    emptied.apply_delta();
+
+    assert!(emptied.equal_base(&Set::default()));
 }

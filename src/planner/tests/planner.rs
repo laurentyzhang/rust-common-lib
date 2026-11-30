@@ -19,7 +19,7 @@ use crate::{
         },
         scheduler::ID,
     },
-    store::{key::Key, traits::Committer},
+    store::key::Key,
 };
 use alloy_evm::revm::database_interface::EmptyDB;
 use alloy_evm::revm::{
@@ -260,8 +260,7 @@ fn contract_metadata_survives_generations_and_keeps_functions_separate() {
         let mut committer = EvmStateCommitter::with_target(db.into_inner(), EmptyDB::default());
         committer.buffer(ID::new(0, u64::MAX), result);
 
-        committer.flush().unwrap();
-        db = StateDb::new(committer.into_inner());
+        db = StateDb::new(committer.commit().unwrap().into_inner());
         let mut planner = Planner::new(&mut db, config);
         assert_eq!(
             Meta::load(&mut planner.db, a, 10u32.to_be_bytes())
@@ -323,8 +322,10 @@ fn contract_metadata_survives_generations_and_keeps_functions_separate() {
     let mut committer = EvmStateCommitter::with_target(db.into_inner(), EmptyDB::default());
     committer.buffer(ID::new(0, u64::MAX), result);
 
-    committer.flush().unwrap();
-    let mut planner = Planner::new(StateDb::new(committer.into_inner()), config);
+    let mut planner = Planner::new(
+        StateDb::new(committer.commit().unwrap().into_inner()),
+        config,
+    );
     assert_eq!(
         Meta::load(&mut planner.db, a, 10u32.to_be_bytes())
             .unwrap()
@@ -370,8 +371,10 @@ fn same_contract_metadata_keeps_each_function_pair_separate() {
     let mut committer = EvmStateCommitter::with_target(planner.db.into_inner(), EmptyDB::default());
     committer.buffer(ID::new(0, u64::MAX), result);
 
-    committer.flush().unwrap();
-    let mut planner = Planner::new(StateDb::new(committer.into_inner()), config);
+    let mut planner = Planner::new(
+        StateDb::new(committer.commit().unwrap().into_inner()),
+        config,
+    );
     assert_eq!(
         Meta::load(&mut planner.db, a, 10u32.to_be_bytes())
             .unwrap()
@@ -480,17 +483,9 @@ fn conflict_metadata_is_committed_alongside_accepted_job_state() {
         deferred,
         EvmStorageSlot::new_changed(U256::ZERO, U256::from(2), Default::default()),
     );
-    let mut rejected = Account::default().with_touched_mark();
-    rejected.storage.insert(
-        U256::from(7),
-        EvmStorageSlot::new_changed(U256::ZERO, U256::from(99), Default::default()),
-    );
     let mut committer = EvmStateCommitter::new_parallel(EmptyDB::default());
     committer.buffer(accepted_id, EvmState::from_iter([(a, accepted)]));
-    committer.buffer(record(2, 7, false).id, EvmState::from_iter([(a, rejected)]));
-    committer.stage(accepted_ids(&conflicts)).unwrap();
-    committer.flush().unwrap();
-    let mut db = StateDb::new(committer.into_inner());
+    let mut db = StateDb::new(committer.commit().unwrap().into_inner());
     let metadata = planner
         .build_conflict_meta_updates(&conflicts, db.inner())
         .unwrap();
@@ -707,7 +702,10 @@ fn packed_metadata_appends_across_partial_and_full_slots() {
             .map(|id| {
                 (
                     ID::new(0, id),
-                    Reason::AccessConflict(Key::Block(7), AccessConflict::ReadConflict("test".into())),
+                    Reason::AccessConflict(
+                        Key::Block(7),
+                        AccessConflict::ReadConflict("test".into()),
+                    ),
                 )
             })
             .collect(),
@@ -718,10 +716,8 @@ fn packed_metadata_appends_across_partial_and_full_slots() {
     let mut committer = EvmStateCommitter::with_target(planner.db.into_inner(), EmptyDB::default());
     committer.buffer(ID::new(0, u64::MAX), result);
 
-    committer.flush().unwrap();
-
     let mut planner = Planner::new(
-        StateDb::new(committer.into_inner()),
+        StateDb::new(committer.commit().unwrap().into_inner()),
         scheduler::Config::default(),
     );
     let mut jobs = vec![job(1, a, 10)];
@@ -734,7 +730,10 @@ fn packed_metadata_appends_across_partial_and_full_slots() {
             .map(|id| {
                 (
                     ID::new(0, id),
-                    Reason::AccessConflict(Key::Block(7), AccessConflict::ReadConflict("test".into())),
+                    Reason::AccessConflict(
+                        Key::Block(7),
+                        AccessConflict::ReadConflict("test".into()),
+                    ),
                 )
             })
             .collect(),
@@ -765,9 +764,8 @@ fn packed_metadata_appends_across_partial_and_full_slots() {
     let mut committer = EvmStateCommitter::with_target(planner.db.into_inner(), EmptyDB::default());
     committer.buffer(ID::new(0, u64::MAX), result);
 
-    committer.flush().unwrap();
     let mut planner = Planner::new(
-        StateDb::new(committer.into_inner()),
+        StateDb::new(committer.commit().unwrap().into_inner()),
         scheduler::Config::default(),
     );
     assert_eq!(
@@ -878,7 +876,7 @@ fn numeric_diagnostics_do_not_update_conflict_metadata() {
             ID::new(0, 2),
             Reason::NumericError(
                 Key::Block(7),
-                crdt::Error::U256(NumericError::AboveUpperLimit("limit".into())),
+                crdt::Error::U256(NumericError::UpperBound("bound".into())),
             ),
         )],
     }];

@@ -1,12 +1,13 @@
 //! `LocalMdbxCommitter`: commits accepted batches into the local MDBX.
 
 use crate::store;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use alloy_evm::revm::{DatabaseRef, state::EvmState};
 use alloy_primitives::B256;
 
-use super::db::{LocalMdbxStore, encode};
+use super::db::{LocalMdbxStore, Prepared, encode};
+use super::trie::Revealed;
 use crate::crdt;
 use crate::execution::CrdtSlot;
 use crate::execution::evm::state::store::merge;
@@ -16,13 +17,12 @@ use crate::store::PhysicalStore;
 use crate::store::persistent::{ByWeight, CacheKey, CacheVal, PersistentStore, load};
 use crate::store::traits::Committer;
 
-/// Commits accepted batches to MDBX, in parallel with the cache's committer, with the same buffer,
-/// stage and flush; only the formats differ. Rejected batches are never written. The CRDT values a
-/// commit reads are prefetched as batches are buffered.
+/// Commits a block to MDBX, in parallel with the cache's committer, with the same buffer, commit and
+/// flush; only the formats differ. The CRDT values and trie paths a commit reads are prefetched as
+/// batches are buffered; nothing is written before consensus accepts the block.
 #[derive(Debug)]
 pub struct LocalMdbxCommitter<'a> {
     buffered: BTreeMap<u64, EvmState>,
-    staged: Vec<(u64, EvmState)>,
     mdbx: &'a LocalMdbxStore,
     /// The prefetch buffer's capacity in weight.
     capacity: u64,
@@ -30,6 +30,10 @@ pub struct LocalMdbxCommitter<'a> {
     shards: usize,
     /// The block's prefetched CRDT values over MDBX; a value it lacks loads from MDBX.
     prefetched: PersistentStore<'a>,
+    /// The block's sparse trie, with the paths the buffered batches change revealed.
+    revealed: Revealed,
+    /// What `commit` prepared for `flush` to write.
+    prepared: Option<Prepared>,
 }
 
 /// Construction over a local MDBX.
@@ -38,7 +42,6 @@ impl<'a> LocalMdbxCommitter<'a> {
     pub fn new(mdbx: &'a LocalMdbxStore, capacity: u64, shards: usize) -> Self {
         Self {
             buffered: BTreeMap::new(),
-            staged: Vec::new(),
             mdbx,
             capacity,
             shards,
@@ -49,15 +52,18 @@ impl<'a> LocalMdbxCommitter<'a> {
                 Default::default(),
                 Some(mdbx),
             ),
+            revealed: Revealed::new(),
+            prepared: None,
         }
     }
 }
 
-/// Buffers, stages and flushes accepted batches into MDBX, prefetching the CRDT values a flush
-/// reads as batches are buffered.
+/// Buffers, prepares and flushes a block into MDBX, prefetching what the commit reads as batches
+/// are buffered.
 impl Committer<u64, EvmState> for LocalMdbxCommitter<'_> {
-    /// Holds a batch's changes until it is accepted or rejected, and prefetches from MDBX the
-    /// values of every CRDT slot it changed; a failed read is left to the commit.
+    /// Holds a batch's changes; a later call for the same batch replaces them. Prefetches from MDBX
+    /// the values of every CRDT slot they change and reveals the trie paths the commit will update;
+    /// a failed read is left to the commit.
     fn buffer(&mut self, batch: u64, changes: EvmState) {
         for (&owner, account) in &changes {
             for &key in account.storage.keys() {
@@ -66,27 +72,52 @@ impl Committer<u64, EvmState> for LocalMdbxCommitter<'_> {
                 }
             }
         }
+        // The compact-format slots the CRDT changes write, as far as this batch alone shows them.
+        let mut crdt = CrdtSlot::default();
+        let mut compacted = Vec::new();
+        let id = ID {
+            block: batch,
+            ..Default::default()
+        };
+        if let Ok(natives) = crdt.merge_delta_from(id, changes.clone()) {
+            let mut db = StateDb::with_fallback(
+                StateOverlay::new(natives, StateOverlay::copy_balance_nonce),
+                Some(&self.prefetched),
+            );
+            for (owner, sets, scalars) in crdt.drain() {
+                if let Ok(slots) = CrdtSlot::compact(&mut db, owner, sets, scalars) {
+                    compacted.push((owner, slots.into_keys().collect::<Vec<_>>()));
+                }
+            }
+        }
+        // Every account's path, with its native slots and those CRDT slots.
+        let native = changes.iter().map(|(&owner, account)| {
+            let slots = account.storage.keys().copied();
+            (
+                owner,
+                slots
+                    .filter(|&key| crdt::KeyCodec::decode(key).is_none())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let _ = self
+            .mdbx
+            .reveal(&mut self.revealed, native.chain(compacted));
         self.buffered.insert(batch, changes);
     }
 
-    /// Keeps the accepted batches, in batch order, and drops the rest.
-    fn stage(&mut self, accepted: Vec<u64>) -> Result<(), store::Error> {
-        let accepted = accepted.into_iter().collect::<HashSet<_>>();
-        for (batch, changes) in std::mem::take(&mut self.buffered) {
-            if accepted.contains(&batch) {
-                self.staged.push((batch, changes));
-            }
-        }
+    /// A placeholder; ignores `accepted`.
+    fn stage(&mut self, _accepted: Vec<u64>) -> Result<(), store::Error> {
         Ok(())
     }
 
-    /// Merges the staged batches, applies their CRDT deltas to MDBX's committed values, read from
-    /// the prefetched ones first, and writes the result in the compact format with its hashed state
-    /// and trie; returns the state root. The prefetched values are then dropped for the next block.
-    fn flush(&mut self) -> Result<Option<B256>, store::Error> {
+    /// Merges the buffered batches, applies their CRDT deltas to MDBX's committed values, read from
+    /// the prefetched ones first, encodes the result in the compact format and computes its state
+    /// root and trie nodes in memory; writes nothing. Returns the root.
+    fn commit(&mut self) -> Result<Option<B256>, store::Error> {
         let mut crdt = CrdtSlot::default();
         let mut merged = EvmState::default();
-        for (batch, changes) in std::mem::take(&mut self.staged) {
+        for (batch, changes) in std::mem::take(&mut self.buffered) {
             let id = ID {
                 block: batch,
                 ..Default::default()
@@ -107,7 +138,18 @@ impl Committer<u64, EvmState> for LocalMdbxCommitter<'_> {
                 account.storage.extend(slots);
             }
         }
-        let root = self.mdbx.write(&encode(&list).collect::<Vec<_>>())?;
+        let (root, prepared) = self
+            .mdbx
+            .prepare(encode(&list).collect(), &mut self.revealed)?;
+        self.prepared = Some(prepared);
+        Ok(Some(root))
+    }
+
+    /// Writes what `commit` prepared when `accept`, or discards it; then drops the block's
+    /// prefetched values and trie for the next block.
+    fn flush(&mut self, accept: bool) -> Result<(), store::Error> {
+        self.buffered.clear();
+        self.revealed = Revealed::new();
         self.prefetched = PersistentStore::new(
             self.capacity,
             self.shards,
@@ -115,7 +157,14 @@ impl Committer<u64, EvmState> for LocalMdbxCommitter<'_> {
             Default::default(),
             Some(self.mdbx),
         );
-        Ok(Some(root))
+        let prepared = self.prepared.take();
+        if accept {
+            self.mdbx
+                .write(&prepared.ok_or_else(|| {
+                    store::Error::Transition("flush(true) before commit".into())
+                })?)?;
+        }
+        Ok(())
     }
 }
 

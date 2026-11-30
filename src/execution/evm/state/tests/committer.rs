@@ -5,7 +5,7 @@ use alloy_evm::revm::state::{Account, AccountInfo, EvmStorageSlot};
 use alloy_primitives::{Address, U256};
 
 #[test]
-fn flush_combines_only_accepted_deltas_and_clears_the_buffer() {
+fn commit_combines_buffered_deltas_and_a_later_commit_adds_only_its_own() {
     let key = scalar::KeyCodec::encode(
         Namespace::U256,
         scalar::Property::PosDelta as u8,
@@ -27,22 +27,15 @@ fn flush_combines_only_accepted_deltas_and_clears_the_buffer() {
     let mut committer = EvmStateCommitter::with_target(changes(0, 10), EmptyDB::default());
     committer.buffer(ID::new(0, 2), changes(10, 13));
     committer.buffer(ID::new(0, 1), changes(10, 12));
-    committer.buffer(ID::new(0, 3), changes(10, 99));
-    committer.stage(vec![ID::new(0, 1), ID::new(0, 2)]).unwrap();
-    committer.flush().unwrap();
+    let db = committer.commit().unwrap();
     assert_eq!(
-        committer.inner()[&Address::ZERO].storage[&key].present_value(),
+        db.inner()[&Address::ZERO].storage[&key].present_value(),
         U256::from(15)
     );
-    committer.flush().unwrap();
-    assert_eq!(
-        committer.inner()[&Address::ZERO].storage[&key].present_value(),
-        U256::from(15)
-    );
+    let mut committer = EvmStateCommitter::with_state(db);
     committer.buffer(ID::new(0, 4), changes(15, 16));
-    committer.flush().unwrap();
     assert_eq!(
-        committer.into_inner()[&Address::ZERO].storage[&key].present_value(),
+        committer.commit().unwrap().into_inner()[&Address::ZERO].storage[&key].present_value(),
         U256::from(16)
     );
 }
