@@ -18,7 +18,11 @@ fn accepts_scalar_and_container_keys() {
 
 #[test]
 fn rejects_non_crdt_and_invalid_namespace_keys() {
-    for namespace in [Namespace::Meta, Namespace::Runtime, Namespace::Multiprocess] {
+    for namespace in [
+        Namespace::Meta,
+        Namespace::Runtime,
+        Namespace::Multiprocessor,
+    ] {
         let mut bytes = [0; 32];
         bytes[..PREFIX_LEN].copy_from_slice(&namespace::Codec::encode(namespace));
         assert_eq!(KeyCodec::decode(U256::from_be_bytes(bytes)), None);

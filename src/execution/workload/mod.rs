@@ -5,6 +5,7 @@ mod job_result;
 mod order;
 mod sequence;
 
+pub(crate) use block::job_runner;
 pub use block::{Block, ParaBlockConfig};
 pub use generation::Generation;
 pub use job::{ID, Job, TransactionGasLimit};

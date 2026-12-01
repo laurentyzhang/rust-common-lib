@@ -1,6 +1,7 @@
 use super::{JobResult, JobSequence, ReceiptStatus, TransactionGasLimit};
 use crate::execution::evm::state::sharded;
-use crate::planner::scheduler::sender::{Sender, SenderNonceOffset};
+use crate::execution::hooks::multiprocessor::Runner;
+use crate::orchestrator::scheduler::sender::{Sender, SenderNonceOffset};
 use alloy_evm::{
     EvmFactory,
     block::{BlockExecutorFactory, ExecutableTxParts},
@@ -11,10 +12,11 @@ use rayon::{ThreadPool, prelude::*};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Error,
+    sync::Arc,
 };
 
 use crate::execution::{ArcologyEvmFactory, EvmStateCommitter, ParaBlockConfig, StateDb, key::Key};
-use crate::planner::resolver::Checker;
+use crate::orchestrator::resolver::Checker;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Generation<Tx> {
@@ -39,6 +41,7 @@ impl<Tx> Generation<Tx> {
         pool: &ThreadPool,
         checker: &mut impl Checker<Key>,
         state: StateDb<Fallback, sharded::Sharded<N>>,
+        runner: &Runner,
     ) -> Result<
         (
             Vec<JobResult<F::Receipt, <F::EvmFactory as EvmFactory>::HaltReason>>,
@@ -53,12 +56,14 @@ impl<Tx> Generation<Tx> {
         for<'a> F: BlockExecutorFactory<ExecutionCtx<'a> = OpBlockExecutionCtx>,
         <F::EvmFactory as EvmFactory>::Spec: Clone + Send + Sync,
         <F::EvmFactory as EvmFactory>::BlockEnv: Clone + Send + Sync,
-        Fallback: DatabaseRef + Sync + std::fmt::Debug,
+        Fallback: DatabaseRef + Send + Sync + std::fmt::Debug + 'static,
         F::Receipt: Clone + Send + ReceiptStatus,
         Tx: Send
             + TransactionGasLimit
             + ExecutableTxParts<<F::EvmFactory as EvmFactory>::Tx, F::Transaction>,
     {
+        // Shared by the sequences and their multiprocessor readers until they all end.
+        let state = Arc::new(state);
         // Execute sequences in parallel while preserving their planned order.
         let results: Result<Vec<_>, Error> = pool.install(|| {
             self.sequences
@@ -71,6 +76,7 @@ impl<Tx> Generation<Tx> {
                         config.env.clone(),
                         config.ctx.clone(),
                         gas_limit,
+                        runner,
                     )
                 })
                 .collect()
@@ -105,6 +111,7 @@ impl<Tx> Generation<Tx> {
             raws.extend(results);
         }
         // Fold the finalized sequence states into the block state in their scheduled order.
+        let state = Arc::into_inner(state).expect("the sequences' readers end with them");
         let mut committer = EvmStateCommitter::with_state(state);
         for (id, committed) in finalized {
             committer.buffer(id, committed);

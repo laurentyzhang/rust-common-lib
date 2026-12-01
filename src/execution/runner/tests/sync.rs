@@ -16,6 +16,7 @@ use op_revm::OpSpecId;
 use op_revm::constants::{BASE_FEE_RECIPIENT, L1_FEE_RECIPIENT, OPERATOR_FEE_RECIPIENT};
 use reth_trie::root::state_root_unhashed;
 use reth_trie::{EMPTY_ROOT_HASH, TrieAccount};
+use std::sync::Arc;
 
 const FUNDS: u64 = 10_000_000;
 const BENEFICIARY: Address = Address::repeat_byte(0x88);
@@ -82,24 +83,32 @@ fn ignore_cumulative(_: &mut OpReceiptEnvelope, _: u64) {}
 #[test]
 fn a_runner_commits_blocks_to_mdbx_and_the_cache_with_their_state_root() {
     let directory = tempfile::tempdir().unwrap();
-    let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
-    let store = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&mdbx));
+    let mdbx = Arc::new(LocalMdbxStore::open_for_test(directory.path()).unwrap());
+    let store = Arc::new(<PersistentStore>::new(
+        1 << 20,
+        64,
+        ByWeight,
+        Default::default(),
+        Some(mdbx.clone()),
+    ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(&store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(&mdbx, 1 << 20, 64)));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
     let mut runner = SyncBlockRunner {
         factory: ArcologyBlockExecutorFactory::new(
             OpAlloyReceiptBuilder::default(),
             OpChainHardforks::op_mainnet(),
             ArcologyEvmFactory::try_new(CallRouter::new()).unwrap(),
         ),
-        pool: rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap(),
+        pool: Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap(),
+        ),
         set_cumulative: ignore_cumulative,
-        planner: Planner::new(StateDb::default(), Default::default()),
-        store: &store,
+        planner: planner::Greedy::new(StateDb::default(), Default::default()),
+        store: store.clone(),
         committer,
     };
 
@@ -176,7 +185,7 @@ fn a_runner_commits_blocks_to_mdbx_and_the_cache_with_their_state_root() {
 
 #[test]
 fn a_runner_starts_from_a_genesis_file() {
-    use crate::planner::resolver::CommitDecision;
+    use crate::orchestrator::resolver::CommitDecision;
     use alloy_evm::revm::{primitives::KECCAK_EMPTY, state::Bytecode};
     use alloy_primitives::{Bytes, address, keccak256};
     use reth_trie::root::storage_root_unhashed;
@@ -214,24 +223,32 @@ fn a_runner_starts_from_a_genesis_file() {
     let path = directory.path().join("genesis.json");
     std::fs::write(&path, genesis).unwrap();
 
-    let mdbx = LocalMdbxStore::open_for_test(directory.path().join("db")).unwrap();
-    let store = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&mdbx));
+    let mdbx = Arc::new(LocalMdbxStore::open_for_test(directory.path().join("db")).unwrap());
+    let store = Arc::new(<PersistentStore>::new(
+        1 << 20,
+        64,
+        ByWeight,
+        Default::default(),
+        Some(mdbx.clone()),
+    ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(&store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(&mdbx, 1 << 20, 64)));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
     let mut runner = SyncBlockRunner {
         factory: ArcologyBlockExecutorFactory::new(
             OpAlloyReceiptBuilder::default(),
             OpChainHardforks::op_mainnet(),
             ArcologyEvmFactory::try_new(CallRouter::new()).unwrap(),
         ),
-        pool: rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap(),
+        pool: Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap(),
+        ),
         set_cumulative: ignore_cumulative,
-        planner: Planner::new(StateDb::default(), Default::default()),
-        store: &store,
+        planner: planner::Greedy::new(StateDb::default(), Default::default()),
+        store: store.clone(),
         committer,
     };
 
@@ -319,27 +336,35 @@ fn a_runner_starts_from_a_genesis_file() {
 
 #[test]
 fn concurrent_payments_to_a_new_address_both_land() {
-    use crate::planner::resolver::CommitDecision;
+    use crate::orchestrator::resolver::CommitDecision;
 
     let directory = tempfile::tempdir().unwrap();
-    let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
-    let store = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&mdbx));
+    let mdbx = Arc::new(LocalMdbxStore::open_for_test(directory.path()).unwrap());
+    let store = Arc::new(<PersistentStore>::new(
+        1 << 20,
+        64,
+        ByWeight,
+        Default::default(),
+        Some(mdbx.clone()),
+    ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(&store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(&mdbx, 1 << 20, 64)));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
     let mut runner = SyncBlockRunner {
         factory: ArcologyBlockExecutorFactory::new(
             OpAlloyReceiptBuilder::default(),
             OpChainHardforks::op_mainnet(),
             ArcologyEvmFactory::try_new(CallRouter::new()).unwrap(),
         ),
-        pool: rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap(),
+        pool: Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap(),
+        ),
         set_cumulative: ignore_cumulative,
-        planner: Planner::new(StateDb::default(), Default::default()),
-        store: &store,
+        planner: planner::Greedy::new(StateDb::default(), Default::default()),
+        store: store.clone(),
         committer,
     };
     let (alice, bob, fresh) = (address(0xaa, 0), address(0xaa, 1), address(0xdd, 0));

@@ -12,7 +12,7 @@ pub enum ApiAddress {
     U256 = Namespace::U256 as u8,
     I256 = Namespace::I256 as u8,
     Runtime = Namespace::Runtime as u8,
-    Multiprocess = Namespace::Multiprocess as u8,
+    Multiprocessor = Namespace::Multiprocessor as u8,
 }
 
 impl ApiAddress {

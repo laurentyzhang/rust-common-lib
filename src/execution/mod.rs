@@ -13,9 +13,9 @@ pub use error::{AccountDecodeError, CallHookError, PrecompileCollisionError, Reg
 pub use evm::{EvmStateCommitter, StateDb};
 pub use executor::ArcologyParaBlockExecutor;
 pub use hooks::{
-    ApiAddress, CallHandler, CallInput, CallOutput, CallRouter, CallScheme, ExitStatus,
-    I256Handler, II256, IRuntime, ISet, IU256, RuntimeHandler, SetHandler, U256Handler,
-    dispatch_precompile,
+    ApiAddress, ArcologyPrecompiles, CallHandler, CallInput, CallOutput, CallRouter, CallScheme,
+    ExitStatus, I256Handler, II256, IMultiprocessor, IRuntime, ISet, IU256, ParentDb, Runner,
+    RuntimeHandler, SetHandler, U256Handler, dispatch_precompile,
 };
 #[doc(hidden)]
 pub use op::backend;

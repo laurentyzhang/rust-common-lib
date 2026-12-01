@@ -11,21 +11,21 @@ use crate::store::traits::Committer;
 /// Commits a block into the persistent store through every registered committer, such as the
 /// cache's and MDBX's, all fed the same batches, prepared and flushed in parallel.
 #[derive(Default)]
-pub struct PersistentStoreCommitter<'a> {
-    committers: Vec<Box<dyn Committer<u64, EvmState> + Send + 'a>>,
+pub struct PersistentStoreCommitter {
+    committers: Vec<Box<dyn Committer<u64, EvmState> + Send>>,
 }
 
 /// Registration of the committers.
-impl<'a> PersistentStoreCommitter<'a> {
+impl PersistentStoreCommitter {
     /// Registers a committer, such as `PhysicalStoreCacheCommitter` or `LocalMdbxCommitter`, to take
     /// the same batches.
-    pub fn register(&mut self, committer: Box<dyn Committer<u64, EvmState> + Send + 'a>) {
+    pub fn register(&mut self, committer: Box<dyn Committer<u64, EvmState> + Send>) {
         self.committers.push(committer);
     }
 }
 
 /// Hands every call to every registered committer.
-impl Committer<u64, EvmState> for PersistentStoreCommitter<'_> {
+impl Committer<u64, EvmState> for PersistentStoreCommitter {
     /// Hands the batch's changes to every committer; the last one takes them without a copy.
     fn buffer(&mut self, batch: u64, changes: EvmState) {
         let Some((last, rest)) = self.committers.split_last_mut() else {

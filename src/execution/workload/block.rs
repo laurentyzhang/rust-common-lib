@@ -1,16 +1,27 @@
-use super::{Generation, JobResult, ReceiptStatus, TransactionGasLimit};
+use super::{Generation, ID, Job, JobResult, ReceiptStatus, TransactionGasLimit};
 use crate::execution::evm::state::{StateOverlay, sharded};
-use crate::execution::{ArcologyEvmFactory, ArcologyParaBlockExecutor, StateDb};
-use crate::planner::{Planner, resolver::CommitDecision};
-use crate::store::persistent::PersistentStore;
+use crate::execution::hooks::multiprocessor::{
+    IMultiprocessor, MAX_DEPTH, MAX_JOBS, MAX_VMS, Runner,
+};
+use crate::execution::{ArcologyEvmFactory, ArcologyParaBlockExecutor, ArcologyTx, StateDb};
+use crate::orchestrator::{
+    planner::{PassThrough, Plan},
+    resolver::CommitDecision,
+};
+use alloy_consensus::transaction::Recovered;
 use alloy_evm::{
-    Database, EvmEnv, EvmFactory,
+    EvmEnv, EvmFactory, FromRecoveredTx,
     block::{BlockExecutorFactory, ExecutableTxParts},
-    revm::state::EvmState,
+    revm::{DatabaseRef, database_interface::WrapDatabaseRef, state::EvmState},
 };
 use alloy_op_evm::{OpBlockExecutionCtx, post_exec::PostExecEvmFactoryAdapter};
+use alloy_primitives::{Bytes, TxKind};
+use op_alloy::consensus::{OpTxEnvelope, TxDeposit};
 use rayon::ThreadPool;
+use std::fmt::Debug;
 use std::io::Error;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Scheduled generations belonging to a block.
 pub struct Block<Tx> {
@@ -20,18 +31,20 @@ pub struct Block<Tx> {
 impl<Tx> Block<Tx> {
     /// Executes planned generations over `cache`, carrying unused gas forward after each
     /// generation, and hands `buffer` the merged transitions of the generations so far after each
-    /// one but the last. Returns the results and the changes in the execution format; they are
-    /// committed only once consensus accepts the block.
+    /// one but the last; every EVM gets `runner` for its multiprocessor jobs. Returns the results
+    /// and the changes in the execution format; they are committed only once consensus accepts the
+    /// block. `cache` is the persistent store for a block, or the caller's view for jobs.
     #[allow(clippy::too_many_arguments)]
-    pub fn run<F, PDB>(
+    pub fn run<F, P, Base>(
         self,
         factory: &F,
         config: &ParaBlockConfig<F>,
         pool: &ThreadPool,
         set_cumulative: &impl Fn(&mut F::Receipt, u64),
-        cache: &PersistentStore<'_>,
-        planner: &mut Planner<PDB>,
+        cache: &Arc<Base>,
+        planner: &mut P,
         buffer: &mut impl FnMut(EvmState),
+        runner: &Runner,
     ) -> Result<
         (
             Vec<JobResult<F::Receipt, <F::EvmFactory as EvmFactory>::HaltReason>>,
@@ -46,7 +59,8 @@ impl<Tx> Block<Tx> {
         for<'a> F: BlockExecutorFactory<ExecutionCtx<'a> = OpBlockExecutionCtx>,
         <F::EvmFactory as EvmFactory>::Spec: Clone + Send + Sync,
         <F::EvmFactory as EvmFactory>::BlockEnv: Clone + Send + Sync,
-        PDB: Database,
+        P: Plan,
+        Base: DatabaseRef + Send + Sync + Debug + ?Sized + 'static,
         F::Receipt: Clone + Send + ReceiptStatus,
         Tx: Send
             + TransactionGasLimit
@@ -59,15 +73,15 @@ impl<Tx> Block<Tx> {
                 sharded::Sharded::new(),
                 StateOverlay::add_balance_nonce_deltas,
             ),
-            Some(cache),
+            Some(cache.clone()),
         );
         let mut results = Vec::new();
         let mut remaining_gas = config.env.block_env.gas_limit;
         let last = self.generations.len().saturating_sub(1);
         for (index, generation) in self.generations.into_iter().enumerate() {
-            planner.checker.set_gas_limit(remaining_gas);
+            planner.checker().set_gas_limit(remaining_gas);
             let (raws, next) =
-                generation.run(factory, config, pool, &mut planner.checker, state)?;
+                generation.run(factory, config, pool, planner.checker(), state, runner)?;
             state = next;
             // A copy of the merged transitions so far; the last generation's go out with the block.
             if index < last {
@@ -105,6 +119,109 @@ impl<Tx> Block<Tx> {
             block_db.into_inner(),
         ))
     }
+}
+
+/// Builds the runner `run` calls on EVMs at nesting `depth`. It declines past the depth, job or
+/// sub-EVM limit; otherwise it turns the jobs into deposits from the origin, plans them with a
+/// pass-through planner, one job per sequence, and runs them as a block over the caller's view,
+/// with the block's checkers and merge. A top-level runner starts a fresh sub-EVM budget per call;
+/// a nested one shares `vms` with its tree.
+pub(crate) fn job_runner<F>(
+    factory: F,
+    config: ParaBlockConfig<F>,
+    pool: Arc<ThreadPool>,
+    depth: u8,
+    vms: Option<Arc<AtomicUsize>>,
+) -> Runner
+where
+    F: BlockExecutorFactory<
+            EvmFactory = PostExecEvmFactoryAdapter<ArcologyEvmFactory>,
+            Transaction = OpTxEnvelope,
+        > + Clone
+        + Send
+        + Sync
+        + 'static,
+    for<'a> F: BlockExecutorFactory<ExecutionCtx<'a> = OpBlockExecutionCtx>,
+    <F::EvmFactory as EvmFactory>::Spec: Clone + Send + Sync,
+    <F::EvmFactory as EvmFactory>::BlockEnv: Clone + Send + Sync,
+    F::Receipt: Clone + Send + ReceiptStatus,
+{
+    Arc::new(move |origin, gas_limit, jobs, view| {
+        if depth >= MAX_DEPTH || jobs.len() > MAX_JOBS {
+            return Ok(None);
+        }
+        let vms = vms.clone().unwrap_or_default();
+        if vms.fetch_add(jobs.len(), Ordering::Relaxed) + jobs.len() > MAX_VMS {
+            return Ok(None);
+        }
+        let block: u64 = config
+            .env
+            .block_env
+            .number
+            .try_into()
+            .map_err(|_| "block number exceeds u64".to_string())?;
+        // Deposits need no signature and pay no fee; their gas is charged to the `run` call.
+        let jobs = jobs.into_iter().enumerate().map(|(index, job)| {
+            let tx = OpTxEnvelope::from(TxDeposit {
+                from: origin,
+                to: TxKind::Call(job.target),
+                gas_limit,
+                input: job.data,
+                ..Default::default()
+            });
+            let env = ArcologyTx::from_recovered_tx(&tx, origin);
+            Job::new(
+                ID::new(block, index as u64),
+                (env, Recovered::new_unchecked(tx, origin)),
+            )
+        });
+        let mut planner = PassThrough::new(WrapDatabaseRef(view.clone()));
+        let plan = planner.plan(jobs).map_err(|error| error.to_string())?;
+        let nested = job_runner(
+            factory.clone(),
+            ParaBlockConfig {
+                env: config.env.clone(),
+                ctx: config.ctx.clone(),
+            },
+            pool.clone(),
+            depth + 1,
+            Some(vms),
+        );
+        let (mut results, changes) = plan
+            .run(
+                &factory,
+                &config,
+                &pool,
+                &|_, _| {},
+                &view,
+                &mut planner,
+                &mut |_| {},
+                &nested,
+            )
+            .map_err(|error| error.to_string())?;
+        // A rejected job reads as reverted; its gas still counts.
+        let outcomes = results
+            .iter_mut()
+            .map(|raw| {
+                let gas = raw.gas_used().unwrap_or_default();
+                let (success, return_data) = match raw.result_and_state() {
+                    Ok(executed) => (
+                        executed.result.is_success(),
+                        executed.result.output().cloned().unwrap_or_default(),
+                    ),
+                    Err(_) => (false, Bytes::new()),
+                };
+                (
+                    IMultiprocessor::JobResult {
+                        success,
+                        returnData: return_data,
+                    },
+                    gas,
+                )
+            })
+            .collect();
+        Ok(Some((outcomes, changes)))
+    })
 }
 
 /// Settings shared by every worker of a block.

@@ -20,12 +20,16 @@ im = "15.0.0"
 alloy-primitives = { version = "1.6.1", features = ["rlp"] }
 alloy-rlp = { version = "0.3.16", optional = true }
 alloy-sol-types = "1.7.3"
+alloy-consensus = "2.5.0"
 alloy-evm = "0.38.0"
 alloy-genesis = "2.5.0"
 alloy-op-evm = { git = "https://github.com/ethereum-optimism/optimism", branch = "develop" }
 alloy-op-hardforks = { git = "https://github.com/ethereum-optimism/optimism", branch = "develop" }
 op-alloy = { git = "https://github.com/ethereum-optimism/optimism", branch = "develop" }
-op-revm = { git = "https://github.com/ethereum-optimism/optimism", branch = "develop" }
+op-revm = { git = "https://github.com/ethereum-optimism/optimism", branch = "develop", features = [
+    "optional_fee_charge",
+    "optional_no_base_fee",
+] }
 rayon = "1.11.0"
 quick_cache = { path = "../../quick-cache" }
 reth-db = { git = "https://github.com/paradigmxyz/reth", rev = "8e3b5e6a99439561b73c5dd31bd3eced2e994d60", optional = true }

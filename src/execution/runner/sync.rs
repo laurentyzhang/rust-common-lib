@@ -10,6 +10,9 @@ use alloy_primitives::B256;
 use rayon::ThreadPool;
 use std::io::Error;
 use std::path::Path;
+use std::sync::Arc;
+
+use op_alloy::consensus::OpTxEnvelope;
 
 use super::genesis;
 use crate::execution::{
@@ -17,28 +20,32 @@ use crate::execution::{
     op::backend::PostExecEvmFactoryAdapter,
     workload::{JobResult, ReceiptStatus},
 };
-use crate::planner::Planner;
+use crate::orchestrator::planner;
 use crate::store::committer::PersistentStoreCommitter;
 use crate::store::persistent::PersistentStore;
 use crate::store::traits::Committer;
 
 /// Everything a batch needs from execution to the persistent store: the executor's inputs, the
 /// planner, the persistent store execution reads, and the committer that writes it.
-pub struct SyncBlockRunner<'a, F, PDB: Database, S> {
+pub struct SyncBlockRunner<F, PDB: Database, S> {
     pub factory: F,
-    pub pool: ThreadPool,
+    pub pool: Arc<ThreadPool>,
     pub set_cumulative: S,
-    pub planner: Planner<PDB>,
-    pub store: &'a PersistentStore<'a>,
-    pub committer: PersistentStoreCommitter<'a>,
+    pub planner: planner::Greedy<PDB>,
+    pub store: Arc<PersistentStore>,
+    pub committer: PersistentStoreCommitter,
 }
 
 /// Runs batches end to end, one at a time.
-impl<F, PDB, S> SyncBlockRunner<'_, F, PDB, S>
+impl<F, PDB, S> SyncBlockRunner<F, PDB, S>
 where
-    F: BlockExecutorFactory<EvmFactory = PostExecEvmFactoryAdapter<ArcologyEvmFactory>>
+    F: BlockExecutorFactory<
+            EvmFactory = PostExecEvmFactoryAdapter<ArcologyEvmFactory>,
+            Transaction = OpTxEnvelope,
+        > + Clone
         + Send
-        + Sync,
+        + Sync
+        + 'static,
     for<'b> F: BlockExecutorFactory<ExecutionCtx<'b> = OpBlockExecutionCtx>,
     <F::EvmFactory as EvmFactory>::Spec: Clone + Send + Sync,
     <F::EvmFactory as EvmFactory>::BlockEnv: Clone + Send + Sync,
@@ -77,7 +84,7 @@ where
             config,
             &self.pool,
             &self.set_cumulative,
-            self.store,
+            &self.store,
             &mut self.planner,
             transactions,
             &mut |changes| committer.buffer(batch, changes),

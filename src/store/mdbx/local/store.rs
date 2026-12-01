@@ -2,6 +2,7 @@
 
 use crate::store;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use alloy_evm::revm::{DatabaseRef, state::EvmState};
 use alloy_primitives::B256;
@@ -21,15 +22,15 @@ use crate::store::traits::Committer;
 /// flush; only the formats differ. The CRDT values and trie paths a commit reads are prefetched as
 /// batches are buffered; nothing is written before consensus accepts the block.
 #[derive(Debug)]
-pub struct LocalMdbxCommitter<'a> {
+pub struct LocalMdbxCommitter {
     buffered: BTreeMap<u64, EvmState>,
-    mdbx: &'a LocalMdbxStore,
+    mdbx: Arc<LocalMdbxStore>,
     /// The prefetch buffer's capacity in weight.
     capacity: u64,
     /// The prefetch buffer's shard count.
     shards: usize,
     /// The block's prefetched CRDT values over MDBX; a value it lacks loads from MDBX.
-    prefetched: PersistentStore<'a>,
+    prefetched: PersistentStore,
     /// The block's sparse trie, with the paths the buffered batches change revealed.
     revealed: Revealed,
     /// What `commit` prepared for `flush` to write.
@@ -37,21 +38,21 @@ pub struct LocalMdbxCommitter<'a> {
 }
 
 /// Construction over a local MDBX.
-impl<'a> LocalMdbxCommitter<'a> {
+impl LocalMdbxCommitter {
     /// Commits into `mdbx`, prefetching up to `capacity` in weight per block into `shards` shards.
-    pub fn new(mdbx: &'a LocalMdbxStore, capacity: u64, shards: usize) -> Self {
+    pub fn new(mdbx: Arc<LocalMdbxStore>, capacity: u64, shards: usize) -> Self {
         Self {
             buffered: BTreeMap::new(),
-            mdbx,
-            capacity,
-            shards,
             prefetched: PersistentStore::new(
                 capacity,
                 shards,
                 ByWeight,
                 Default::default(),
-                Some(mdbx),
+                Some(mdbx.clone()),
             ),
+            mdbx,
+            capacity,
+            shards,
             revealed: Revealed::new(),
             prepared: None,
         }
@@ -60,7 +61,7 @@ impl<'a> LocalMdbxCommitter<'a> {
 
 /// Buffers, prepares and flushes a block into MDBX, prefetching what the commit reads as batches
 /// are buffered.
-impl Committer<u64, EvmState> for LocalMdbxCommitter<'_> {
+impl Committer<u64, EvmState> for LocalMdbxCommitter {
     /// Holds a batch's changes; a later call for the same batch replaces them. Prefetches from MDBX
     /// the values of every CRDT slot they change and reveals the trie paths the commit will update;
     /// a failed read is left to the commit.
@@ -155,7 +156,7 @@ impl Committer<u64, EvmState> for LocalMdbxCommitter<'_> {
             self.shards,
             ByWeight,
             Default::default(),
-            Some(self.mdbx),
+            Some(self.mdbx.clone()),
         );
         let prepared = self.prepared.take();
         if accept {

@@ -9,9 +9,9 @@ use crate::execution::{
 };
 use crate::namespace::Namespace;
 use crate::namespace::codec::VERSION;
-use crate::planner::{
-    Planner,
+use crate::orchestrator::{
     meta::MetaFieldId as Property,
+    planner::{self, Plan},
     scheduler::{ID, Job},
 };
 use crate::store::SlotStore;
@@ -1871,7 +1871,7 @@ fn signed_evm_output_keeps_signed_numeric_records_and_rolls_back() {
         ..ID::new(0, 7)
     };
     let mut outcome = JobResult::<(), _>::new(id, Ok(result), None, evm.drain_recorder());
-    outcome.verdict.decision = crate::planner::resolver::CommitDecision::Accepted;
+    outcome.verdict.decision = crate::orchestrator::resolver::CommitDecision::Accepted;
     let records = outcome.to_records(outcome.id);
     assert!(!records.is_empty());
     assert!(records.iter().all(|record| {
@@ -2043,7 +2043,7 @@ fn constructor_configuration_persists_and_drives_scheduling() {
     let mut accepted = EvmStateCommitter::new_parallel(EmptyDB::default());
     accepted.buffer(id, result.state);
     let db = StateDb::new(accepted.commit().unwrap().into_inner());
-    let mut planner = Planner::new(db, Default::default());
+    let mut planner = planner::Greedy::new(db, Default::default());
     for (gas, expected) in [(123_456, true), (0, false)] {
         planner.db.write(host, slot, U256::from(gas)).unwrap();
         let scheduled = planner

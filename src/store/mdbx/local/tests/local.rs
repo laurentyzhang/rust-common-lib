@@ -6,6 +6,7 @@ use alloy_evm::revm::{
     state::{AccountInfo, Bytecode},
 };
 use alloy_primitives::{Address, B256, U256};
+use std::sync::Arc;
 
 #[test]
 fn mdbx_state_serves_the_cache_with_sets_expanded() {
@@ -13,7 +14,7 @@ fn mdbx_state_serves_the_cache_with_sets_expanded() {
     use alloy_evm::revm::state::{Account, EvmStorageSlot};
 
     let directory = tempfile::tempdir().unwrap();
-    let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
+    let mdbx = Arc::new(LocalMdbxStore::open_for_test(directory.path()).unwrap());
     let owner = Address::repeat_byte(0x11);
     let set = [1u8; 6];
     let code = Bytecode::new_raw(vec![0x60, 0x00].into());
@@ -39,7 +40,13 @@ fn mdbx_state_serves_the_cache_with_sets_expanded() {
         .unwrap();
     mdbx.write(&prepared).unwrap();
 
-    let cache = <PersistentStore>::new(1 << 20, 8, ByWeight, Default::default(), Some(&mdbx));
+    let cache = Arc::new(<PersistentStore>::new(
+        1 << 20,
+        8,
+        ByWeight,
+        Default::default(),
+        Some(mdbx.clone()),
+    ));
     let info = cache.basic_ref(owner).unwrap().unwrap();
     assert_eq!(
         (info.balance, info.nonce, info.code_hash),
@@ -66,9 +73,9 @@ fn mdbx_state_replaces_and_deletes_slots() {
     use alloy_evm::revm::state::{Account, EvmStorageSlot};
 
     let directory = tempfile::tempdir().unwrap();
-    let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
+    let mdbx = Arc::new(LocalMdbxStore::open_for_test(directory.path()).unwrap());
     let owner = Address::repeat_byte(0x22);
-    let mut committer = LocalMdbxCommitter::new(&mdbx, 1 << 20, 64);
+    let mut committer = LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64);
     let mut batch = 0;
     let mut write = |key: u64, value: u64| {
         let mut account = Account::from(AccountInfo::default());
@@ -103,7 +110,7 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
     use alloy_evm::revm::state::{Account, EvmStorageSlot};
 
     let directory = tempfile::tempdir().unwrap();
-    let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
+    let mdbx = Arc::new(LocalMdbxStore::open_for_test(directory.path()).unwrap());
     let owner = Address::repeat_byte(0x33);
     let set = [1u8; 6];
     let node = |element: u64| KeyCodec::element(Property::Node, set, U256::from(element));
@@ -126,11 +133,17 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
 
     // The cache's committer and MDBX's are registered together, get the same batches and flush in
     // parallel.
-    let store = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&mdbx));
+    let store = Arc::new(<PersistentStore>::new(
+        1 << 20,
+        64,
+        ByWeight,
+        Default::default(),
+        Some(mdbx.clone()),
+    ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(&store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(&mdbx, 1 << 20, 64)));
-    let run = |cache: &PersistentStore<'_>, insert: bool, element: u64| {
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
+    let run = |cache: &PersistentStore, insert: bool, element: u64| {
         let mut block_db = StateDb::with_fallback(
             StateOverlay::new(EvmState::default(), StateOverlay::add_balance_nonce_deltas),
             Some(cache),
@@ -143,7 +156,7 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
         .unwrap();
         block_db.into_inner()
     };
-    let commit = |committer: &mut PersistentStoreCommitter<'_>,
+    let commit = |committer: &mut PersistentStoreCommitter,
                   batches: Vec<(u64, EvmState)>,
                   accepted: Vec<u64>| {
         for (batch, changes) in batches {
@@ -154,7 +167,7 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
         committer.flush(true).unwrap();
     };
     let stored = |key: U256| mdbx.storage_ref(owner, key).unwrap();
-    let cached = |cache: &PersistentStore<'_>, key: U256| cache.storage_ref(owner, key).unwrap();
+    let cached = |cache: &PersistentStore, key: U256| cache.storage_ref(owner, key).unwrap();
 
     // Batch 1 removes 20: MDBX holds the list 10.
     let first = run(&store, false, 20);
@@ -176,8 +189,14 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
 
     // Batches 4 and 5 run against the same base and both add; a cache that never read SET skips
     // it and loads it whole from MDBX afterwards.
-    let cold_store = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&mdbx));
-    let mut cold = PhysicalStoreCacheCommitter::new(&cold_store);
+    let cold_store = Arc::new(<PersistentStore>::new(
+        1 << 20,
+        64,
+        ByWeight,
+        Default::default(),
+        Some(mdbx.clone()),
+    ));
+    let mut cold = PhysicalStoreCacheCommitter::new(cold_store.clone());
     let fourth = run(&store, true, 40);
     let fifth = run(&store, true, 50);
     for (batch, changes) in [(4, &fourth), (5, &fifth)] {
@@ -208,7 +227,7 @@ fn an_account_created_over_a_funded_address_loads_its_slots_from_mdbx() {
     use alloy_evm::revm::state::{Account, EvmStorageSlot};
 
     let directory = tempfile::tempdir().unwrap();
-    let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
+    let mdbx = Arc::new(LocalMdbxStore::open_for_test(directory.path()).unwrap());
     let owner = Address::repeat_byte(0x44);
     let key = U256::from(1);
 
@@ -224,10 +243,16 @@ fn an_account_created_over_a_funded_address_loads_its_slots_from_mdbx() {
         )
         .unwrap();
     mdbx.write(&prepared).unwrap();
-    let store = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&mdbx));
+    let store = Arc::new(<PersistentStore>::new(
+        1 << 20,
+        64,
+        ByWeight,
+        Default::default(),
+        Some(mdbx.clone()),
+    ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(&store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(&mdbx, 1 << 20, 64)));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
     assert!(store.basic_ref(owner).unwrap().is_some());
 
     // A block creates a contract there whose constructor writes the slot.
@@ -262,7 +287,7 @@ fn committers_fold_scalar_deltas_and_keep_bounds() {
     use crate::store::persistent::PhysicalStoreCacheCommitter;
 
     let directory = tempfile::tempdir().unwrap();
-    let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
+    let mdbx = Arc::new(LocalMdbxStore::open_for_test(directory.path()).unwrap());
     let owner = Address::repeat_byte(0x55);
     // The owner is a contract, so it is not empty: an empty one would be deleted with its slots.
     let contract = alloy_evm::revm::state::Account::from(AccountInfo {
@@ -277,11 +302,17 @@ fn committers_fold_scalar_deltas_and_keep_bounds() {
         .unwrap();
     mdbx.write(&prepared).unwrap();
     let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::U256, U256::from(9)));
-    let store = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&mdbx));
+    let store = Arc::new(<PersistentStore>::new(
+        1 << 20,
+        64,
+        ByWeight,
+        Default::default(),
+        Some(mdbx.clone()),
+    ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(&store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(&mdbx, 1 << 20, 64)));
-    let run = |cache: &PersistentStore<'_>, f: &dyn Fn(&mut StateDb<&PersistentStore<'_>>)| {
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
+    let run = |cache: &PersistentStore, f: &dyn Fn(&mut StateDb<&PersistentStore>)| {
         let mut db = StateDb::with_fallback(
             StateOverlay::new(EvmState::default(), StateOverlay::add_balance_nonce_deltas),
             Some(cache),
@@ -289,7 +320,7 @@ fn committers_fold_scalar_deltas_and_keep_bounds() {
         f(&mut db);
         db.into_inner()
     };
-    let commit = |committer: &mut PersistentStoreCommitter<'_>, batch: u64, changes: EvmState| {
+    let commit = |committer: &mut PersistentStoreCommitter, batch: u64, changes: EvmState| {
         committer.buffer(batch, changes);
         committer.stage(vec![batch]).unwrap();
         committer.commit().unwrap();
@@ -339,11 +370,17 @@ fn committed_state_root_matches_the_reference_root() {
     use reth_trie::root::{state_root_unhashed, storage_root_unhashed};
 
     let directory = tempfile::tempdir().unwrap();
-    let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
-    let store = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&mdbx));
+    let mdbx = Arc::new(LocalMdbxStore::open_for_test(directory.path()).unwrap());
+    let store = Arc::new(<PersistentStore>::new(
+        1 << 20,
+        64,
+        ByWeight,
+        Default::default(),
+        Some(mdbx.clone()),
+    ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(&store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(&mdbx, 1 << 20, 64)));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
     let (a, b, c) = (
         Address::repeat_byte(0x61),
         Address::repeat_byte(0x62),
@@ -464,8 +501,8 @@ fn buffered_snapshots_and_discarded_blocks_leave_the_root_unchanged() {
     // Each run commits block 1, then block 2 after the buffer calls `before` makes.
     let run = |before: &dyn Fn(&mut LocalMdbxCommitter)| {
         let directory = tempfile::tempdir().unwrap();
-        let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
-        let mut committer = LocalMdbxCommitter::new(&mdbx, 1 << 20, 64);
+        let mdbx = Arc::new(LocalMdbxStore::open_for_test(directory.path()).unwrap());
+        let mut committer = LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64);
         committer.buffer(1, base());
         committer.stage(vec![1]).unwrap();
         committer.commit().unwrap();

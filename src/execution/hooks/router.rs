@@ -1,12 +1,17 @@
 use alloy_evm::{
-    EvmInternals,
-    precompiles::PrecompileInput,
-    revm::precompile::{PrecompileError, PrecompileHalt, PrecompileOutput, PrecompileResult},
+    Database, EvmInternals,
+    env::BlockEnvironment,
+    revm::{
+        context::{ContextTr, JournalTr},
+        handler::precompile_output_to_interpreter_result,
+        interpreter::{CallInputs, InterpreterResult},
+        precompile::{PrecompileError, PrecompileHalt, PrecompileOutput},
+    },
 };
 use alloy_primitives::{Address, Selector, U256};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
-    fmt,
+    fmt::{self, Debug},
     sync::Arc,
 };
 
@@ -118,55 +123,67 @@ impl CallRouter {
 
 /// Dispatches a REVM call frame through the Arcology hook router.
 ///
-/// This function is installed as a stateful, non-cacheable precompile by
-/// [`ArcologyEvmFactory`](super::super::ArcologyEvmFactory). The `PrecompileInput`
-/// carries the journal-backed `EvmInternals` passed to stateful call hooks.
-pub fn dispatch_precompile(
+/// Called by [`ArcologyPrecompiles`](super::super::ArcologyPrecompiles) for registered
+/// addresses with the frame's full EVM context; hooks get journal-backed `EvmInternals` built
+/// from it.
+pub fn dispatch_precompile<CTX>(
     router: &CallRouter,
-    mut input: PrecompileInput<'_>,
+    context: &mut CTX,
+    inputs: &CallInputs,
     api_reads: &mut Recorder,
     is_deferred: bool,
-) -> PrecompileResult {
-    let scheme = if input.is_static_call() {
+) -> Result<InterpreterResult, String>
+where
+    CTX: ContextTr<Block: BlockEnvironment, Journal: JournalTr<Database: Database> + Debug>,
+{
+    let scheme = if inputs.is_static {
         CallScheme::StaticCall
-    } else if input.is_direct_call() {
+    } else if inputs.target_address == inputs.bytecode_address {
         CallScheme::Call
     } else {
         CallScheme::CallCodeOrDelegateCall
     };
 
+    // Split the context so the calldata (local buffer) and the journal are borrowed together.
+    let (block, tx, cfg, journal, _, local) = context.all_mut();
+    let data = inputs.input.as_bytes_local(local);
     let hook_input = CallInput {
-        caller: input.caller,
-        target: input.target_address,
-        code_address: input.bytecode_address,
-        value: input.value,
-        input: input.data,
-        gas_limit: input.gas,
+        caller: inputs.caller,
+        target: inputs.target_address,
+        code_address: inputs.bytecode_address,
+        value: inputs.call_value(),
+        input: &data,
+        gas_limit: inputs.gas_limit,
         scheme,
         is_deferred,
     };
+    let mut internals = EvmInternals::new(journal, block, cfg, tx);
 
-    match router.dispatch(&hook_input, &mut input.internals, api_reads) {
+    let output = match router.dispatch(&hook_input, &mut internals, api_reads) {
         Ok(Some(output)) => match output.status {
-            ExitStatus::Return => Ok(PrecompileOutput::new(
-                output.gas_used,
-                output.output,
-                input.reservoir,
-            )),
-            ExitStatus::Revert => Ok(PrecompileOutput::revert(
-                output.gas_used,
-                output.output,
-                input.reservoir,
-            )),
+            ExitStatus::Return => {
+                PrecompileOutput::new(output.gas_used, output.output, inputs.reservoir)
+            }
+            ExitStatus::Revert => {
+                PrecompileOutput::revert(output.gas_used, output.output, inputs.reservoir)
+            }
         },
-        Ok(None) => Err(PrecompileError::Fatal(format!(
-            "Arcology precompile at {:?} has no registered call hook",
-            input.bytecode_address
-        ))),
-        Err(CallHookError::OutOfGas { .. }) => Ok(PrecompileOutput::halt(
-            PrecompileHalt::OutOfGas,
-            input.reservoir,
-        )),
-        Err(CallHookError::Handler(message)) => Err(PrecompileError::Fatal(message)),
-    }
+        Ok(None) => {
+            return Err(PrecompileError::Fatal(format!(
+                "Arcology precompile at {:?} has no registered call hook",
+                inputs.bytecode_address
+            ))
+            .to_string());
+        }
+        Err(CallHookError::OutOfGas { .. }) => {
+            PrecompileOutput::halt(PrecompileHalt::OutOfGas, inputs.reservoir)
+        }
+        Err(CallHookError::Handler(message)) => {
+            return Err(PrecompileError::Fatal(message).to_string());
+        }
+    };
+    Ok(precompile_output_to_interpreter_result(
+        output,
+        inputs.gas_limit,
+    ))
 }

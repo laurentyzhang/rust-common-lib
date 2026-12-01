@@ -5,16 +5,18 @@ use alloy_evm::{Database, EvmFactory};
 use alloy_op_evm::OpBlockExecutionCtx;
 use rayon::ThreadPool;
 use std::io::Error;
+use std::sync::Arc;
 
 use alloy_evm::revm::{context_interface::Transaction, state::EvmState};
 
 use super::{
     ArcologyEvmFactory, ParaBlockConfig,
     op::backend::PostExecEvmFactoryAdapter,
-    workload::{ID, Job, JobResult, ReceiptStatus},
+    workload::{ID, Job, JobResult, ReceiptStatus, job_runner},
 };
-use crate::planner::Planner;
+use crate::orchestrator::planner::{self, Plan};
 use crate::store::persistent::PersistentStore;
+use op_alloy::consensus::OpTxEnvelope;
 
 /// Stateless processor that prepares block workloads and finalizes transaction outcomes.
 #[derive(Clone, Copy, Debug, Default)]
@@ -55,15 +57,16 @@ impl ArcologyParaBlockExecutor {
 
     /// Prepares jobs, validates and schedules them against the block gas limit, and executes them
     /// over `cache`, handing `buffer` the merged transitions after each generation but the last;
-    /// returns the results and the changes, committed once consensus accepts them.
+    /// the block's EVMs run multiprocessor jobs with a runner over clones of `factory`, `config` and
+    /// `pool`. Returns the results and the changes, committed once consensus accepts them.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_block<F, PDB, TxEnv, R>(
         factory: &F,
         config: &ParaBlockConfig<F>,
-        pool: &ThreadPool,
+        pool: &Arc<ThreadPool>,
         set_cumulative: &impl Fn(&mut F::Receipt, u64),
-        cache: &PersistentStore<'_>,
-        planner: &mut Planner<PDB>,
+        cache: &Arc<PersistentStore>,
+        planner: &mut planner::Greedy<PDB>,
         transactions: impl IntoIterator<Item = (TxEnv, R)>,
         buffer: &mut impl FnMut(EvmState),
     ) -> Result<
@@ -74,9 +77,13 @@ impl ArcologyParaBlockExecutor {
         Error,
     >
     where
-        F: BlockExecutorFactory<EvmFactory = PostExecEvmFactoryAdapter<ArcologyEvmFactory>>
+        F: BlockExecutorFactory<
+                EvmFactory = PostExecEvmFactoryAdapter<ArcologyEvmFactory>,
+                Transaction = OpTxEnvelope,
+            > + Clone
             + Send
-            + Sync,
+            + Sync
+            + 'static,
         for<'a> F: BlockExecutorFactory<ExecutionCtx<'a> = OpBlockExecutionCtx>,
         <F::EvmFactory as EvmFactory>::Spec: Clone + Send + Sync,
         <F::EvmFactory as EvmFactory>::BlockEnv: Clone + Send + Sync,
@@ -99,6 +106,16 @@ impl ArcologyParaBlockExecutor {
 
         planner.block_gas_limit = config.env.block_env.gas_limit;
         let block = planner.plan(jobs).map_err(Error::other)?;
+        let runner = job_runner(
+            factory.clone(),
+            ParaBlockConfig {
+                env: config.env.clone(),
+                ctx: config.ctx.clone(),
+            },
+            pool.clone(),
+            0,
+            None,
+        );
         block.run(
             factory,
             config,
@@ -107,6 +124,7 @@ impl ArcologyParaBlockExecutor {
             cache,
             planner,
             buffer,
+            &runner,
         )
     }
 }

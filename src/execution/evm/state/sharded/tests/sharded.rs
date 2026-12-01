@@ -1,7 +1,10 @@
 use super::*;
+use crate::execution::evm::state::store::OverlayWrite;
 use crate::store;
 use alloy_evm::revm::state::Bytecode;
 use alloy_evm::revm::state::EvmStorageSlot;
+use alloy_evm::revm::state::{Account, EvmState};
+use alloy_primitives::Address;
 use alloy_primitives::{B256, U256};
 use rayon::prelude::*;
 
@@ -216,6 +219,7 @@ impl crate::store::traits::PhysicalStore<CacheKey, CacheVal> for Counting {
 use super::super::StateDb;
 use crate::store::persistent::{ByWeight, CacheKey, CacheVal, PersistentStore};
 use alloy_evm::revm::DatabaseRef;
+use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 /// A database holding `address` with balance 5 and slot 1 = 11.
@@ -235,8 +239,8 @@ fn counting(address: Address) -> Counting {
 }
 
 /// The cache over `db`: it converts Sets as they are loaded.
-fn cache(db: &Counting) -> PersistentStore<'_> {
-    PersistentStore::new(1 << 20, 8, ByWeight, Default::default(), Some(db))
+fn cache(db: &Arc<Counting>) -> PersistentStore {
+    PersistentStore::new(1 << 20, 8, ByWeight, Default::default(), Some(db.clone()))
 }
 
 /// A shared block state over `db`.
@@ -253,7 +257,7 @@ fn shared<DB>(db: DB) -> StateDb<DB, Sharded<8>> {
 #[test]
 fn the_cache_loads_each_account_and_slot_once() {
     let address = Address::with_last_byte(1);
-    let db = counting(address);
+    let db = Arc::new(counting(address));
     let state = cache(&db);
     for _ in 0..3 {
         assert_eq!(
@@ -326,7 +330,7 @@ fn a_read_does_not_replace_a_write() {
 #[test]
 fn a_slot_read_for_a_missing_account_does_not_create_it() {
     let missing = Address::with_last_byte(9);
-    let db = counting(Address::with_last_byte(1));
+    let db = Arc::new(counting(Address::with_last_byte(1)));
     let state = cache(&db);
     for key in 0..64u64 {
         assert_eq!(
@@ -343,7 +347,7 @@ fn a_slot_read_for_a_missing_account_does_not_create_it() {
 #[test]
 fn parallel_readers_share_the_loaded_values() {
     let address = Address::with_last_byte(1);
-    let db = counting(address);
+    let db = Arc::new(counting(address));
     let state = cache(&db);
     // As in the EVM, the account is loaded before its slots.
     state.basic_ref(address).unwrap();
@@ -572,7 +576,7 @@ fn the_cache_converts_a_set_on_its_first_load() {
     use crate::execution::slot::set::{KeyCodec, Property};
     let owner = Address::with_last_byte(1);
     let set = [1u8; 6];
-    let db = stored_set(owner, set);
+    let db = Arc::new(stored_set(owner, set));
     let state = cache(&db);
 
     // Reading any of the Set's slots converts it in the shards.
@@ -613,7 +617,7 @@ fn a_sequence_over_the_block_state_finds_the_set_converted_by_the_cache() {
     use crate::execution::slot::set::KeyCodec;
     let owner = Address::with_last_byte(1);
     let set = [1u8; 6];
-    let db = stored_set(owner, set);
+    let db = Arc::new(stored_set(owner, set));
     let cache = cache(&db);
     cache.basic_ref(owner).unwrap();
     // The block state does not convert; it reads the Set converted from the cache.
@@ -677,12 +681,12 @@ fn parallel_readers_of_an_unconverted_set_expand_it_once() {
     let set = [1u8; 6];
 
     // The store reads one expansion takes.
-    let once = stored_set(owner, set);
+    let once = Arc::new(stored_set(owner, set));
     cache(&once)
         .storage_ref(owner, KeyCodec::indexed(set))
         .unwrap();
 
-    let db = stored_set(owner, set);
+    let db = Arc::new(stored_set(owner, set));
     let state = cache(&db);
     (0..1000u64).into_par_iter().for_each(|_| {
         assert_eq!(

@@ -1,8 +1,8 @@
 use super::{Job, JobResult, ReceiptStatus, TransactionGasLimit};
-use crate::planner::resolver::{CommitDecision, CommitVerdict, Reason};
-use crate::planner::scheduler::sender::SenderNonceOffset;
+use crate::orchestrator::resolver::{CommitDecision, CommitVerdict, Reason};
+use crate::orchestrator::scheduler::sender::SenderNonceOffset;
 use alloy_evm::{
-    EvmEnv, EvmFactory,
+    Evm, EvmEnv, EvmFactory,
     block::{BlockExecutorFactory, ExecutableTxParts},
     revm::{
         DatabaseCommit, DatabaseRef,
@@ -12,8 +12,10 @@ use alloy_evm::{
 use alloy_op_evm::{OpBlockExecutionCtx, post_exec::PostExecEvmFactoryAdapter};
 use alloy_primitives::Address;
 use std::io::Error;
+use std::sync::{Arc, RwLock};
 
-use crate::execution::evm::state::StateOverlay;
+use crate::execution::evm::state::{StateOverlay, store::SharedState};
+use crate::execution::hooks::multiprocessor::{self, Runner};
 use crate::execution::slot::CrdtSlot;
 use crate::execution::{ArcologyEvmFactory, Recorder, StateDb};
 
@@ -102,9 +104,10 @@ impl<Tx> JobSequence<Tx> {
     pub fn run<F, Fallback>(
         self,
         factory: &F,
-        fallback: &Fallback,
+        fallback: &Arc<Fallback>,
         env: EvmEnv<<F::EvmFactory as EvmFactory>::Spec, <F::EvmFactory as EvmFactory>::BlockEnv>,
         ctx: OpBlockExecutionCtx,
+        runner: &Runner,
     ) -> Result<
         (
             Vec<JobResult<F::Receipt, <F::EvmFactory as EvmFactory>::HaltReason>>,
@@ -116,7 +119,7 @@ impl<Tx> JobSequence<Tx> {
         F: BlockExecutorFactory<EvmFactory = PostExecEvmFactoryAdapter<ArcologyEvmFactory>>,
         for<'a> F: BlockExecutorFactory<ExecutionCtx<'a> = OpBlockExecutionCtx>,
         F::Receipt: Clone + ReceiptStatus,
-        Fallback: DatabaseRef + Sync + std::fmt::Debug,
+        Fallback: DatabaseRef + Send + Sync + std::fmt::Debug + 'static,
         Tx: TransactionGasLimit
             + ExecutableTxParts<<F::EvmFactory as EvmFactory>::Tx, F::Transaction>,
     {
@@ -127,7 +130,8 @@ impl<Tx> JobSequence<Tx> {
                 env.block_env.gas_limit
             )));
         }
-        let (mut raws, mut committed) = self.execute(factory, fallback, env, ctx, gas_limit)?;
+        let (mut raws, mut committed) =
+            self.execute(factory, fallback, env, ctx, gas_limit, runner)?;
         for raw in &mut raws {
             if raw.gas_used().is_some() {
                 raw.verdict.decision = CommitDecision::Accepted;
@@ -139,14 +143,16 @@ impl<Tx> JobSequence<Tx> {
         Ok((raws, committed))
     }
 
-    /// Executes jobs in a shared sequence gas pool and carries their state forward locally.
+    /// Executes jobs in a shared sequence gas pool and carries their state forward locally. Each
+    /// job's EVM gets the multiprocessor's parent reader over the same state, and `runner`.
     pub(super) fn execute<F, Fallback>(
         self,
         factory: &F,
-        fallback: &Fallback,
+        fallback: &Arc<Fallback>,
         env: EvmEnv<<F::EvmFactory as EvmFactory>::Spec, <F::EvmFactory as EvmFactory>::BlockEnv>,
         ctx: OpBlockExecutionCtx,
         mut remaining_gas: u64,
+        runner: &Runner,
     ) -> Result<
         (
             Vec<JobResult<F::Receipt, <F::EvmFactory as EvmFactory>::HaltReason>>,
@@ -158,7 +164,7 @@ impl<Tx> JobSequence<Tx> {
         F: BlockExecutorFactory<EvmFactory = PostExecEvmFactoryAdapter<ArcologyEvmFactory>>,
         for<'a> F: BlockExecutorFactory<ExecutionCtx<'a> = OpBlockExecutionCtx>,
         F::Receipt: Clone,
-        Fallback: DatabaseRef + Sync + std::fmt::Debug,
+        Fallback: DatabaseRef + Send + Sync + std::fmt::Debug + 'static,
         Tx: TransactionGasLimit
             + ExecutableTxParts<<F::EvmFactory as EvmFactory>::Tx, F::Transaction>,
     {
@@ -166,13 +172,18 @@ impl<Tx> JobSequence<Tx> {
             return Ok((Vec::new(), EvmState::default()));
         }
 
-        let initialized = self.offset_nonce(fallback)?;
+        let overlay = SharedState(Arc::new(RwLock::new(self.offset_nonce(fallback)?)));
 
         // Keep completed transaction changes local for subsequent jobs.
         let mut seq_db = StateDb::with_fallback(
-            StateOverlay::new(initialized, StateOverlay::copy_balance_nonce),
-            Some(fallback),
+            StateOverlay::new(overlay.clone(), StateOverlay::copy_balance_nonce),
+            Some(fallback.clone()),
         );
+        // The same state for the multiprocessor's jobs, read through the shared overlay.
+        let parent = multiprocessor::parent(StateDb::with_fallback(
+            StateOverlay::new(overlay, StateOverlay::copy_balance_nonce),
+            Some(fallback.clone()),
+        ));
 
         let mut raws = Vec::with_capacity(self.jobs.len());
         for job in self.jobs {
@@ -184,11 +195,14 @@ impl<Tx> JobSequence<Tx> {
                 )));
             }
             let result = {
-                let evm = factory.evm_factory().create_evm_with_inspector(
+                let mut evm = factory.evm_factory().create_evm_with_inspector(
                     &mut seq_db,
                     env.clone(),
                     Recorder::new(job.id.global),
                 );
+                let precompiles = evm.precompiles_mut();
+                precompiles.parent = Some(parent.clone());
+                precompiles.runner = Some(runner.clone());
                 let mut executor = factory.create_executor(evm, ctx.clone());
                 job.run(&mut executor)
             };
@@ -203,6 +217,7 @@ impl<Tx> JobSequence<Tx> {
             raws.push(result);
         }
 
+        drop(parent);
         Ok((raws, seq_db.into_inner()))
     }
 

@@ -5,6 +5,7 @@ use super::*;
 use crate::execution::set::{Indexer, KeyCodec, Property};
 use alloy_evm::revm::state::{Account, AccountInfo, EvmStorageSlot};
 use quick_cache::UnitWeighter;
+use std::sync::Arc;
 
 struct MapStore(HashMap<u64, u64>);
 
@@ -16,20 +17,20 @@ impl PhysicalStore<u64, u64> for MapStore {
 
 #[test]
 fn consuming_and_rebuilding_cached_store_preserves_cache_and_fallback() {
-    let mut fallback = MapStore(HashMap::from([(1, 10)]));
+    let mut fallback = Arc::new(MapStore(HashMap::from([(1, 10)])));
     let store = PersistentStore::<_, _, UnitWeighter, unsync::DefaultLifecycle<_, _>, Plain>::new(
         4,
         64,
         UnitWeighter,
         Default::default(),
-        Some(&fallback),
+        Some(fallback.clone()),
     );
 
     assert_eq!(store.get_with(&1, |value| *value), Ok(Some(10)));
     let cache = store.into_cache();
 
-    fallback.0.insert(2, 20);
-    let store = PersistentStore::from_cache(cache, Some(&fallback));
+    Arc::get_mut(&mut fallback).unwrap().0.insert(2, 20);
+    let store = PersistentStore::from_cache(cache, Some(fallback.clone()));
 
     assert_eq!(store.get_with(&1, |value| *value), Ok(Some(10)));
     assert_eq!(store.get_with(&2, |value| *value), Ok(Some(20)));
@@ -57,7 +58,7 @@ fn store() -> StateDb {
 
 /// Runs a batch over the cache that inserts or removes `element` in SET; its changes are pending
 /// deltas over the committed Set.
-fn batch(cache: &PersistentStore<'_>, insert: bool, element: u64) -> EvmState {
+fn batch(cache: &PersistentStore, insert: bool, element: u64) -> EvmState {
     let mut block_db = StateDb::with_fallback(
         StateOverlay::new(EvmState::default(), StateOverlay::add_balance_nonce_deltas),
         Some(cache),
@@ -72,7 +73,7 @@ fn batch(cache: &PersistentStore<'_>, insert: bool, element: u64) -> EvmState {
 }
 
 /// Returns the keys of SET's cache entry by property, and the value of each.
-fn cached_set(cache: &PersistentStore<'_>) -> Vec<(Property, U256)> {
+fn cached_set(cache: &PersistentStore) -> Vec<(Property, U256)> {
     cache
         .get_with(&CacheKey::Set(OWNER, SET), |value| match value {
             CacheVal::Set(slots) => slots
@@ -90,8 +91,14 @@ fn cached_set(cache: &PersistentStore<'_>) -> Vec<(Property, U256)> {
 #[test]
 fn the_cache_commits_deltas_into_its_index_without_holes() {
     let store = store();
-    let cache = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&store));
-    let mut committer = PhysicalStoreCacheCommitter::new(&cache);
+    let cache = Arc::new(<PersistentStore>::new(
+        1 << 20,
+        64,
+        ByWeight,
+        Default::default(),
+        Some(Arc::new(store)),
+    ));
+    let mut committer = PhysicalStoreCacheCommitter::new(cache.clone());
     let read = |key: U256| cache.storage_ref(OWNER, key).unwrap();
     let index = KeyCodec::delta(Property::Index, SET);
     let position = |element: u64| KeyCodec::element(Property::Position, SET, U256::from(element));
@@ -142,10 +149,15 @@ fn the_cache_commits_deltas_into_its_index_without_holes() {
 #[test]
 fn a_write_skips_sets_the_cache_does_not_hold() {
     let store = store();
-    let cache = <PersistentStore>::new(1 << 20, 1, ByWeight, Default::default(), Some(&store));
-    let cached = |cache: &PersistentStore<'_>, key: &CacheKey| {
-        cache.shards[0].read().unwrap().contains_key(key)
-    };
+    let cache = Arc::new(<PersistentStore>::new(
+        1 << 20,
+        1,
+        ByWeight,
+        Default::default(),
+        Some(Arc::new(store)),
+    ));
+    let cached =
+        |cache: &PersistentStore, key: &CacheKey| cache.shards[0].read().unwrap().contains_key(key);
     let length = KeyCodec::length(SET);
 
     // An entry not cached is skipped, a Set or a plain slot alike: it loads from the store.
@@ -187,7 +199,13 @@ fn a_scalar_delta_reads_as_zero_and_is_never_loaded() {
     account.storage.insert(slots.pos_delta, slot(5));
     account.storage.insert(slots.value, slot(3));
     let store = StateDb::new(EvmState::from_iter([(OWNER, account)]));
-    let cache = <PersistentStore>::new(1 << 20, 1, ByWeight, Default::default(), Some(&store));
+    let cache = Arc::new(<PersistentStore>::new(
+        1 << 20,
+        1,
+        ByWeight,
+        Default::default(),
+        Some(Arc::new(store)),
+    ));
 
     assert_eq!(
         cache.storage_ref(OWNER, slots.pos_delta).unwrap(),

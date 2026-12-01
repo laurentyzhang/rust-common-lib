@@ -22,13 +22,14 @@ use crate::execution::{
     ArcologyBlockExecutorFactory, ArcologyEvmFactory, ArcologyTx, CallRouter, ParaBlockConfig,
     SyncBlockRunner,
 };
-use crate::planner::{Planner, resolver::CommitDecision};
+use crate::orchestrator::{planner, resolver::CommitDecision};
 use alloy_evm::{EvmEnv, FromRecoveredTx, RecoveredTx};
 use alloy_op_evm::{OpBlockExecutionCtx, block::OpAlloyReceiptBuilder};
 use alloy_op_hardforks::OpChainHardforks;
 use alloy_primitives::{Bytes, Signature, TxKind};
 use op_alloy::consensus::{OpReceiptEnvelope, OpTxEnvelope, OpTypedTransaction};
 use op_revm::OpSpecId;
+use std::sync::Arc;
 
 const SET: [u8; 6] = [1; 6];
 
@@ -42,11 +43,17 @@ fn prove(mdbx: &LocalMdbxStore, address: Address, slots: &[U256]) -> AccountProo
 #[test]
 fn proofs_of_native_and_crdt_slots_verify_against_the_root() {
     let directory = tempfile::tempdir().unwrap();
-    let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
-    let store = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&mdbx));
+    let mdbx = Arc::new(LocalMdbxStore::open_for_test(directory.path()).unwrap());
+    let store = Arc::new(<PersistentStore>::new(
+        1 << 20,
+        64,
+        ByWeight,
+        Default::default(),
+        Some(mdbx.clone()),
+    ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(&store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(&mdbx, 1 << 20, 64)));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
     let mut commit = |batch: u64, changes: EvmState| {
         committer.buffer(batch, changes);
         committer.stage(vec![batch]).unwrap();
@@ -55,10 +62,10 @@ fn proofs_of_native_and_crdt_slots_verify_against_the_root() {
         root
     };
     // Runs `f` over the store as one batch and returns its changes.
-    let run = |f: &dyn Fn(&mut StateDb<&PersistentStore<'_>>)| {
+    let run = |f: &dyn Fn(&mut StateDb<&PersistentStore>)| {
         let mut db = StateDb::with_fallback(
             StateOverlay::new(EvmState::default(), StateOverlay::add_balance_nonce_deltas),
-            Some(&store),
+            Some(&*store),
         );
         f(&mut db);
         db.into_inner()
@@ -304,24 +311,32 @@ fn ignore_cumulative(_: &mut OpReceiptEnvelope, _: u64) {}
 #[test]
 fn proofs_verify_across_two_blocks_that_rewrite_slots() {
     let directory = tempfile::tempdir().unwrap();
-    let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
-    let store = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&mdbx));
+    let mdbx = Arc::new(LocalMdbxStore::open_for_test(directory.path()).unwrap());
+    let store = Arc::new(<PersistentStore>::new(
+        1 << 20,
+        64,
+        ByWeight,
+        Default::default(),
+        Some(mdbx.clone()),
+    ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(&store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(&mdbx, 1 << 20, 64)));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
     let mut runner = SyncBlockRunner {
         factory: ArcologyBlockExecutorFactory::new(
             OpAlloyReceiptBuilder::default(),
             OpChainHardforks::op_mainnet(),
             ArcologyEvmFactory::try_new(CallRouter::new()).unwrap(),
         ),
-        pool: rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap(),
+        pool: Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap(),
+        ),
         set_cumulative: ignore_cumulative,
-        planner: Planner::new(StateDb::default(), Default::default()),
-        store: &store,
+        planner: planner::Greedy::new(StateDb::default(), Default::default()),
+        store: store.clone(),
         committer,
     };
 
@@ -448,11 +463,17 @@ fn concurrent_adds_to_a_zero_based_scalar_land_within_the_bounds() {
     use alloy_sol_types::SolCall;
 
     let directory = tempfile::tempdir().unwrap();
-    let mdbx = LocalMdbxStore::open_for_test(directory.path()).unwrap();
-    let store = <PersistentStore>::new(1 << 20, 64, ByWeight, Default::default(), Some(&mdbx));
+    let mdbx = Arc::new(LocalMdbxStore::open_for_test(directory.path()).unwrap());
+    let store = Arc::new(<PersistentStore>::new(
+        1 << 20,
+        64,
+        ByWeight,
+        Default::default(),
+        Some(mdbx.clone()),
+    ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(&store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(&mdbx, 1 << 20, 64)));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
     let api = ApiAddress::U256.address();
     let mut router = CallRouter::new();
     router.register(api, U256Handler).unwrap();
@@ -462,13 +483,15 @@ fn concurrent_adds_to_a_zero_based_scalar_land_within_the_bounds() {
             OpChainHardforks::op_mainnet(),
             ArcologyEvmFactory::try_new(router).unwrap(),
         ),
-        pool: rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap(),
+        pool: Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap(),
+        ),
         set_cumulative: ignore_cumulative,
-        planner: Planner::new(StateDb::default(), Default::default()),
-        store: &store,
+        planner: planner::Greedy::new(StateDb::default(), Default::default()),
+        store: store.clone(),
         committer,
     };
 

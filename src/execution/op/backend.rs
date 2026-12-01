@@ -1,5 +1,6 @@
 //! Private bridge between Arcology's public EVM types and the OP implementation.
 
+use super::super::ArcologyPrecompiles;
 use super::{factory::ArcologyEvmFactory, transaction::ArcologyTx};
 use alloy_evm::{
     Database, Evm, EvmEnv, EvmFactory,
@@ -7,7 +8,7 @@ use alloy_evm::{
     precompiles::PrecompilesMap,
     revm::{
         Inspector,
-        context::{CfgEnv, DBErrorMarker},
+        context::{self, CfgEnv, DBErrorMarker},
         context_interface::result::ResultAndState,
         inspector::NoOpInspector,
     },
@@ -44,7 +45,31 @@ where
 #[allow(missing_debug_implementations)]
 #[doc(hidden)]
 pub struct BaseEvm<DB: Database, I> {
-    op_evm: OpEvm<DB, I, PrecompilesMap, ArcologyTx>,
+    op_evm: OpEvm<DB, I, ArcologyPrecompiles, ArcologyTx>,
+}
+
+/// Swaps OP's precompile map for an `ArcologyPrecompiles` that wraps it.
+impl<DB: Database, I> BaseEvm<DB, I> {
+    /// Rebuilds the OP EVM around the wrapped map; `inspect` matches how OP built it.
+    fn new(op_evm: OpEvm<DB, I, PrecompilesMap, ArcologyTx>, inspect: bool) -> Self {
+        let op_revm::OpEvm(context::Evm {
+            ctx,
+            inspector,
+            instruction,
+            precompiles,
+            frame_stack,
+        }) = op_evm.into_inner();
+        let inner = op_revm::OpEvm(context::Evm {
+            ctx,
+            inspector,
+            instruction,
+            precompiles: ArcologyPrecompiles::new(precompiles),
+            frame_stack,
+        });
+        Self {
+            op_evm: OpEvm::new(inner, inspect),
+        }
+    }
 }
 
 impl<DB, I> Evm for BaseEvm<DB, I>
@@ -58,7 +83,7 @@ where
     type HaltReason = <OpEvmFactory<ArcologyTx> as EvmFactory>::HaltReason;
     type Spec = <OpEvmFactory<ArcologyTx> as EvmFactory>::Spec;
     type BlockEnv = <OpEvmFactory<ArcologyTx> as EvmFactory>::BlockEnv;
-    type Precompiles = PrecompilesMap;
+    type Precompiles = ArcologyPrecompiles;
     type Inspector = I;
 
     fn block(&self) -> &Self::BlockEnv {
@@ -111,7 +136,7 @@ where
     DB: Database,
     I: Inspector<OpEvmContext<DB>>,
 {
-    type Snapshot = <OpEvm<DB, I, PrecompilesMap, ArcologyTx> as PostExecEvm>::Snapshot;
+    type Snapshot = <OpEvm<DB, I, ArcologyPrecompiles, ArcologyTx> as PostExecEvm>::Snapshot;
 
     fn begin_post_exec_tx(&mut self, ctx: PostExecTxContext) {
         self.op_evm.begin_post_exec_tx(ctx);
@@ -145,16 +170,14 @@ impl EvmFactory for BaseFactory {
     type HaltReason = <OpEvmFactory<ArcologyTx> as EvmFactory>::HaltReason;
     type Spec = <OpEvmFactory<ArcologyTx> as EvmFactory>::Spec;
     type BlockEnv = <OpEvmFactory<ArcologyTx> as EvmFactory>::BlockEnv;
-    type Precompiles = PrecompilesMap;
+    type Precompiles = ArcologyPrecompiles;
 
     fn create_evm<DB: Database>(
         &self,
         db: DB,
         input: EvmEnv<Self::Spec, Self::BlockEnv>,
     ) -> Self::Evm<DB, NoOpInspector> {
-        BaseEvm {
-            op_evm: self.op_evm_factory.create_evm(db, input),
-        }
+        BaseEvm::new(self.op_evm_factory.create_evm(db, input), false)
     }
 
     fn create_evm_with_inspector<DB: Database, I: Inspector<Self::Context<DB>>>(
@@ -163,11 +186,11 @@ impl EvmFactory for BaseFactory {
         input: EvmEnv<Self::Spec, Self::BlockEnv>,
         inspector: I,
     ) -> Self::Evm<DB, I> {
-        BaseEvm {
-            op_evm: self
-                .op_evm_factory
+        BaseEvm::new(
+            self.op_evm_factory
                 .create_evm_with_inspector(db, input, inspector),
-        }
+            true,
+        )
     }
 }
 

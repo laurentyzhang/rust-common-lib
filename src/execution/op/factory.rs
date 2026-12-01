@@ -1,10 +1,10 @@
-//! OP-backed EVM construction with Arcology call hooks installed as stateful precompiles.
+//! OP-backed EVM construction with Arcology call hooks installed in its precompile provider.
 //!
 //! The OP factory remains responsible for constructing the EVM and selecting its native
-//! precompiles. Arcology only validates its addresses and extends the completed OP map.
+//! precompiles. Arcology only validates its addresses and installs its router beside them.
 
 use super::super::{
-    CallRouter, PrecompileCollisionError, Recorder, RecorderOutput, dispatch_precompile,
+    ApiAddress, ArcologyPrecompiles, CallRouter, PrecompileCollisionError, Recorder, RecorderOutput,
 };
 use super::{
     backend::{
@@ -15,18 +15,14 @@ use super::{
 };
 use alloy_evm::{
     Database, Evm, EvmEnv, EvmFactory,
-    precompiles::{DynPrecompile, Precompile, PrecompilesMap},
+    precompiles::{Precompile, PrecompilesMap},
     revm::{
         Inspector,
         context::{CfgEnv, DBErrorMarker},
         context_interface::result::ResultAndState,
         inspector::NoOpInspector,
-        precompile::{PrecompileId, Precompiles},
+        precompile::Precompiles,
     },
-};
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
 };
 
 use alloy_primitives::{Address, Bytes};
@@ -39,28 +35,33 @@ use alloy_primitives::{Address, Bytes};
 pub struct ArcologyEvm<DB: Database, I> {
     // Keep the backend implementation private while exposing Alloy's standard Evm interface.
     base_evm: BaseEvm<DB, I>,
-    api_reads: Rc<RefCell<Recorder>>,
-    is_deferred: Rc<Cell<bool>>,
 }
 
-impl<DB: Database, I> ArcologyEvm<DB, I> {
+/// Execution-phase control for the hooks.
+impl<DB, I> ArcologyEvm<DB, I>
+where
+    DB: Database,
+    I: Inspector<<BaseFactory as EvmFactory>::Context<DB>>,
+{
     /// Sets the execution phase for the next transaction.
     pub fn set_deferred(&mut self, is_deferred: bool) {
-        self.is_deferred.set(is_deferred);
+        self.base_evm.precompiles_mut().is_deferred = is_deferred;
     }
 }
 
+/// Read collection from both the inspector and the hooks.
 impl<DB: Database> ArcologyEvm<DB, Recorder> {
     /// Starts read collection for a transaction, clearing both capture locations.
     pub fn reset_reads(&mut self, id: u64) {
-        self.base_evm.components_mut().1.reset(id);
-        self.api_reads.borrow_mut().reset(id);
+        let (_, insepctor_records, precompiles) = self.base_evm.components_mut();
+        insepctor_records.reset(id);
+        precompiles.api_reads.reset(id);
     }
 
     /// Combines native API and opcode operations under the current transaction ID.
     pub fn drain_recorder(&mut self) -> RecorderOutput {
-        let insepctor_records = self.base_evm.components_mut().1;
-        insepctor_records.merge_reads(&mut self.api_reads.borrow_mut());
+        let (_, insepctor_records, precompiles) = self.base_evm.components_mut();
+        insepctor_records.merge_reads(&mut precompiles.api_reads);
         insepctor_records.drain()
     }
 }
@@ -77,7 +78,7 @@ where
     type HaltReason = <BaseFactory as EvmFactory>::HaltReason;
     type Spec = <BaseFactory as EvmFactory>::Spec;
     type BlockEnv = <BaseFactory as EvmFactory>::BlockEnv;
-    type Precompiles = PrecompilesMap;
+    type Precompiles = ArcologyPrecompiles;
     type Inspector = I;
 
     fn block(&self) -> &Self::BlockEnv {
@@ -96,9 +97,9 @@ where
         &mut self,
         tx: Self::Tx,
     ) -> Result<ResultAndState<Self::HaltReason>, Self::Error> {
-        self.api_reads.borrow_mut().clear();
+        self.base_evm.precompiles_mut().api_reads.clear();
         let result = self.base_evm.transact_raw(tx);
-        self.is_deferred.set(false);
+        self.base_evm.precompiles_mut().is_deferred = false;
         result
     }
 
@@ -108,8 +109,9 @@ where
         contract: Address,
         data: Bytes,
     ) -> Result<ResultAndState<Self::HaltReason>, Self::Error> {
-        self.api_reads.borrow_mut().clear();
-        self.is_deferred.set(false);
+        let precompiles = self.base_evm.precompiles_mut();
+        precompiles.api_reads.clear();
+        precompiles.is_deferred = false;
         self.base_evm.transact_system_call(caller, contract, data)
     }
 
@@ -156,7 +158,7 @@ where
 }
 
 /// Reth/Alloy factory that creates a complete OP EVM first and then installs
-/// the registered Arcology call hooks into that instance.
+/// the registered Arcology call hooks into its precompile provider.
 #[derive(Clone, Debug, Default)]
 pub struct ArcologyEvmFactory {
     base_evm_factory: BaseFactory,
@@ -195,34 +197,22 @@ impl ArcologyEvmFactory {
         Ok(())
     }
 
+    /// Installs the router into the provider and warms the Arcology addresses beside OP's.
     fn try_inject_precompiles(
         &self,
-        precompiles: &mut PrecompilesMap,
-        api_reads: &Rc<RefCell<Recorder>>,
-        is_deferred: &Rc<Cell<bool>>,
+        precompiles: &mut ArcologyPrecompiles,
     ) -> Result<(), PrecompileCollisionError> {
-        // This receives the map after the backend factory has populated it.
-        Self::ensure_no_collisions(&self.router, &precompiles)?;
+        // This receives the provider after the backend factory has populated OP's map.
+        Self::ensure_no_collisions(&self.router, &precompiles.op)?;
 
-        // Each Arcology address becomes a stateful REVM precompile that routes into CallRouter.
-        let hooks = self.router.handlers.keys().copied().map(|address| {
-            let router = self.router.clone();
-            let api_reads = Rc::clone(api_reads);
-            let is_deferred = Rc::clone(is_deferred);
-            let id = PrecompileId::custom(format!("arcology-{address:?}"));
-            let hook = DynPrecompile::new_stateful(id, move |input| {
-                dispatch_precompile(
-                    &router,
-                    input,
-                    &mut api_reads.borrow_mut(),
-                    is_deferred.get(),
-                )
-            });
-            (address, hook)
-        });
-
-        // Extension is safe because every target address was checked immediately above.
-        precompiles.extend_precompiles(hooks);
+        // Installing is safe because every target address was checked immediately above.
+        precompiles
+            .warm
+            .extend(self.router.handlers.keys().copied());
+        precompiles
+            .warm
+            .insert(ApiAddress::Multiprocessor.address());
+        precompiles.router = self.router.clone();
         Ok(())
     }
 
@@ -232,12 +222,8 @@ impl ArcologyEvmFactory {
         I: Inspector<<BaseFactory as EvmFactory>::Context<DB>>,
     {
         // try_new establishes this invariant; checking again protects the actual per-EVM map.
-        self.try_inject_precompiles(
-            evm.base_evm.precompiles_mut(),
-            &evm.api_reads,
-            &evm.is_deferred,
-        )
-        .expect("Arcology precompile address collides with an OP precompile");
+        self.try_inject_precompiles(evm.base_evm.precompiles_mut())
+            .expect("Arcology precompile address collides with an OP precompile");
     }
 }
 
@@ -249,7 +235,7 @@ impl EvmFactory for ArcologyEvmFactory {
     type HaltReason = <BaseFactory as EvmFactory>::HaltReason;
     type Spec = <BaseFactory as EvmFactory>::Spec;
     type BlockEnv = <BaseFactory as EvmFactory>::BlockEnv;
-    type Precompiles = PrecompilesMap;
+    type Precompiles = ArcologyPrecompiles;
 
     fn create_evm<DB: Database>(
         &self,
@@ -258,8 +244,6 @@ impl EvmFactory for ArcologyEvmFactory {
     ) -> Self::Evm<DB, NoOpInspector> {
         let mut evm = ArcologyEvm {
             base_evm: self.base_evm_factory.create_evm(db, input),
-            api_reads: Rc::new(RefCell::new(Recorder::new(0))),
-            is_deferred: Rc::new(Cell::new(false)),
         };
         self.inject_into(&mut evm);
         evm
@@ -275,8 +259,6 @@ impl EvmFactory for ArcologyEvmFactory {
             base_evm: self
                 .base_evm_factory
                 .create_evm_with_inspector(db, input, inspector),
-            api_reads: Rc::new(RefCell::new(Recorder::new(0))),
-            is_deferred: Rc::new(Cell::new(false)),
         };
         self.inject_into(&mut evm);
         evm

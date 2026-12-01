@@ -2,7 +2,7 @@ use crate::execution::{
     JobResult,
     workload::{ID, JobSequence},
 };
-use crate::planner::resolver::{CommitDecision, CommitVerdict, Reason};
+use crate::orchestrator::resolver::{CommitDecision, CommitVerdict, Reason};
 use alloy_evm::revm::{
     context_interface::result::{
         ExecutionResult, Output, ResultAndState, ResultGas, SuccessReason,
@@ -32,7 +32,7 @@ fn raw_job(id: ID, state: EvmState) -> JobResult<()> {
 fn numeric_checks_count_each_job_delta_once() {
     use crate::execution::{key::Key, scalar};
     use crate::namespace::Namespace;
-    use crate::planner::resolver::{Checker, ConflictDetector};
+    use crate::orchestrator::resolver::{Checker, ConflictDetector};
 
     let owner = Address::with_last_byte(1);
     let key = scalar::KeyCodec::encode(

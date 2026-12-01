@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::hash::{BuildHasher, Hash};
 use std::marker::PhantomData;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use alloy_evm::revm::{
     DatabaseRef,
@@ -53,7 +53,6 @@ impl<K, V> LoadConverter<K, V> for Plain {
 /// physical_store whose entries `C` converts as they load. Reads, misses and writes lock one shard.
 /// Its defaults are the persistent store execution reads: the cache over MDBX, one store to callers.
 pub struct PersistentStore<
-    'a,
     K = CacheKey,
     V = CacheVal,
     We = ByWeight,
@@ -66,8 +65,8 @@ pub struct PersistentStore<
     hasher: DefaultHashBuilder,
     /// The shards' eviction policy, kept for policy state shared across shards.
     lifecycle: L,
-    /// Where misses load from.
-    physical_store: Option<&'a dyn PhysicalStore<K, V>>,
+    /// Where misses load from, shared with its other owners.
+    physical_store: Option<Arc<dyn PhysicalStore<K, V>>>,
     /// Set while a commit reads only what the cache holds; misses then load nothing.
     detached: AtomicBool,
     /// The physical_store-to-cache conversion, fixed by the type.
@@ -75,8 +74,8 @@ pub struct PersistentStore<
 }
 
 /// Construction, reads with loading on a miss, and writes.
-impl<'a, K: Eq + Hash, V, We: Weighter<K, V>, L: Lifecycle<K, V>, C: LoadConverter<K, V>>
-    PersistentStore<'a, K, V, We, L, C>
+impl<K: Eq + Hash, V, We: Weighter<K, V>, L: Lifecycle<K, V>, C: LoadConverter<K, V>>
+    PersistentStore<K, V, We, L, C>
 {
     /// Creates a cache holding up to `capacity` in weight, split evenly over `shards` shards.
     pub fn new(
@@ -84,7 +83,7 @@ impl<'a, K: Eq + Hash, V, We: Weighter<K, V>, L: Lifecycle<K, V>, C: LoadConvert
         shards: usize,
         weighter: We,
         lifecycle: L,
-        physical_store: Option<&'a dyn PhysicalStore<K, V>>,
+        physical_store: Option<Arc<dyn PhysicalStore<K, V>>>,
     ) -> Self
     where
         We: Clone,
@@ -112,8 +111,8 @@ impl<'a, K: Eq + Hash, V, We: Weighter<K, V>, L: Lifecycle<K, V>, C: LoadConvert
     }
 
     /// Detaches the physical_store, keeping the cached entries.
-    pub fn into_cache<'b>(self) -> PersistentStore<'b, K, V, We, L, C> {
-        PersistentStore {
+    pub fn into_cache(self) -> Self {
+        Self {
             shards: self.shards,
             hasher: self.hasher,
             lifecycle: self.lifecycle,
@@ -124,10 +123,7 @@ impl<'a, K: Eq + Hash, V, We: Weighter<K, V>, L: Lifecycle<K, V>, C: LoadConvert
     }
 
     /// Attaches `physical_store` to the entries of `cache`.
-    pub fn from_cache(
-        cache: PersistentStore<'_, K, V, We, L, C>,
-        physical_store: Option<&'a dyn PhysicalStore<K, V>>,
-    ) -> Self {
+    pub fn from_cache(cache: Self, physical_store: Option<Arc<dyn PhysicalStore<K, V>>>) -> Self {
         Self {
             shards: cache.shards,
             hasher: cache.hasher,
@@ -161,6 +157,7 @@ impl<'a, K: Eq + Hash, V, We: Weighter<K, V>, L: Lifecycle<K, V>, C: LoadConvert
         }
         let Some(physical_store) = self
             .physical_store
+            .as_deref()
             .filter(|_| !self.detached.load(Ordering::Relaxed))
         else {
             return Ok(None);
@@ -221,7 +218,7 @@ impl<'a, K: Eq + Hash, V, We: Weighter<K, V>, L: Lifecycle<K, V>, C: LoadConvert
 }
 
 /// A `Debug` that needs no bounds on the parameters.
-impl<K, V, We, L, C> Debug for PersistentStore<'_, K, V, We, L, C> {
+impl<K, V, We, L, C> Debug for PersistentStore<K, V, We, L, C> {
     /// Shows the shard count; the shards and the physical_store have no useful `Debug`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PersistentStore")
@@ -302,7 +299,7 @@ pub(crate) fn entries(changes: EvmState) -> Vec<(CacheKey, CacheVal)> {
 }
 
 /// Writes committed changes into the cache.
-impl PersistentStore<'_> {
+impl PersistentStore {
     /// Writes `entries` into what the cache holds: an entry it doesn't hold is skipped, as it loads
     /// from MDBX on its next read. A Set takes the changed slots, an empty one leaving it; any other
     /// entry is replaced.
@@ -332,17 +329,17 @@ impl PersistentStore<'_> {
 /// doesn't hold is skipped; it loads from MDBX on its next read. The cache is shared with its
 /// readers, which wait until a flush returns.
 #[derive(Debug)]
-pub struct PhysicalStoreCacheCommitter<'a> {
+pub struct PhysicalStoreCacheCommitter {
     buffered: BTreeMap<u64, EvmState>,
-    cache: &'a PersistentStore<'a>,
+    cache: Arc<PersistentStore>,
     /// What `commit` prepared: the entries to write and the accounts to drop.
     prepared: Option<(Vec<(CacheKey, CacheVal)>, Vec<CacheKey>)>,
 }
 
 /// Construction over a shared cache.
-impl<'a> PhysicalStoreCacheCommitter<'a> {
+impl PhysicalStoreCacheCommitter {
     /// Commits into `cache`.
-    pub fn new(cache: &'a PersistentStore<'a>) -> Self {
+    pub fn new(cache: Arc<PersistentStore>) -> Self {
         Self {
             buffered: BTreeMap::new(),
             cache,
@@ -352,7 +349,7 @@ impl<'a> PhysicalStoreCacheCommitter<'a> {
 }
 
 /// Buffers, prepares and flushes a block into the cache.
-impl Committer<u64, EvmState> for PhysicalStoreCacheCommitter<'_> {
+impl Committer<u64, EvmState> for PhysicalStoreCacheCommitter {
     /// Holds a batch's changes; a later call for the same batch replaces them.
     fn buffer(&mut self, batch: u64, changes: EvmState) {
         self.buffered.insert(batch, changes);
@@ -381,7 +378,7 @@ impl Committer<u64, EvmState> for PhysicalStoreCacheCommitter<'_> {
         self.cache.detached.store(true, Ordering::Relaxed);
         let mut db = StateDb::with_fallback(
             StateOverlay::new(merged, StateOverlay::copy_balance_nonce),
-            Some(self.cache),
+            Some(&*self.cache),
         );
         let reindexed = crdt
             .drain()
@@ -426,7 +423,7 @@ impl Committer<u64, EvmState> for PhysicalStoreCacheCommitter<'_> {
 }
 
 /// Serves the EVM's reads, so the persistent store is the block state's physical_store.
-impl DatabaseRef for PersistentStore<'_> {
+impl DatabaseRef for PersistentStore {
     type Error = store::Error;
 
     /// Reads the account unless it is absent or removed.

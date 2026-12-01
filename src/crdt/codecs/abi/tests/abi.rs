@@ -1,4 +1,5 @@
 use super::*;
+use alloy_primitives::{I256, U256};
 
 #[test]
 fn u256_round_trip() {

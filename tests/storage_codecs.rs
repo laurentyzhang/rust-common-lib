@@ -1,9 +1,9 @@
 use alloy_primitives::{Address, U256};
-use rust_common_lib::planner::meta;
+use rust_common_lib::orchestrator::meta;
 use rust_common_lib::{
     execution::{ApiAddress, CallHandler, U256Handler, scalar},
     namespace::{self, Namespace},
-    planner::meta::MetaFieldId as Property,
+    orchestrator::meta::MetaFieldId as Property,
 };
 use strum::IntoEnumIterator;
 

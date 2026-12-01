@@ -1,10 +1,10 @@
 use super::*;
 use crate::execution::evm::state::{StateOverlay, sharded};
 use crate::execution::{ArcologyBlockExecutorFactory, ArcologyTx, CallRouter, StateDb};
-use crate::planner::resolver::{
+use crate::orchestrator::resolver::{
     CommitDecision, CommitVerdict, ConflictDetector, accepted_ids, rejected_ids,
 };
-use crate::planner::scheduler::{Generation, JobSequence};
+use crate::orchestrator::scheduler::{Generation, JobSequence};
 use crate::store::PhysicalStore;
 use crate::store::key::Key;
 use crate::store::persistent::{ByWeight, CacheKey, CacheVal, PersistentStore};
@@ -25,8 +25,39 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// The cache in front of `store`, as the caller keeps it across blocks.
-pub(super) fn cache<DB: PhysicalStore<CacheKey, CacheVal>>(store: &DB) -> PersistentStore<'_> {
-    PersistentStore::new(1 << 20, 64, ByWeight, Default::default(), Some(store))
+pub(super) fn cache<DB: PhysicalStore<CacheKey, CacheVal> + 'static>(
+    store: Arc<DB>,
+) -> Arc<PersistentStore> {
+    Arc::new(PersistentStore::new(
+        1 << 20,
+        64,
+        ByWeight,
+        Default::default(),
+        Some(store),
+    ))
+}
+
+/// The runner a test's EVMs get for their multiprocessor jobs, over its own pool.
+pub(super) fn runner(
+    factory: &ArcologyBlockExecutorFactory<OpAlloyReceiptBuilder, OpChainHardforks>,
+) -> crate::execution::Runner {
+    let mut env: EvmEnv<OpSpecId> = EvmEnv::default();
+    env.block_env.gas_limit = 30_000_000;
+    crate::execution::workload::job_runner(
+        factory.clone(),
+        ParaBlockConfig {
+            env,
+            ctx: OpBlockExecutionCtx::default(),
+        },
+        Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap(),
+        ),
+        0,
+        None,
+    )
 }
 
 /// Builds the block state shared by a generation's sequences, as `Block::run` does.
@@ -129,14 +160,14 @@ fn scheduled_jobs_expose_their_own_deferred_phase() {
         0xff, 0xff, 0xfa, 0x50, 0x60, 32, 0x60, 0, 0xf3,
     ]);
     let code = Bytecode::new_raw(code.into());
-    let fallback = StateDb::new(EvmState::from_iter([(
+    let fallback = Arc::new(StateDb::new(EvmState::from_iter([(
         contract,
         Account::from(AccountInfo {
             code_hash: code.hash_slow(),
             code: Some(code),
             ..Default::default()
         }),
-    )]));
+    )])));
     let jobs = [(1, true), (2, false)]
         .into_iter()
         .map(|(id, is_deferred)| {
@@ -149,7 +180,13 @@ fn scheduled_jobs_expose_their_own_deferred_phase() {
         jobs,
         nonce_offsets: Vec::new(),
     }
-    .run(&factory, &fallback, env, OpBlockExecutionCtx::default())
+    .run(
+        &factory,
+        &fallback,
+        env,
+        OpBlockExecutionCtx::default(),
+        &runner(&factory),
+    )
     .unwrap();
     for (outcome, expected) in outcomes.iter_mut().zip([true, false]) {
         let executed = outcome.result_and_state().as_ref().unwrap();
@@ -229,10 +266,12 @@ fn parallel_storage_reads_do_not_conflict() {
         env,
         ctx: OpBlockExecutionCtx::default(),
     };
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(2)
-        .build()
-        .unwrap();
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap(),
+    );
     let contract = Address::repeat_byte(0x99);
     // SLOAD(0), POP, STOP. Neither transaction writes storage.
     let code = Bytecode::new_raw(Bytes::from_static(&[0x60, 0, 0x54, 0x50, 0]));
@@ -247,7 +286,7 @@ fn parallel_storage_reads_do_not_conflict() {
             U256::ZERO,
             EvmStorageSlot::new(U256::from(value), Default::default()),
         );
-        let fallback = StateDb::new(EvmState::from_iter([(contract, account)]));
+        let fallback = Arc::new(StateDb::new(EvmState::from_iter([(contract, account)])));
         let generation = Generation::new(
             [0, 1]
                 .into_iter()
@@ -260,7 +299,8 @@ fn parallel_storage_reads_do_not_conflict() {
                 &config,
                 &pool,
                 &mut ConflictDetector::new(),
-                block_state(&fallback),
+                block_state(fallback.clone()),
+                &runner(&factory),
             )
             .map(|(raws, state)| (raws, state.into_inner()))
             .unwrap();
@@ -287,7 +327,7 @@ fn parallel_storage_reads_do_not_conflict() {
 
 #[test]
 fn single_sequence_gets_accepted_verdicts_from_checker() {
-    use crate::planner::resolver::Checker;
+    use crate::orchestrator::resolver::Checker;
 
     let factory = ArcologyBlockExecutorFactory::new(
         OpAlloyReceiptBuilder::default(),
@@ -307,10 +347,12 @@ fn single_sequence_gets_accepted_verdicts_from_checker() {
             nonce_offsets: Vec::new(),
         }],
     };
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap();
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap(),
+    );
     let mut checker = ConflictDetector::new();
     let (outcomes, _) = generation
         .run(
@@ -319,6 +361,7 @@ fn single_sequence_gets_accepted_verdicts_from_checker() {
             &pool,
             &mut checker,
             block_state(StateDb::default()),
+            &runner(&factory),
         )
         .map(|(raws, state)| (raws, state.into_inner()))
         .unwrap();
@@ -340,13 +383,13 @@ fn sequence_nonce_offsets_are_local_and_checked() {
     for (nonce, offset, expected) in [(7, 0, Some(8)), (7, 2, Some(10)), (u64::MAX, 1, None)] {
         let job = job(1, Address::repeat_byte(0x99));
         let caller = Address::from(job.sender);
-        let fallback = StateDb::new(EvmState::from_iter([(
+        let fallback = Arc::new(StateDb::new(EvmState::from_iter([(
             caller,
             Account::from(AccountInfo {
                 nonce,
                 ..Default::default()
             }),
-        )]));
+        )])));
         let mut sequence = JobSequence {
             jobs: vec![job],
             nonce_offsets: vec![Default::default()],
@@ -358,6 +401,7 @@ fn sequence_nonce_offsets_are_local_and_checked() {
             &fallback,
             env.clone(),
             OpBlockExecutionCtx::default(),
+            &runner(&factory),
         );
         if let Some(expected) = expected {
             let (mut outcomes, committed) = result.unwrap();
@@ -410,10 +454,12 @@ fn detects_conflicts_in_serial_and_parallel_generations_without_reusing_records(
 
     let persistent = Arc::new(StateDb::new(state.clone()));
     for workers in [1, 2] {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(workers)
-            .build()
-            .unwrap();
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap(),
+        );
         let mut checker = ConflictDetector::new();
         let order = if workers == 1 { [2, 1] } else { [1, 2] };
         let generation = Generation {
@@ -431,7 +477,8 @@ fn detects_conflicts_in_serial_and_parallel_generations_without_reusing_records(
                 &config,
                 &pool,
                 &mut checker,
-                block_state(&persistent),
+                block_state(persistent.clone()),
+                &runner(&factory),
             )
             .map(|(raws, state)| (raws, state.into_inner()))
             .unwrap();
@@ -492,7 +539,7 @@ fn detects_conflicts_in_serial_and_parallel_generations_without_reusing_records(
         assert!(
             conflicts
                 .iter()
-                .any(|(_, reason)| matches!(reason, crate::planner::resolver::Reason::AccessConflict(key, _) if *key == Key::Storage(contract, U256::ZERO)))
+                .any(|(_, reason)| matches!(reason, crate::orchestrator::resolver::Reason::AccessConflict(key, _) if *key == Key::Storage(contract, U256::ZERO)))
         );
 
         let generation = Generation {
@@ -502,17 +549,18 @@ fn detects_conflicts_in_serial_and_parallel_generations_without_reusing_records(
             }],
         };
 
-        let fallback = StateDb::with_fallback(
+        let fallback = Arc::new(StateDb::with_fallback(
             StateOverlay::new(committed_state, StateOverlay::copy_balance_nonce),
-            Some(&persistent),
-        );
+            Some(persistent.clone()),
+        ));
         let (mut outcomes, committed_state) = generation
             .run(
                 &factory,
                 &config,
                 &pool,
                 &mut checker,
-                block_state(&fallback),
+                block_state(fallback.clone()),
+                &runner(&factory),
             )
             .map(|(raws, state)| (raws, state.into_inner()))
             .unwrap();
@@ -535,13 +583,13 @@ fn detects_conflicts_in_serial_and_parallel_generations_without_reusing_records(
             U256::from(2)
         );
 
-        let mut planner = Planner::new(StateDb::new(state.clone()), Default::default());
+        let mut planner = planner::Greedy::new(StateDb::new(state.clone()), Default::default());
         let (outcomes, committed) = ArcologyParaBlockExecutor::execute_block(
             &factory,
             &config,
             &pool,
             &|_, _| {},
-            &cache(&*persistent),
+            &cache(persistent.clone()),
             &mut planner,
             [job(1, contract).tx, job(2, contract).tx],
             &mut |_| {},
@@ -560,7 +608,8 @@ fn detects_conflicts_in_serial_and_parallel_generations_without_reusing_records(
         );
         assert!(pairs(&outcomes).is_empty());
         let selector = job(1, contract).meta.id.selector;
-        let count = crate::planner::meta::MetaFieldId::ConflictIndex.slot(contract, selector, 0);
+        let count =
+            crate::orchestrator::meta::MetaFieldId::ConflictIndex.slot(contract, selector, 0);
         assert!(!committed[&contract].storage.contains_key(&count));
         assert_eq!(planner.db.storage(contract, count).unwrap(), U256::ZERO);
         assert_eq!(
@@ -595,7 +644,7 @@ fn commits_all_conflict_free_parallel_jobs() {
             }),
         )
     }));
-    let fallback = StateDb::new(state);
+    let fallback = Arc::new(StateDb::new(state));
     let mut checker = ConflictDetector::new();
     let generation = Generation {
         sequences: contracts
@@ -607,17 +656,20 @@ fn commits_all_conflict_free_parallel_jobs() {
             })
             .collect(),
     };
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(2)
-        .build()
-        .unwrap();
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap(),
+    );
     let (outcomes, committed_state) = generation
         .run(
             &factory,
             &config,
             &pool,
             &mut checker,
-            block_state(&fallback),
+            block_state(fallback.clone()),
+            &runner(&factory),
         )
         .map(|(raws, state)| (raws, state.into_inner()))
         .unwrap();
@@ -654,18 +706,20 @@ fn block_execution_carries_the_environment_block_number_into_ids() {
         env,
         ctx: OpBlockExecutionCtx::default(),
     };
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap();
-    let fallback = StateDb::default();
-    let mut planner = Planner::new(StateDb::default(), Default::default());
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap(),
+    );
+    let fallback = Arc::new(StateDb::default());
+    let mut planner = planner::Greedy::new(StateDb::default(), Default::default());
     let (mut outcomes, _) = ArcologyParaBlockExecutor::execute_block(
         &factory,
         &config,
         &pool,
         &|_, _| {},
-        &cache(&fallback),
+        &cache(fallback.clone()),
         &mut planner,
         [job(1, Address::repeat_byte(0x99)).tx],
         &mut |_| {},
@@ -689,7 +743,7 @@ fn block_execution_carries_the_environment_block_number_into_ids() {
 
 #[test]
 fn deposits_run_in_order_and_preserve_storage_and_sender_nonces() {
-    use crate::planner::meta::MetaFieldId;
+    use crate::orchestrator::meta::MetaFieldId;
     use alloy_evm::revm::state::EvmStorageSlot;
 
     let factory = ArcologyBlockExecutorFactory::new(
@@ -720,13 +774,15 @@ fn deposits_run_in_order_and_preserve_storage_and_sender_nonces() {
         EvmStorageSlot::new(U256::from(1), Default::default()),
     );
     let state = EvmState::from_iter([(contract, account)]);
-    let fallback = StateDb::new(state.clone());
+    let fallback = Arc::new(StateDb::new(state.clone()));
     for workers in [1, 2] {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(workers)
-            .build()
-            .unwrap();
-        let mut planner = Planner::new(StateDb::new(state.clone()), Default::default());
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap(),
+        );
+        let mut planner = planner::Greedy::new(StateDb::new(state.clone()), Default::default());
         let caller = Address::from(job(1, contract).sender);
         let mut jobs = [job(1, contract), job(1, contract)];
         for (index, job) in jobs.iter_mut().enumerate() {
@@ -741,9 +797,10 @@ fn deposits_run_in_order_and_preserve_storage_and_sender_nonces() {
                 &config,
                 &pool,
                 &|_, gas| cumulative.borrow_mut().push(gas),
-                &cache(&fallback),
+                &cache(fallback.clone()),
                 &mut planner,
                 &mut |_| {},
+                &runner(&factory),
             )
             .unwrap();
         assert_eq!(outcomes.len(), 2);
@@ -785,7 +842,7 @@ fn deposits_run_in_order_and_preserve_storage_and_sender_nonces() {
 fn sequence_keeps_api_transitions_for_rejected_suffixes() {
     use crate::crdt::state::{Status, Tracked};
     use crate::execution::{ApiAddress, IU256, U256Handler, output::ExecutionOutput, scalar};
-    use crate::planner::resolver::Checker;
+    use crate::orchestrator::resolver::Checker;
     use alloy_evm::revm::state::EvmStorageSlot;
     use alloy_sol_types::SolCall;
 
@@ -813,10 +870,12 @@ fn sequence_keeps_api_transitions_for_rejected_suffixes() {
         env,
         ctx: OpBlockExecutionCtx::default(),
     };
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap();
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap(),
+    );
     let caller = Address::from(job(1, api).sender);
     let handle = Address::with_last_byte(7);
     let key = crate::execution::scalar::KeyCodec::encode(
@@ -833,7 +892,7 @@ fn sequence_keeps_api_transitions_for_rejected_suffixes() {
         slots.max,
         EvmStorageSlot::new(U256::from(100), Default::default()),
     );
-    let fallback = StateDb::new(EvmState::from_iter([(caller, account)]));
+    let fallback = Arc::new(StateDb::new(EvmState::from_iter([(caller, account)])));
 
     for reject_last in [false, true] {
         let jobs = [2, 3, 5]
@@ -881,7 +940,7 @@ fn sequence_keeps_api_transitions_for_rejected_suffixes() {
         let (mut outcomes, committed) = Generation {
             sequences: vec![JobSequence {
                 jobs,
-                nonce_offsets: vec![crate::planner::scheduler::sender::SenderNonceOffset {
+                nonce_offsets: vec![crate::orchestrator::scheduler::sender::SenderNonceOffset {
                     sender: caller.into_array(),
                     offset: 2,
                 }],
@@ -892,7 +951,8 @@ fn sequence_keeps_api_transitions_for_rejected_suffixes() {
             &config,
             &pool,
             &mut checker,
-            block_state(&fallback),
+            block_state(fallback.clone()),
+            &runner(&factory),
         )
         .map(|(raws, state)| (raws, state.into_inner()))
         .unwrap();
@@ -963,10 +1023,12 @@ fn execution_errors_are_reported_without_committing_state() {
             nonce_offsets: Vec::new(),
         }],
     };
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap();
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap(),
+    );
     let mut checker = ConflictDetector::new();
     let result = generation.run(
         &factory,
@@ -974,8 +1036,95 @@ fn execution_errors_are_reported_without_committing_state() {
         &pool,
         &mut checker,
         block_state(StateDb::default()),
+        &runner(&factory),
     );
     assert!(matches!(result, Err(error) if error.to_string().contains(
         "transaction gas limit 100001 is more than blocks available gas 100000"
     )));
+}
+
+/// A job's multiprocessor `run` reads the sequence's earlier transactions through the shared
+/// overlay: the first transaction writes 42, the second's job reads it back.
+#[test]
+fn a_run_reads_the_sequences_earlier_transactions() {
+    use crate::execution::{ApiAddress, IMultiprocessor};
+    use alloy_sol_types::SolCall;
+
+    let factory = ArcologyBlockExecutorFactory::new(
+        OpAlloyReceiptBuilder::default(),
+        OpChainHardforks::op_mainnet(),
+        ArcologyEvmFactory::try_new(CallRouter::new()).unwrap(),
+    );
+    let mut env: EvmEnv<OpSpecId> = EvmEnv::default();
+    env.block_env.gas_limit = 1_000_000;
+    // With calldata it stores 42 in slot 0; without, it returns slot 0.
+    let contract = Address::repeat_byte(0x99);
+    let code = Bytecode::new_raw(
+        vec![
+            0x36, 0x60, 0x0f, 0x57, 0x60, 0, 0x54, 0x60, 0, 0x52, 0x60, 0x20, 0x60, 0, 0xf3, 0x5b,
+            0x60, 0x2a, 0x60, 0, 0x55, 0x00,
+        ]
+        .into(),
+    );
+    let fallback = Arc::new(StateDb::new(EvmState::from_iter([(
+        contract,
+        Account::from(AccountInfo {
+            code_hash: code.hash_slow(),
+            code: Some(code),
+            ..Default::default()
+        }),
+    )])));
+    let call = |id: u64, to: Address, input: Bytes| {
+        let caller = Address::with_last_byte(0x10);
+        let tx = OpTxEnvelope::from(TxDeposit {
+            from: caller,
+            to: TxKind::Call(to),
+            gas_limit: 100_000,
+            input,
+            ..Default::default()
+        });
+        let env = ArcologyTx::from_recovered_tx(&tx, caller);
+        Job::new(
+            ID {
+                job: id - 1,
+                ..ID::new(0, id)
+            },
+            (env, Recovered { tx, signer: caller }),
+        )
+    };
+    let run = IMultiprocessor::runCall {
+        jobs: vec![IMultiprocessor::Job {
+            target: contract,
+            data: Bytes::new(),
+        }],
+    }
+    .abi_encode();
+    let jobs = vec![
+        call(1, contract, Bytes::from_static(&[1])),
+        call(2, ApiAddress::Multiprocessor.address(), run.into()),
+    ];
+
+    let (mut outcomes, _) = JobSequence {
+        jobs,
+        nonce_offsets: Vec::new(),
+    }
+    .run(
+        &factory,
+        &fallback,
+        env,
+        OpBlockExecutionCtx::default(),
+        &runner(&factory),
+    )
+    .unwrap();
+
+    let executed = outcomes[1].result_and_state().as_ref().unwrap();
+    assert!(executed.result.is_success());
+    let results =
+        IMultiprocessor::runCall::abi_decode_returns(executed.result.output().unwrap()).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].success);
+    assert_eq!(
+        results[0].returnData,
+        Bytes::from(U256::from(42).to_be_bytes::<32>())
+    );
 }

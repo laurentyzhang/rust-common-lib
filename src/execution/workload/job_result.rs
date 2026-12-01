@@ -1,4 +1,4 @@
-use crate::planner::meta;
+use crate::orchestrator::meta;
 use std::collections::HashMap;
 
 use alloy_evm::block::BlockExecutionError;
@@ -19,7 +19,7 @@ use crate::{
         value::ValueSnapshots,
     },
     namespace,
-    planner::resolver::{CommitDecision, CommitVerdict},
+    orchestrator::resolver::{CommitDecision, CommitVerdict},
 };
 use alloy_primitives::{Address, Bytes, I256, U256};
 

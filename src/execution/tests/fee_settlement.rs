@@ -1,11 +1,11 @@
-use super::generation_tests::{block_state, cache};
+use super::generation_tests::{block_state, cache, runner};
 use crate::execution::evm::state::StateOverlay;
 use crate::execution::{
     ArcologyBlockExecutorFactory, ArcologyEvmFactory, ArcologyTx, CallRouter, JobResult,
     ParaBlockConfig, Recorder, StateDb,
     workload::{Generation, ID, Job, JobSequence},
 };
-use crate::planner::resolver::{CommitDecision, CommitVerdict, ConflictDetector};
+use crate::orchestrator::resolver::{CommitDecision, CommitVerdict, ConflictDetector};
 use alloy_evm::{
     EvmEnv, EvmFactory, FromRecoveredTx, RecoveredTx,
     block::BlockExecutorFactory,
@@ -19,6 +19,7 @@ use alloy_op_hardforks::OpChainHardforks;
 use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
 use op_alloy::consensus::{OpTxEnvelope, OpTypedTransaction};
 use op_revm::{OpSpecId, constants::*};
+use std::sync::Arc;
 
 const FUNDS: u64 = 10_000_000;
 
@@ -133,16 +134,18 @@ fn parallel_conflicts_keep_every_fee_and_nonce() {
             Bytes::from_static(&[0x60, 0, 0x54, 0x60, 1, 0x01, 0x60, 0, 0x55, 0]),
         ),
     );
-    let fallback = StateDb::new(state);
+    let fallback = Arc::new(StateDb::new(state));
     let config = ParaBlockConfig {
         env: env(beneficiary),
         ctx: OpBlockExecutionCtx::default(),
     };
     for workers in [1, 3] {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(workers)
-            .build()
-            .unwrap();
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap(),
+        );
         let mut generation = Generation {
             sequences: callers
                 .into_iter()
@@ -166,7 +169,8 @@ fn parallel_conflicts_keep_every_fee_and_nonce() {
                 &config,
                 &pool,
                 &mut ConflictDetector::new(),
-                block_state(&fallback),
+                block_state(fallback.clone()),
+                &runner(&factory),
             )
             .map(|(raws, state)| (raws, state.into_inner()))
             .unwrap();
@@ -301,23 +305,25 @@ fn rejected_funding_does_not_leak_into_later_fee_balances() {
 #[test]
 fn planner_rejects_blocks_exceeding_total_gas_limit() {
     use crate::execution::ArcologyParaBlockExecutor;
-    use crate::planner::Planner;
+    use crate::orchestrator::planner;
 
     let factory = factory();
     let callers = [Address::repeat_byte(0x11), Address::repeat_byte(0x22)];
-    let fallback = StateDb::new(EvmState::from_iter(
+    let fallback = Arc::new(StateDb::new(EvmState::from_iter(
         callers.map(|caller| (caller, account(FUNDS, Bytes::new()))),
-    ));
+    )));
     let mut env = env(Address::repeat_byte(0x88));
     env.block_env.gas_limit = 30_000;
     let config = ParaBlockConfig {
         env,
         ctx: OpBlockExecutionCtx::default(),
     };
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(2)
-        .build()
-        .unwrap();
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap(),
+    );
 
     for count in [1, 2] {
         let transactions = callers[..count].iter().map(|&caller| {
@@ -337,13 +343,13 @@ fn planner_rejects_blocks_exceeding_total_gas_limit() {
                 Recovered { tx, signer: caller },
             )
         });
-        let mut planner = Planner::new(StateDb::default(), Default::default());
+        let mut planner = planner::Greedy::new(StateDb::default(), Default::default());
         let result = ArcologyParaBlockExecutor::execute_block(
             &factory,
             &config,
             &pool,
             &|_, _| {},
-            &cache(&fallback),
+            &cache(fallback.clone()),
             &mut planner,
             transactions,
             &mut |_| {},
@@ -367,10 +373,10 @@ fn planner_rejects_blocks_exceeding_total_gas_limit() {
 #[test]
 fn single_sequence_respects_total_gas_limit() {
     let caller = Address::repeat_byte(0x11);
-    let fallback = StateDb::new(EvmState::from_iter([(
+    let fallback = Arc::new(StateDb::new(EvmState::from_iter([(
         caller,
         account(FUNDS, Bytes::new()),
-    )]));
+    )])));
     let mut env = env(Address::repeat_byte(0x88));
     env.block_env.gas_limit = 30_000;
     let mut checker = ConflictDetector::new();
@@ -404,17 +410,20 @@ fn single_sequence_respects_total_gas_limit() {
         .collect();
     let mut generation = Generation::new(vec![JobSequence::new(jobs)]);
     generation.assign_ids(0);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap();
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap(),
+    );
     let (outcomes, _) = generation
         .run(
             &factory(),
             &config,
             &pool,
             &mut checker,
-            block_state(&fallback),
+            block_state(fallback.clone()),
+            &runner(&factory()),
         )
         .map(|(raws, state)| (raws, state.into_inner()))
         .unwrap();
