@@ -92,7 +92,7 @@ fn a_runner_commits_blocks_to_mdbx_and_the_cache_with_their_state_root() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
     committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
     let mut runner = SyncBlockRunner {
         factory: ArcologyBlockExecutorFactory::new(
@@ -108,7 +108,6 @@ fn a_runner_commits_blocks_to_mdbx_and_the_cache_with_their_state_root() {
         ),
         set_cumulative: ignore_cumulative,
         planner: planner::Greedy::new(StateDb::default(), Default::default()),
-        store: store.clone(),
         committer,
     };
 
@@ -168,7 +167,15 @@ fn a_runner_commits_blocks_to_mdbx_and_the_cache_with_their_state_root() {
         let mut accounts = Vec::new();
         for address in addresses {
             let stored = mdbx.basic_ref(address).unwrap();
-            assert_eq!(store.basic_ref(address).unwrap(), stored);
+            assert_eq!(
+                runner
+                    .committer
+                    .reader()
+                    .unwrap()
+                    .basic_ref(address)
+                    .unwrap(),
+                stored
+            );
             if let Some(info) = stored {
                 let account = TrieAccount {
                     nonce: info.nonce,
@@ -232,7 +239,7 @@ fn a_runner_starts_from_a_genesis_file() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
     committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
     let mut runner = SyncBlockRunner {
         factory: ArcologyBlockExecutorFactory::new(
@@ -248,7 +255,6 @@ fn a_runner_starts_from_a_genesis_file() {
         ),
         set_cumulative: ignore_cumulative,
         planner: planner::Greedy::new(StateDb::default(), Default::default()),
-        store: store.clone(),
         committer,
     };
 
@@ -348,7 +354,7 @@ fn concurrent_payments_to_a_new_address_both_land() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
     committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
     let mut runner = SyncBlockRunner {
         factory: ArcologyBlockExecutorFactory::new(
@@ -364,7 +370,6 @@ fn concurrent_payments_to_a_new_address_both_land() {
         ),
         set_cumulative: ignore_cumulative,
         planner: planner::Greedy::new(StateDb::default(), Default::default()),
-        store: store.clone(),
         committer,
     };
     let (alice, bob, fresh) = (address(0xaa, 0), address(0xaa, 1), address(0xdd, 0));
@@ -399,7 +404,14 @@ fn concurrent_payments_to_a_new_address_both_land() {
         U256::from(3_000)
     );
     assert_eq!(
-        store.basic_ref(fresh).unwrap().unwrap().balance,
+        runner
+            .committer
+            .reader()
+            .unwrap()
+            .basic_ref(fresh)
+            .unwrap()
+            .unwrap()
+            .balance,
         U256::from(3_000)
     );
 }

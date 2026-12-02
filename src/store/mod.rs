@@ -1,4 +1,5 @@
 pub mod committer;
+pub mod concurrent;
 pub mod error;
 pub mod key;
 #[cfg(feature = "mdbx")]

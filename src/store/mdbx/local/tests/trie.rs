@@ -52,9 +52,9 @@ fn proofs_of_native_and_crdt_slots_verify_against_the_root() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
     committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
-    let mut commit = |batch: u64, changes: EvmState| {
+    let commit = |committer: &mut PersistentStoreCommitter, batch: u64, changes: EvmState| {
         committer.buffer(batch, changes);
         committer.stage(vec![batch]).unwrap();
         let root = committer.commit().unwrap().unwrap();
@@ -62,10 +62,10 @@ fn proofs_of_native_and_crdt_slots_verify_against_the_root() {
         root
     };
     // Runs `f` over the store as one batch and returns its changes.
-    let run = |f: &dyn Fn(&mut StateDb<&PersistentStore>)| {
+    let run = |cache: &PersistentStore, f: &dyn Fn(&mut StateDb<&PersistentStore>)| {
         let mut db = StateDb::with_fallback(
             StateOverlay::new(EvmState::default(), StateOverlay::add_balance_nonce_deltas),
-            Some(&*store),
+            Some(cache),
         );
         f(&mut db);
         db.into_inner()
@@ -100,11 +100,15 @@ fn proofs_of_native_and_crdt_slots_verify_against_the_root() {
     contract.mark_touch();
     contract.storage.insert(U256::from(1), slot(0, 10));
     contract.storage.insert(U256::from(2), slot(0, 20));
-    let first = commit(1, EvmState::from_iter([(alice, eoa), (owner, contract)]));
+    let first = commit(
+        &mut committer,
+        1,
+        EvmState::from_iter([(alice, eoa), (owner, contract)]),
+    );
 
     // Batch 2, CRDT under the contract: a Set of 10, 20 and 30, and the bounds of a U256 and an
     // I256 scalar.
-    let crdt_init = run(&|db| {
+    let crdt_init = run(&committer.reader().unwrap(), &|db| {
         for element in [10, 20, 30] {
             set::Indexer::insert(db, owner, SET, U256::from(element)).unwrap();
         }
@@ -123,11 +127,11 @@ fn proofs_of_native_and_crdt_slots_verify_against_the_root() {
         i256.store(db, owner, &bounds, &mut Recorder::new(0))
             .unwrap();
     });
-    commit(2, crdt_init);
+    commit(&mut committer, 2, crdt_init);
 
     // Batch 3 changes every type: native slot 1 to 11 and slot 2 cleared, the Set loses 20 and
     // gains 40, the U256 scalar adds 5 and the I256 one subtracts 7.
-    let mut native = run(&|_| {});
+    let mut native = run(&committer.reader().unwrap(), &|_| {});
     let mut updated = Account::from(AccountInfo {
         nonce: 1,
         code_hash: code.hash_slow(),
@@ -138,8 +142,8 @@ fn proofs_of_native_and_crdt_slots_verify_against_the_root() {
     updated.storage.insert(U256::from(1), slot(10, 11));
     updated.storage.insert(U256::from(2), slot(20, 0));
     native.insert(owner, updated);
-    commit(3, native);
-    let crdt_update = run(&|db| {
+    commit(&mut committer, 3, native);
+    let crdt_update = run(&committer.reader().unwrap(), &|db| {
         set::Indexer::remove(db, owner, SET, U256::from(20)).unwrap();
         set::Indexer::insert(db, owner, SET, U256::from(40)).unwrap();
         let (mut state, _) = u256.load::<U256, _>(db, owner).unwrap();
@@ -151,7 +155,7 @@ fn proofs_of_native_and_crdt_slots_verify_against_the_root() {
         i256.store(db, owner, &state, &mut Recorder::new(0))
             .unwrap();
     });
-    let root = commit(4, crdt_update);
+    let root = commit(&mut committer, 4, crdt_update);
     assert_ne!(root, first);
 
     // The contract's proof covers every slot each type keeps in MDBX, including cleared ones.
@@ -201,9 +205,10 @@ fn proofs_of_native_and_crdt_slots_verify_against_the_root() {
     assert_eq!(proved(i256.neg_delta), U256::ZERO);
 
     // The proved scalar slots decode to the values the batches left.
+    let store = committer.reader().unwrap();
     let mut db = StateDb::with_fallback(
         StateOverlay::new(EvmState::default(), StateOverlay::add_balance_nonce_deltas),
-        Some(&store),
+        Some(&*store),
     );
     let (state, _) = u256.load::<U256, _>(&mut db, owner).unwrap();
     assert_eq!(
@@ -320,7 +325,7 @@ fn proofs_verify_across_two_blocks_that_rewrite_slots() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
     committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
     let mut runner = SyncBlockRunner {
         factory: ArcologyBlockExecutorFactory::new(
@@ -336,7 +341,6 @@ fn proofs_verify_across_two_blocks_that_rewrite_slots() {
         ),
         set_cumulative: ignore_cumulative,
         planner: planner::Greedy::new(StateDb::default(), Default::default()),
-        store: store.clone(),
         committer,
     };
 
@@ -422,7 +426,12 @@ fn proofs_verify_across_two_blocks_that_rewrite_slots() {
         for ((key, storage), value) in keys.iter().zip(&proof.storage_proofs).zip(expected) {
             assert_eq!(storage.value, U256::from(value));
             assert_eq!(
-                store.storage_ref(contract, *key).unwrap(),
+                runner
+                    .committer
+                    .reader()
+                    .unwrap()
+                    .storage_ref(contract, *key)
+                    .unwrap(),
                 U256::from(value)
             );
         }
@@ -472,7 +481,7 @@ fn concurrent_adds_to_a_zero_based_scalar_land_within_the_bounds() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
     committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
     let api = ApiAddress::U256.address();
     let mut router = CallRouter::new();
@@ -491,7 +500,6 @@ fn concurrent_adds_to_a_zero_based_scalar_land_within_the_bounds() {
         ),
         set_cumulative: ignore_cumulative,
         planner: planner::Greedy::new(StateDb::default(), Default::default()),
-        store: store.clone(),
         committer,
     };
 
@@ -610,7 +618,12 @@ fn concurrent_adds_to_a_zero_based_scalar_land_within_the_bounds() {
         for ((field, storage), value) in fields.iter().zip(&proof.storage_proofs).zip(expected) {
             assert_eq!(storage.value, U256::from(value), "block {block}");
             assert_eq!(
-                store.storage_ref(contract, *field).unwrap(),
+                runner
+                    .committer
+                    .reader()
+                    .unwrap()
+                    .storage_ref(contract, *field)
+                    .unwrap(),
                 U256::from(value),
                 "block {block}"
             );

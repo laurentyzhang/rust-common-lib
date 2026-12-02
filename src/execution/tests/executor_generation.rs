@@ -1128,3 +1128,122 @@ fn a_run_reads_the_sequences_earlier_transactions() {
         Bytes::from(U256::from(42).to_be_bytes::<32>())
     );
 }
+
+/// Sequences subtracting from a U256 that an earlier generation left a pending +100 in are both
+/// accepted: they read the block state merged, so each one's record counts only its own -40.
+#[test]
+fn sequences_over_an_earlier_generations_delta_count_only_their_own() {
+    use crate::execution::{ApiAddress, IU256, U256Handler, scalar};
+    use crate::namespace::Namespace;
+    use alloy_evm::revm::state::EvmStorageSlot;
+    use alloy_sol_types::SolCall;
+
+    let api = ApiAddress::U256.address();
+    let mut router = CallRouter::new();
+    router.register(api, U256Handler).unwrap();
+    let factory = ArcologyBlockExecutorFactory::new(
+        OpAlloyReceiptBuilder::default(),
+        OpChainHardforks::op_mainnet(),
+        ArcologyEvmFactory::try_new(router).unwrap(),
+    );
+    let mut env = EvmEnv::default();
+    env.cfg_env.spec = OpSpecId::BEDROCK;
+    let config = ParaBlockConfig {
+        env,
+        ctx: OpBlockExecutionCtx::default(),
+    };
+
+    // Forwards its calldata to the U256 API and reverts if that call fails, so the contract owns
+    // the U256.
+    let contract = Address::repeat_byte(0x99);
+    let mut forward = vec![
+        0x36, 0x60, 0x00, 0x60, 0x00, 0x37, // CALLDATACOPY(0, 0, CALLDATASIZE)
+        0x60, 0x00, 0x60, 0x00, 0x36, 0x60, 0x00, 0x60, 0x00, // out 0/0, in 0/size, value 0
+        0x73, // PUSH20 api
+    ];
+    forward.extend_from_slice(api.as_slice());
+    forward.extend_from_slice(&[
+        0x5a, 0xf1, // CALL(GAS, ...)
+        0x60, 0x2e, 0x57, // JUMPI to the STOP on success
+        0x60, 0x00, 0x60, 0x00, 0xfd, // REVERT(0, 0)
+        0x5b, 0x00, // JUMPDEST STOP
+    ]);
+    let code = Bytecode::new_raw(Bytes::from(forward));
+    let key = scalar::KeyCodec::encode(
+        Namespace::U256,
+        scalar::Property::Value as u8,
+        Address::with_last_byte(7),
+    );
+    let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::U256, key));
+    let mut account = Account::from(AccountInfo {
+        nonce: 1,
+        code_hash: code.hash_slow(),
+        code: Some(code),
+        ..Default::default()
+    });
+    // The U256 is bounded by 100 and holds +100 pending, as an earlier generation leaves it.
+    let slot = |value: u64| EvmStorageSlot::new(U256::from(value), Default::default());
+    account.storage.insert(slots.max, slot(100));
+    account.storage.insert(slots.pos_delta, slot(100));
+    let persistent = Arc::new(StateDb::new(EvmState::from_iter([(contract, account)])));
+
+    let input: Bytes = IU256::subCall {
+        key: key.into(),
+        delta: U256::from(40),
+    }
+    .abi_encode()
+    .into();
+    let sub = |id: u64| {
+        let caller = Address::with_last_byte(id as u8 + 0x10);
+        let tx = OpTxEnvelope::from(TxDeposit {
+            from: caller,
+            to: TxKind::Call(contract),
+            gas_limit: 100_000,
+            input: input.clone(),
+            ..Default::default()
+        });
+        let env = ArcologyTx::from_recovered_tx(&tx, caller);
+        Job::new(
+            ID {
+                sequence: id,
+                ..ID::new(0, id)
+            },
+            (env, Recovered { tx, signer: caller }),
+        )
+    };
+    let generation = Generation {
+        sequences: [1, 2]
+            .into_iter()
+            .map(|id| JobSequence {
+                jobs: vec![sub(id)],
+                nonce_offsets: Vec::new(),
+            })
+            .collect(),
+    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+
+    let (outcomes, committed) = generation
+        .run(
+            &factory,
+            &config,
+            &pool,
+            &mut ConflictDetector::new(),
+            block_state(persistent),
+            &runner(&factory),
+        )
+        .map(|(raws, state)| (raws, state.into_inner()))
+        .unwrap();
+
+    assert!(
+        outcomes
+            .iter()
+            .all(|raw| raw.verdict.decision == CommitDecision::Accepted)
+    );
+    assert_eq!(
+        committed[&contract].storage[&slots.neg_delta].present_value(),
+        U256::from(80)
+    );
+}

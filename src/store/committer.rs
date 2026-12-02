@@ -6,7 +6,9 @@ use alloy_evm::revm::state::EvmState;
 use alloy_primitives::B256;
 use rayon::prelude::*;
 
+use crate::store::persistent::PersistentStore;
 use crate::store::traits::Committer;
+use std::sync::Arc;
 
 /// Commits a block into the persistent store through every registered committer, such as the
 /// cache's and MDBX's, all fed the same batches, prepared and flushed in parallel.
@@ -56,11 +58,17 @@ impl Committer<u64, EvmState> for PersistentStoreCommitter {
         Ok(roots.into_iter().flatten().next())
     }
 
-    /// Flushes every committer in parallel with consensus's answer and returns the first error;
-    /// nothing may read until it returns.
+    /// Flushes every committer in parallel with consensus's answer and returns the first error.
     fn flush(&mut self, accept: bool) -> Result<(), store::Error> {
         self.committers
             .par_iter_mut()
             .try_for_each(|committer| committer.flush(accept))
+    }
+
+    /// Returns the store of the first committer that shares one.
+    fn reader(&self) -> Option<Arc<PersistentStore>> {
+        self.committers
+            .iter()
+            .find_map(|committer| committer.reader())
     }
 }

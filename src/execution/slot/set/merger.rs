@@ -97,7 +97,8 @@ impl ApplyDelta for Applier {
 
     /// Writes the delta into the pending changes, which keep growing until the persistent store
     /// applies them: the base's additions and removals stay, less the cancelled and restored ones,
-    /// and the new ones join, each element once. The committed elements stay unchanged.
+    /// and the new ones join, each element once; a removal of a base addition cancels it. The
+    /// committed elements stay unchanged.
     fn apply<S: SlotStore>(
         store: &mut S,
         owner: Address,
@@ -133,6 +134,19 @@ impl ApplyDelta for Applier {
             let base_removals: Vec<U256> =
                 removals.decode(|key| store.read(owner, key).map_err(database))?;
 
+            // A removal of one of the base's additions, which merged reads see as committed,
+            // cancels that addition instead.
+            let mut new_removals = delta.removals.remove(&set).unwrap_or_default();
+            let withdrawn: HashSet<U256> = base
+                .iter()
+                .enumerate()
+                .filter(|&(at, element)| {
+                    !bits.get(at / 256).is_some_and(|bits| bits.bit(at % 256))
+                        && new_removals.remove(element)
+                })
+                .map(|(_, &element)| element)
+                .collect();
+
             // The base's uncancelled additions, then the new ones in (block, generation, sequence,
             // job) order, each element once.
             let mut seen = HashSet::<U256>::default();
@@ -141,6 +155,7 @@ impl ApplyDelta for Applier {
                 .enumerate()
                 .filter(|&(at, &element)| {
                     !bits.get(at / 256).is_some_and(|bits| bits.bit(at % 256))
+                        && !withdrawn.contains(&element)
                         && !delta.cancelled.contains(&KeyCodec::element(
                             Property::Added,
                             set,
@@ -159,7 +174,6 @@ impl ApplyDelta for Applier {
                 .filter(|&element| seen.insert(element))
                 .collect();
             // The removals stay ordered by index position.
-            let new_removals = delta.removals.remove(&set).unwrap_or_default();
             let mut removed = Vec::new();
             for element in base_removals
                 .iter()
@@ -178,11 +192,16 @@ impl ApplyDelta for Applier {
             removed.dedup();
             let removed: Vec<U256> = removed.into_iter().map(|(_, element)| element).collect();
 
-            // Cancelled and restored flags clear; a re-added element's flag is set again below.
+            // Cancelled, withdrawn and restored flags clear; a re-added element's flag is set again
+            // below.
             for &key in delta.cancelled.iter().chain(&delta.restored) {
                 if KeyCodec::decode(key).is_some_and(|(owned, ..)| owned == set) {
                     store.write(owner, key, U256::ZERO).map_err(database)?;
                 }
+            }
+            for &element in &withdrawn {
+                let flag = KeyCodec::element(Property::Added, set, element);
+                store.write(owner, flag, U256::ZERO).map_err(database)?;
             }
             if !bits.is_empty() {
                 for word in 0..=bits.len() as u64 {

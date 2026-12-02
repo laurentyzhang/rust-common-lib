@@ -91,73 +91,80 @@ fn cached_set(cache: &PersistentStore) -> Vec<(Property, U256)> {
 #[test]
 fn the_cache_commits_deltas_into_its_index_without_holes() {
     let store = store();
-    let cache = Arc::new(<PersistentStore>::new(
+    let mut committer = PhysicalStoreCacheCommitter::new(Arc::new(<PersistentStore>::new(
         1 << 20,
         64,
         ByWeight,
         Default::default(),
         Some(Arc::new(store)),
-    ));
-    let mut committer = PhysicalStoreCacheCommitter::new(cache.clone());
-    let read = |key: U256| cache.storage_ref(OWNER, key).unwrap();
+    )));
+    let read = |committer: &PhysicalStoreCacheCommitter, key: U256| {
+        committer.reader().unwrap().storage_ref(OWNER, key).unwrap()
+    };
     let index = KeyCodec::delta(Property::Index, SET);
     let position = |element: u64| KeyCodec::element(Property::Position, SET, U256::from(element));
 
     // Batch 1 removes 10.
-    let first = batch(&cache, false, 10);
+    let first = batch(&committer.reader().unwrap(), false, 10);
     committer.buffer(1, first);
     committer.stage(vec![1]).unwrap();
     committer.commit().unwrap();
     committer.flush(true).unwrap();
     // The index is rebuilt without the hole, and the deltas are gone.
-    assert_eq!(read(KeyCodec::length(SET)), U256::from(1));
-    assert_eq!(read(index.key(0).unwrap()), U256::from(32));
-    assert_eq!(read(index.key(1).unwrap()), U256::from(20));
-    assert_eq!(read(position(20)), U256::from(1));
-    assert_eq!(read(position(10)), U256::ZERO);
-    assert!(cached_set(&cache).iter().all(|(property, _)| {
-        matches!(
-            property,
-            Property::Length | Property::Index | Property::Position | Property::Indexed
-        )
-    }));
+    assert_eq!(read(&committer, KeyCodec::length(SET)), U256::from(1));
+    assert_eq!(read(&committer, index.key(0).unwrap()), U256::from(32));
+    assert_eq!(read(&committer, index.key(1).unwrap()), U256::from(20));
+    assert_eq!(read(&committer, position(20)), U256::from(1));
+    assert_eq!(read(&committer, position(10)), U256::ZERO);
+    assert!(
+        cached_set(&committer.reader().unwrap())
+            .iter()
+            .all(|(property, _)| {
+                matches!(
+                    property,
+                    Property::Length | Property::Index | Property::Position | Property::Indexed
+                )
+            })
+    );
 
     // A block consensus rejects is prepared and discarded: the cache stays as it was.
-    let discarded = batch(&cache, true, 30);
+    let discarded = batch(&committer.reader().unwrap(), true, 30);
     committer.buffer(2, discarded);
     committer.commit().unwrap();
     committer.flush(false).unwrap();
-    assert_eq!(read(KeyCodec::length(SET)), U256::from(1));
-    assert_eq!(read(position(30)), U256::ZERO);
+    assert_eq!(read(&committer, KeyCodec::length(SET)), U256::from(1));
+    assert_eq!(read(&committer, position(30)), U256::ZERO);
 
     // Batches 3 and 4 run against the same base and both add: each element lands once, in batch
     // order.
-    let third = batch(&cache, true, 30);
-    let fourth = batch(&cache, true, 40);
+    let third = batch(&committer.reader().unwrap(), true, 30);
+    let fourth = batch(&committer.reader().unwrap(), true, 40);
     committer.buffer(3, third);
     committer.buffer(4, fourth);
     committer.stage(vec![3, 4]).unwrap();
     committer.commit().unwrap();
     committer.flush(true).unwrap();
-    assert_eq!(read(KeyCodec::length(SET)), U256::from(3));
+    assert_eq!(read(&committer, KeyCodec::length(SET)), U256::from(3));
     for (at, element) in [(1, 20), (2, 30), (3, 40)] {
-        assert_eq!(read(index.key(at).unwrap()), U256::from(element));
-        assert_eq!(read(position(element)), U256::from(at));
+        assert_eq!(
+            read(&committer, index.key(at).unwrap()),
+            U256::from(element)
+        );
+        assert_eq!(read(&committer, position(element)), U256::from(at));
     }
 }
 
 #[test]
 fn a_write_skips_sets_the_cache_does_not_hold() {
     let store = store();
-    let cache = Arc::new(<PersistentStore>::new(
+    let mut cache = <PersistentStore>::new(
         1 << 20,
         1,
         ByWeight,
         Default::default(),
         Some(Arc::new(store)),
-    ));
-    let cached =
-        |cache: &PersistentStore, key: &CacheKey| cache.shards[0].read().unwrap().contains_key(key);
+    );
+    let cached = |cache: &PersistentStore, key: &CacheKey| cache.shards[0].contains_key(key);
     let length = KeyCodec::length(SET);
 
     // An entry not cached is skipped, a Set or a plain slot alike: it loads from the store.
@@ -215,7 +222,57 @@ fn a_scalar_delta_reads_as_zero_and_is_never_loaded() {
         cache.storage_ref(OWNER, slots.value).unwrap(),
         U256::from(3)
     );
-    let shard = cache.shards[0].read().unwrap();
-    assert!(!shard.contains_key(&CacheKey::Slot(OWNER, slots.pos_delta)));
-    assert!(shard.contains_key(&CacheKey::Slot(OWNER, slots.value)));
+    let held = |key: U256| {
+        cache
+            .held_with(&CacheKey::Slot(OWNER, key), |_| ())
+            .is_some()
+    };
+    assert!(!held(slots.pos_delta));
+    assert!(held(slots.value));
+}
+
+#[test]
+fn a_flush_merges_what_readers_loaded_into_the_cache() {
+    let mut committer = PhysicalStoreCacheCommitter::new(Arc::new(<PersistentStore>::new(
+        1 << 20,
+        1,
+        ByWeight,
+        Default::default(),
+        Some(Arc::new(store())),
+    )));
+    let key = CacheKey::Set(OWNER, SET);
+
+    // A read loads SET into the layer, not the cache.
+    let reader = committer.reader().unwrap();
+    assert_eq!(
+        reader.storage_ref(OWNER, KeyCodec::length(SET)).unwrap(),
+        U256::from(2)
+    );
+    assert!(!reader.shards[0].contains_key(&key));
+    drop(reader);
+
+    // A flush, even of a rejected block, moves it into the cache and empties the layer.
+    committer.commit().unwrap();
+    committer.flush(false).unwrap();
+    let reader = committer.reader().unwrap();
+    assert!(reader.shards[0].contains_key(&key));
+    assert_eq!(reader.loaded.held_with(&key, |_| ()), None);
+}
+
+#[test]
+fn a_flush_fails_while_a_reader_holds_the_cache() {
+    let mut committer = PhysicalStoreCacheCommitter::new(Arc::new(<PersistentStore>::new(
+        1 << 20,
+        1,
+        ByWeight,
+        Default::default(),
+        Some(Arc::new(store())),
+    )));
+    let reader = committer.reader().unwrap();
+
+    committer.commit().unwrap();
+    assert!(committer.flush(false).is_err());
+    drop(reader);
+    committer.commit().unwrap();
+    assert!(committer.flush(false).is_ok());
 }

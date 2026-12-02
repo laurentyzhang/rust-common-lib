@@ -1,10 +1,13 @@
-use super::{Applier, Converter, Delta, Indexer, KeyCodec, Property};
+use super::{Applier, Converter, Delta, Indexer, KeyCodec, Pending, Property};
+use crate::execution::evm::state::StateOverlay;
 use crate::execution::{
     ApiAddress, ApplyDelta, CallInput, CallOutput, CallRouter, CallScheme, EvmStateCommitter,
     FormatConverter, ISet, Recorder, SetHandler, StateDb,
 };
+use crate::execution::{CrdtSlot, slot::Loaded};
 use crate::orchestrator::scheduler::ID;
 use crate::store::SlotStore;
+use crate::store::{self, concurrent, persistent::CacheKey};
 use alloy_evm::{
     EvmInternals,
     revm::{
@@ -596,4 +599,116 @@ fn the_same_addition_from_two_states_is_indexed_once() {
     let mut next = reload(db.inner());
     assert_eq!(elements(&mut next, set), vec![1, 2, 3, 4]);
     assert_eq!(length(&mut next, set), U256::from(4));
+}
+
+#[test]
+fn pending_changes_read_as_the_applied_set() {
+    let set = B256::repeat_byte(4);
+    let id = KeyCodec::derive_key(set.into());
+    let mut journal = sequence(set, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    // Removals at the start and around the middle, a restored removal, a cancelled addition.
+    for (element, insert) in [
+        (4, false),
+        (6, false),
+        (1, false),
+        (2, false),
+        (2, true),
+        (20, true),
+        (22, true),
+        (22, false),
+        (21, true),
+    ] {
+        assert!(stage(&mut journal, set, element, insert));
+    }
+    let live = elements(&mut journal, set);
+    assert_eq!(live, vec![2, 3, 5, 7, 8, 20, 21]);
+
+    // The committed slots stay as they are; the pending changes are read over them.
+    let pending = with_internals(&mut journal, |internals| {
+        Pending::load(internals, OWNER, id).unwrap()
+    });
+    let mut read = |key| {
+        with_internals(&mut journal, |internals| internals.read(OWNER, key))
+            .map_err(|error| store::Error::Database(format!("{error:?}")))
+    };
+    let mut merged = |key| pending.read(key, &mut read).unwrap();
+    let index = KeyCodec::delta(Property::Index, id);
+    let position = |element: u64| KeyCodec::element(Property::Position, id, U256::from(element));
+    assert_eq!(merged(KeyCodec::length(id)), U256::from(7));
+    assert_eq!(merged(KeyCodec::indexed(id)), U256::from(1));
+    assert_eq!(merged(index.key(0).unwrap()), U256::from(7 * 32));
+    let order: Vec<u64> = (1..=8)
+        .map(|at| merged(index.key(at).unwrap()).to::<u64>())
+        .collect();
+    assert_eq!(order, [2, 3, 5, 7, 8, 20, 21, 0]);
+    for (rank, &element) in live.iter().enumerate() {
+        assert_eq!(merged(position(element)), U256::from(rank + 1));
+    }
+    for element in [1, 4, 6, 22] {
+        assert_eq!(merged(position(element)), U256::ZERO);
+    }
+}
+
+#[test]
+fn nested_layers_read_each_levels_changes_over_the_level_below() {
+    let set = B256::repeat_byte(5);
+    let id = KeyCodec::derive_key(set.into());
+    // Level 1: committed 1..=6, 2 removed and 10 added, all pending.
+    let mut journal = sequence(set, &[1, 2, 3, 4, 5, 6]);
+    assert!(stage(&mut journal, set, 2, false));
+    assert!(stage(&mut journal, set, 10, true));
+    let outer = concurrent::Layer::<_, CrdtSlot, CacheKey, Loaded>::new(
+        StateDb::new(journal.inner.state.clone()),
+        1,
+    );
+
+    // Level 2 reads level 1 as committed: it removes 4 and level 1's 10, and adds 11.
+    let mut child = StateDb::with_fallback(
+        StateOverlay::new(EvmState::default(), StateOverlay::copy_balance_nonce),
+        Some(outer),
+    );
+    for element in [4, 10] {
+        assert!(Indexer::remove(&mut child, OWNER, id, U256::from(element)).unwrap());
+    }
+    assert!(Indexer::insert(&mut child, OWNER, id, U256::from(11)).unwrap());
+    // Level 2's own pending changes hold only its own.
+    let (added, removals): (Vec<U256>, Vec<U256>) = (
+        KeyCodec::delta(Property::DeltaAdded, id)
+            .decode(|key| child.read(OWNER, key))
+            .unwrap(),
+        KeyCodec::delta(Property::PendingRemovals, id)
+            .decode(|key| child.read(OWNER, key))
+            .unwrap(),
+    );
+    assert_eq!(added, [U256::from(11)]);
+    assert_eq!(removals, [U256::from(4), U256::from(10)]);
+
+    // Through level 2's layer, a reader sees committed + level 1 + level 2.
+    let inner = concurrent::Layer::<_, CrdtSlot, CacheKey, Loaded>::new(child, 1);
+    let mut reader = StateDb::with_fallback(
+        StateOverlay::new(EvmState::default(), StateOverlay::copy_balance_nonce),
+        Some(inner),
+    );
+    let live: Vec<u64> = (0..)
+        .map_while(|at| Indexer::at(&mut reader, OWNER, id, U256::from(at)).unwrap())
+        .map(|element| element.to::<u64>())
+        .collect();
+    assert_eq!(live, [1, 3, 5, 6, 11]);
+    assert_eq!(
+        Indexer::length(&mut reader, OWNER, id).unwrap(),
+        U256::from(5)
+    );
+    for (element, position) in [
+        (1, 1),
+        (3, 2),
+        (5, 3),
+        (6, 4),
+        (11, 5),
+        (2, 0),
+        (4, 0),
+        (10, 0),
+    ] {
+        let key = KeyCodec::element(Property::Position, id, U256::from(element));
+        assert_eq!(reader.read(OWNER, key).unwrap(), U256::from(position));
+    }
 }

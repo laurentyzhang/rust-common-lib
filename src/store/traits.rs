@@ -1,4 +1,7 @@
 use alloy_primitives::{Address, B256, U256};
+use std::sync::Arc;
+
+use super::persistent::PersistentStore;
 
 pub use super::error::Error;
 
@@ -8,6 +11,14 @@ pub trait PhysicalStore<K, V>: Send + Sync {
     }
 
     fn get(&self, key: &K) -> Result<Option<V>, Error>;
+}
+
+/// An optional physical store, as a cache's concurrency layer falls back on.
+impl<K, V> PhysicalStore<K, V> for Option<Arc<dyn PhysicalStore<K, V>>> {
+    /// Reads the key from the store; nothing without one.
+    fn get(&self, key: &K) -> Result<Option<V>, Error> {
+        self.as_ref().map_or(Ok(None), |store| store.get(key))
+    }
 }
 
 /// Reads and writes 32-byte slots by owner and key, on whatever store sits underneath.
@@ -34,4 +45,9 @@ pub trait Committer<K, V> {
     /// Writes what `commit` prepared when `accept`, or discards it; either way the committer
     /// starts the next block empty.
     fn flush(&mut self, accept: bool) -> Result<(), Error>;
+    /// Shares the persistent store this committer writes, for execution to read until the next
+    /// flush; `None` when it writes none that execution reads.
+    fn reader(&self) -> Option<Arc<PersistentStore>> {
+        None
+    }
 }

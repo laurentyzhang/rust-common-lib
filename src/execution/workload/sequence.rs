@@ -12,9 +12,9 @@ use alloy_evm::{
 use alloy_op_evm::{OpBlockExecutionCtx, post_exec::PostExecEvmFactoryAdapter};
 use alloy_primitives::Address;
 use std::io::Error;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
-use crate::execution::evm::state::{StateOverlay, store::SharedState};
+use crate::execution::evm::state::{StateOverlay, sharded, store::OverlayWrite};
 use crate::execution::hooks::multiprocessor::{self, Runner};
 use crate::execution::slot::CrdtSlot;
 use crate::execution::{ArcologyEvmFactory, Recorder, StateDb};
@@ -144,7 +144,8 @@ impl<Tx> JobSequence<Tx> {
     }
 
     /// Executes jobs in a shared sequence gas pool and carries their state forward locally. Each
-    /// job's EVM gets the multiprocessor's parent reader over the same state, and `runner`.
+    /// job's EVM reads the sequence's state, which its multiprocessor jobs read too through the
+    /// parent reader, and gets `runner`; once they all end, the state takes the job's changes.
     pub(super) fn execute<F, Fallback>(
         self,
         factory: &F,
@@ -172,15 +173,10 @@ impl<Tx> JobSequence<Tx> {
             return Ok((Vec::new(), EvmState::default()));
         }
 
-        let overlay = SharedState(Arc::new(RwLock::new(self.offset_nonce(fallback)?)));
-
+        let mut overlay = sharded::Sharded::<1>::new();
+        overlay.write_accounts(self.offset_nonce(fallback)?);
         // Keep completed transaction changes local for subsequent jobs.
-        let mut seq_db = StateDb::with_fallback(
-            StateOverlay::new(overlay.clone(), StateOverlay::copy_balance_nonce),
-            Some(fallback.clone()),
-        );
-        // The same state for the multiprocessor's jobs, read through the shared overlay.
-        let parent = multiprocessor::parent(StateDb::with_fallback(
+        let mut seq_db = Arc::new(StateDb::with_fallback(
             StateOverlay::new(overlay, StateOverlay::copy_balance_nonce),
             Some(fallback.clone()),
         ));
@@ -194,20 +190,35 @@ impl<Tx> JobSequence<Tx> {
                     job.id
                 )));
             }
+            // The job's changes over the sequence's state.
+            let mut tx_db = StateDb::with_fallback(
+                StateOverlay::new(EvmState::default(), StateOverlay::copy_balance_nonce),
+                Some(seq_db.clone()),
+            );
             let result = {
                 let mut evm = factory.evm_factory().create_evm_with_inspector(
-                    &mut seq_db,
+                    &mut tx_db,
                     env.clone(),
                     Recorder::new(job.id.global),
                 );
                 let precompiles = evm.precompiles_mut();
-                precompiles.parent = Some(parent.clone());
+                precompiles.parent = Some(multiprocessor::parent(seq_db.clone()));
                 precompiles.runner = Some(runner.clone());
                 let mut executor = factory.create_executor(evm, ctx.clone());
                 job.run(&mut executor)
             };
-
-            if let Some(error) = seq_db.commit_error() {
+            if let Some(error) = tx_db.commit_error() {
+                return Err(Error::other(format!(
+                    "failed to commit job {:?}. {error}",
+                    result.id
+                )));
+            }
+            // Its readers have ended, so the sequence's state takes its changes without a lock.
+            let changes = tx_db.into_inner();
+            let state = Arc::get_mut(&mut seq_db)
+                .ok_or_else(|| Error::other("a reader still holds the sequence's state"))?;
+            state.commit(changes);
+            if let Some(error) = state.commit_error() {
                 return Err(Error::other(format!(
                     "failed to commit job {:?}. {error}",
                     result.id
@@ -217,8 +228,9 @@ impl<Tx> JobSequence<Tx> {
             raws.push(result);
         }
 
-        drop(parent);
-        Ok((raws, seq_db.into_inner()))
+        let state = Arc::into_inner(seq_db)
+            .ok_or_else(|| Error::other("a reader still holds the sequence's state"))?;
+        Ok((raws, state.into_inner()))
     }
 
     /// Applies job transitions in order and returns the sequence state ready to commit.

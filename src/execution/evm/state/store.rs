@@ -3,7 +3,6 @@
 
 use alloy_evm::revm::state::{Account, Bytecode, EvmState, EvmStorageSlot};
 use alloy_primitives::{Address, B256, U256};
-use std::sync::{Arc, RwLock};
 
 /// Read side of the storage behind a `StateOverlay`; `StateDb` reads through it.
 pub trait OverlayRead {
@@ -141,72 +140,6 @@ impl OverlayWrite for EvmState {
             *current = account;
             current.storage.extend(storage);
         }
-    }
-}
-
-/// A sequence's overlay, shared by its `StateDb` and the multiprocessor's parent reader, so the
-/// reader sees the sequence's earlier transactions. Reads take the read lock and writes the write
-/// lock; they never contend, as jobs read only during a `run`, before its transaction commits.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SharedState(pub(crate) Arc<RwLock<EvmState>>);
-
-/// Reads under the read lock.
-impl OverlayRead for SharedState {
-    /// Reads the account entry.
-    fn account<R>(&self, address: Address, f: impl FnOnce(Option<&Account>) -> R) -> R {
-        self.0.read().unwrap().account(address, f)
-    }
-
-    /// Reads the slot from the account's storage.
-    fn slot<R>(
-        &self,
-        address: Address,
-        key: U256,
-        f: impl FnOnce(Option<&EvmStorageSlot>) -> R,
-    ) -> R {
-        self.0.read().unwrap().slot(address, key, f)
-    }
-
-    /// Searches every account for the code.
-    fn code(&self, code_hash: B256) -> Option<Bytecode> {
-        self.0.read().unwrap().code(code_hash)
-    }
-}
-
-/// Writes under the write lock.
-impl OverlayWrite for SharedState {
-    /// Updates the account entry, inserting `init()` if absent.
-    fn account_mut<R>(
-        &mut self,
-        address: Address,
-        init: impl FnOnce() -> Account,
-        f: impl FnOnce(&mut Account) -> R,
-    ) -> R {
-        self.0.write().unwrap().account_mut(address, init, f)
-    }
-
-    /// Updates the slot in the account's storage, inserting `init()` if absent.
-    fn slot_mut<R>(
-        &mut self,
-        address: Address,
-        key: U256,
-        init: impl FnOnce() -> EvmStorageSlot,
-        f: impl FnOnce(&mut EvmStorageSlot) -> R,
-    ) -> R {
-        self.0.write().unwrap().slot_mut(address, key, init, f)
-    }
-
-    /// Returns the state; the readers are gone once the sequence ends.
-    fn into_evm_state(self) -> EvmState {
-        Arc::into_inner(self.0)
-            .expect("a sequence's readers end with it")
-            .into_inner()
-            .unwrap()
-    }
-
-    /// Writes the accounts as the plain state does.
-    fn write_accounts(&mut self, accounts: EvmState) {
-        self.0.write().unwrap().write_accounts(accounts);
     }
 }
 

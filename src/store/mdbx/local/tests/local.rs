@@ -141,7 +141,7 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
     committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
     let run = |cache: &PersistentStore, insert: bool, element: u64| {
         let mut block_db = StateDb::with_fallback(
@@ -170,22 +170,28 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
     let cached = |cache: &PersistentStore, key: U256| cache.storage_ref(owner, key).unwrap();
 
     // Batch 1 removes 20: MDBX holds the list 10.
-    let first = run(&store, false, 20);
+    let first = run(&committer.reader().unwrap(), false, 20);
     commit(&mut committer, vec![(1, first)], vec![1]);
     assert_eq!(stored(KeyCodec::head(set)), U256::from(10));
     assert_eq!(stored(KeyCodec::tail(set)), U256::from(10));
     assert_eq!(stored(node(10)), U256::ZERO);
     assert_eq!(stored(KeyCodec::indexed(set)), U256::ZERO);
     assert_eq!(stored(KeyCodec::length(set)), U256::from(1));
-    assert_eq!(cached(&store, KeyCodec::length(set)), U256::from(1));
+    assert_eq!(
+        cached(&committer.reader().unwrap(), KeyCodec::length(set)),
+        U256::from(1)
+    );
 
     // Batch 3 adds 20 back: MDBX holds 10 → 20 again.
-    let third = run(&store, true, 20);
+    let third = run(&committer.reader().unwrap(), true, 20);
     commit(&mut committer, vec![(3, third)], vec![3]);
     assert_eq!(stored(node(10)), U256::from(20));
     assert_eq!(stored(KeyCodec::tail(set)), U256::from(20));
     assert_eq!(stored(KeyCodec::length(set)), U256::from(2));
-    assert_eq!(cached(&store, KeyCodec::length(set)), U256::from(2));
+    assert_eq!(
+        cached(&committer.reader().unwrap(), KeyCodec::length(set)),
+        U256::from(2)
+    );
 
     // Batches 4 and 5 run against the same base and both add; a cache that never read SET skips
     // it and loads it whole from MDBX afterwards.
@@ -196,9 +202,9 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
         Default::default(),
         Some(mdbx.clone()),
     ));
-    let mut cold = PhysicalStoreCacheCommitter::new(cold_store.clone());
-    let fourth = run(&store, true, 40);
-    let fifth = run(&store, true, 50);
+    let mut cold = PhysicalStoreCacheCommitter::new(cold_store);
+    let fourth = run(&committer.reader().unwrap(), true, 40);
+    let fifth = run(&committer.reader().unwrap(), true, 50);
     for (batch, changes) in [(4, &fourth), (5, &fifth)] {
         cold.buffer(batch, changes.clone());
     }
@@ -211,11 +217,11 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
     }
     assert_eq!(stored(KeyCodec::tail(set)), U256::from(50));
     assert_eq!(stored(KeyCodec::length(set)), U256::from(4));
-    for cache in [&store, &cold_store] {
-        assert_eq!(cached(cache, KeyCodec::length(set)), U256::from(4));
+    for cache in [committer.reader().unwrap(), cold.reader().unwrap()] {
+        assert_eq!(cached(&cache, KeyCodec::length(set)), U256::from(4));
         for (at, element) in [(1, 10), (2, 20), (3, 40), (4, 50)] {
             let position = KeyCodec::element(Property::Position, set, U256::from(element));
-            assert_eq!(cached(cache, position), U256::from(at));
+            assert_eq!(cached(&cache, position), U256::from(at));
         }
     }
 }
@@ -251,9 +257,16 @@ fn an_account_created_over_a_funded_address_loads_its_slots_from_mdbx() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
     committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
-    assert!(store.basic_ref(owner).unwrap().is_some());
+    assert!(
+        committer
+            .reader()
+            .unwrap()
+            .basic_ref(owner)
+            .unwrap()
+            .is_some()
+    );
 
     // A block creates a contract there whose constructor writes the slot.
     let mut created = Account::from(AccountInfo {
@@ -274,7 +287,10 @@ fn an_account_created_over_a_funded_address_loads_its_slots_from_mdbx() {
 
     // Later reads load the slot from MDBX instead of treating the account as created.
     assert_eq!(mdbx.storage_ref(owner, key).unwrap(), U256::from(7));
-    assert_eq!(store.storage_ref(owner, key).unwrap(), U256::from(7));
+    assert_eq!(
+        committer.reader().unwrap().storage_ref(owner, key).unwrap(),
+        U256::from(7)
+    );
 }
 
 #[test]
@@ -310,7 +326,7 @@ fn committers_fold_scalar_deltas_and_keep_bounds() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
     committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
     let run = |cache: &PersistentStore, f: &dyn Fn(&mut StateDb<&PersistentStore>)| {
         let mut db = StateDb::with_fallback(
@@ -328,7 +344,7 @@ fn committers_fold_scalar_deltas_and_keep_bounds() {
     };
 
     // One block sets the bounds, the next adds 5.
-    let init = run(&store, &|db| {
+    let init = run(&committer.reader().unwrap(), &|db| {
         let state = crdt::Scalar::<U256> {
             min: U256::from(10),
             max: U256::from(100),
@@ -339,7 +355,7 @@ fn committers_fold_scalar_deltas_and_keep_bounds() {
             .unwrap();
     });
     commit(&mut committer, 1, init);
-    let add = run(&store, &|db| {
+    let add = run(&committer.reader().unwrap(), &|db| {
         let (mut state, _) = slots.load::<U256, _>(db, owner).unwrap();
         state.delta = Some(DeltaOp::Add(U256::from(5)));
         slots
@@ -357,7 +373,10 @@ fn committers_fold_scalar_deltas_and_keep_bounds() {
         (slots.neg_delta, 0),
     ] {
         assert_eq!(mdbx.storage_ref(owner, key).unwrap(), U256::from(value));
-        assert_eq!(store.storage_ref(owner, key).unwrap(), U256::from(value));
+        assert_eq!(
+            committer.reader().unwrap().storage_ref(owner, key).unwrap(),
+            U256::from(value)
+        );
     }
 }
 
@@ -379,7 +398,7 @@ fn committed_state_root_matches_the_reference_root() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store.clone())));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
     committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
     let (a, b, c) = (
         Address::repeat_byte(0x61),

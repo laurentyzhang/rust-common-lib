@@ -1,7 +1,10 @@
 use super::{JobResult, JobSequence, ReceiptStatus, TransactionGasLimit};
+use crate::execution::CrdtSlot;
 use crate::execution::evm::state::sharded;
 use crate::execution::hooks::multiprocessor::Runner;
+use crate::execution::slot::Loaded;
 use crate::orchestrator::scheduler::sender::{Sender, SenderNonceOffset};
+use crate::store::{concurrent, persistent::CacheKey};
 use alloy_evm::{
     EvmFactory,
     block::{BlockExecutorFactory, ExecutableTxParts},
@@ -32,8 +35,9 @@ impl<Tx> Default for Generation<Tx> {
 }
 
 impl<Tx> Generation<Tx> {
-    /// Runs each parallel sequence with its own gas budget against the block `state`, then folds
-    /// the finalized sequence states into it and returns it.
+    /// Runs each parallel sequence with its own gas budget against the block `state`, read merged:
+    /// the earlier generations' pending changes as committed values. Then folds the finalized
+    /// sequence states into it, their CRDT changes joining its pending changes, and returns it.
     pub fn run<F, Fallback, const N: usize>(
         self,
         factory: &F,
@@ -62,8 +66,12 @@ impl<Tx> Generation<Tx> {
             + TransactionGasLimit
             + ExecutableTxParts<<F::EvmFactory as EvmFactory>::Tx, F::Transaction>,
     {
-        // Shared by the sequences and their multiprocessor readers until they all end.
-        let state = Arc::new(state);
+        // Shared through a merging concurrency layer by the sequences and their multiprocessor
+        // readers until they all end.
+        let state = Arc::new(concurrent::Layer::<_, CrdtSlot, CacheKey, Loaded>::new(
+            state,
+            self.sequences.len().max(1),
+        ));
         // Execute sequences in parallel while preserving their planned order.
         let results: Result<Vec<_>, Error> = pool.install(|| {
             self.sequences
@@ -111,7 +119,9 @@ impl<Tx> Generation<Tx> {
             raws.extend(results);
         }
         // Fold the finalized sequence states into the block state in their scheduled order.
-        let state = Arc::into_inner(state).expect("the sequences' readers end with them");
+        let state = Arc::into_inner(state)
+            .expect("the sequences' readers end with them")
+            .into_inner();
         let mut committer = EvmStateCommitter::with_state(state);
         for (id, committed) in finalized {
             committer.buffer(id, committed);

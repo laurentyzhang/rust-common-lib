@@ -22,17 +22,15 @@ use crate::execution::{
 };
 use crate::orchestrator::planner;
 use crate::store::committer::PersistentStoreCommitter;
-use crate::store::persistent::PersistentStore;
 use crate::store::traits::Committer;
 
 /// Everything a batch needs from execution to the persistent store: the executor's inputs, the
-/// planner, the persistent store execution reads, and the committer that writes it.
+/// planner, and the committer that writes the persistent store and shares it for reading.
 pub struct SyncBlockRunner<F, PDB: Database, S> {
     pub factory: F,
     pub pool: Arc<ThreadPool>,
     pub set_cumulative: S,
     pub planner: planner::Greedy<PDB>,
-    pub store: Arc<PersistentStore>,
     pub committer: PersistentStoreCommitter,
 }
 
@@ -53,8 +51,9 @@ where
     F::Receipt: Clone + Send + ReceiptStatus,
     S: Fn(&mut F::Receipt, u64),
 {
-    /// Executes `transactions` as the batch numbered by the block env over `store`, buffers its
-    /// changes in the committer, and commits it; returns the results and the state root.
+    /// Executes `transactions` as the batch numbered by the block env over the store the committer
+    /// shares, buffers its changes in the committer, and commits it; returns the results and the
+    /// state root.
     pub fn run<TxEnv, R>(
         &mut self,
         config: &ParaBlockConfig<F>,
@@ -76,6 +75,10 @@ where
             .number
             .try_into()
             .map_err(|_| Error::other("block number exceeds u64"))?;
+        let store = self
+            .committer
+            .reader()
+            .ok_or_else(|| Error::other("no committer shares a persistent store"))?;
         // The persistent store takes each generation's merged transitions as they come, to
         // prefetch for them; the block's final changes replace them.
         let committer = &mut self.committer;
@@ -84,11 +87,13 @@ where
             config,
             &self.pool,
             &self.set_cumulative,
-            &self.store,
+            &store,
             &mut self.planner,
             transactions,
             &mut |changes| committer.buffer(batch, changes),
         )?;
+        // Released before the flush, which needs the only handle on the store.
+        drop(store);
         committer.buffer(batch, changes);
         let root = self
             .commit_block(vec![batch])
@@ -97,8 +102,7 @@ where
     }
 
     /// At block end, stages `accepted` (a placeholder), prepares the block for its state root, and
-    /// flushes it as if consensus accepted that root; returns the root. Nothing may read until it
-    /// returns.
+    /// flushes it as if consensus accepted that root; returns the root.
     pub fn commit_block(&mut self, accepted: Vec<u64>) -> Result<Option<B256>, store::Error> {
         self.committer.stage(accepted)?;
         let root = self.committer.commit()?;

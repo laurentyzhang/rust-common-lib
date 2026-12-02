@@ -1,9 +1,12 @@
 //! Multiprocessor hook: runs a batch of calls in parallel inside the calling transaction.
 
 use super::ArcologyPrecompiles;
-use crate::execution::{RecorderOutput, StateDb, evm::state::StateOverlay};
+use crate::execution::{
+    CrdtSlot, RecorderOutput, StateDb, evm::state::StateOverlay, slot::Loaded, workload::ID,
+};
+use crate::store::{concurrent, persistent::CacheKey};
 use alloy_evm::{
-    Database,
+    Database, EvmInternals,
     env::BlockEnvironment,
     revm::{
         Context, DatabaseRef, Journal,
@@ -155,13 +158,17 @@ where
         return revert();
     };
 
-    // The caller's transaction state over its parent, copied once and shared by all jobs.
-    let view = Arc::new(StateDb::with_fallback(
-        StateOverlay::new(
-            context.journaled_state.inner.state.clone(),
-            StateOverlay::copy_balance_nonce,
+    // The caller's transaction state over its parent, copied once and shared by all jobs through a
+    // concurrency layer, which gives them every CRDT's pending changes as committed values.
+    let view = self::parent(concurrent::Layer::<_, CrdtSlot, CacheKey, Loaded>::new(
+        StateDb::with_fallback(
+            StateOverlay::new(
+                context.journaled_state.inner.state.clone(),
+                StateOverlay::copy_balance_nonce,
+            ),
+            Some(parent),
         ),
-        Some(parent),
+        MAX_JOBS,
     ));
     let origin = context.tx.caller();
     let Some((outcomes, changes, accesses, logs)) =
@@ -170,7 +177,23 @@ where
         return revert();
     };
     precompiles.api_reads.merge_output(accesses);
-    merge(&mut context.journaled_state, origin, changes, logs)?;
+    // Reading merged values, the jobs' CRDT slots hold only their own changes: these join the
+    // caller's pending changes, after the rest is written.
+    let mut crdt = CrdtSlot::default();
+    let native = crdt
+        .merge_delta_from(ID::default(), changes)
+        .map_err(|error| format!("{error:?}"))?;
+    merge(&mut context.journaled_state, origin, native, logs)?;
+    let mut internals = EvmInternals::new(
+        &mut context.journaled_state,
+        &context.block,
+        &context.cfg,
+        &context.tx,
+    );
+    for (owner, sets, scalars) in crdt.drain() {
+        CrdtSlot::apply_owner(&mut internals, owner, sets, scalars)
+            .map_err(|error| format!("{error:?}"))?;
+    }
 
     // Every job's gas is charged, whatever its verdict or outcome.
     let gas = outcomes
@@ -181,12 +204,11 @@ where
     finish(PrecompileOutput::new(gas, output.into(), inputs.reservoir))
 }
 
-/// Writes the jobs' merged changes and logs into the caller's journal, so a revert of the caller
-/// undoes them. Balances, nonces, code, creations and changed slots take the jobs' values; CRDT
-/// slots too, since the jobs merged their deltas over the caller's state, so the values hold the
-/// caller's pending deltas plus theirs. The origin keeps its nonce: only the jobs' deposits bumped
-/// it. Under EIP-6780 a job destroys only an account it created, so a destroyed one keeps only
-/// its balance and the touch.
+/// Writes the jobs' merged changes, CRDT slots aside, and logs into the caller's journal, so a
+/// revert of the caller undoes them. Balances, nonces, code, creations and changed slots take the
+/// jobs' values. The origin keeps its nonce: only the jobs' deposits bumped it. Under EIP-6780 a
+/// job destroys only an account it created, so a destroyed one keeps only its balance and the
+/// touch.
 fn merge<DB: Database>(
     journal: &mut Journal<DB>,
     origin: Address,

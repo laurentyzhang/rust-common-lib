@@ -1,5 +1,6 @@
-//! `PersistentStore`, sharded quick_caches over a physical_store. Its defaults are the EVM form
-//! over MDBX, which keeps accounts, slots and whole Sets in the execution format.
+//! `PersistentStore`, sharded quick_caches in front of a concurrency layer over a physical store.
+//! Its defaults are the EVM form over MDBX, which keeps accounts, slots and whole Sets in the
+//! execution format.
 //!
 //! Only MDBX keeps Sets compact; the cache and every layer above hold them expanded. A Set miss
 //! expands through `Expand`. The cache holds only committed values with no pending deltas, the
@@ -10,9 +11,8 @@ use crate::store;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::hash::{BuildHasher, Hash};
-use std::marker::PhantomData;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
 
 use alloy_evm::revm::{
     DatabaseRef,
@@ -28,13 +28,14 @@ use crate::execution::evm::state::store::merge;
 use crate::execution::evm::state::{StateDb, StateOverlay, store::OverlayRead};
 use crate::execution::workload::ID;
 use crate::execution::{CrdtSlot, FormatConverter, scalar, set};
-use crate::store::SlotStore;
 use crate::store::traits::{Committer, PhysicalStore};
+use crate::store::{SlotStore, concurrent};
 
-/// Converts a missing entry from a physical_store's format into a cache's, as the cache loads it.
-pub trait LoadConverter<K, V> {
-    /// Loads `key` from `physical_store` in the cache's format; `None` when the physical_store lacks it.
-    fn load(physical_store: &dyn PhysicalStore<K, V>, key: &K) -> Result<Option<V>, store::Error>;
+/// Converts a missing entry from a fallback's format into a concurrency layer's, as the layer
+/// loads it.
+pub trait LoadConverter<DB, K, V> {
+    /// Loads `key` from `fallback` in the layer's format; `None` when the fallback lacks it.
+    fn load(fallback: &DB, key: &K) -> Result<Option<V>, store::Error>;
 }
 
 /// Loads entries as the physical_store holds them, for a physical_store in the cache's own format.
@@ -42,16 +43,18 @@ pub trait LoadConverter<K, V> {
 pub struct Plain;
 
 /// Reads the key from the physical_store unchanged.
-impl<K, V> LoadConverter<K, V> for Plain {
+impl<DB: PhysicalStore<K, V>, K, V> LoadConverter<DB, K, V> for Plain {
     /// Returns the physical_store's value as is.
-    fn load(physical_store: &dyn PhysicalStore<K, V>, key: &K) -> Result<Option<V>, store::Error> {
+    fn load(physical_store: &DB, key: &K) -> Result<Option<V>, store::Error> {
         physical_store.get(key)
     }
 }
 
-/// A cache split into shards, each a quick_cache behind its own lock, over an optional
-/// physical_store whose entries `C` converts as they load. Reads, misses and writes lock one shard.
-/// Its defaults are the persistent store execution reads: the cache over MDBX, one store to callers.
+/// A cache split into shards, each a quick_cache, in front of a concurrency layer over an optional
+/// physical store whose entries `C` converts as they load. Readers read the cache without locks;
+/// a miss goes to the layer, which loads it once for all readers and keeps it until the next
+/// flush merges it into the cache. Only a flush writes the cache, through `&mut`. Its defaults are
+/// the persistent store execution reads: the cache over MDBX, one store to callers.
 pub struct PersistentStore<
     K = CacheKey,
     V = CacheVal,
@@ -60,24 +63,28 @@ pub struct PersistentStore<
     C = Expand,
 > {
     /// The quick_caches; a key lives in the shard `index` picks.
-    shards: Box<[RwLock<unsync::Cache<K, V, We, quick_cache::DefaultHashBuilder, L>>]>,
+    shards: Box<[unsync::Cache<K, V, We, quick_cache::DefaultHashBuilder, L>]>,
     /// Picks a key's shard.
     hasher: DefaultHashBuilder,
     /// The shards' eviction policy, kept for policy state shared across shards.
     lifecycle: L,
-    /// Where misses load from, shared with its other owners.
-    physical_store: Option<Arc<dyn PhysicalStore<K, V>>>,
-    /// Set while a commit reads only what the cache holds; misses then load nothing.
+    /// The concurrency layer over the physical store, shared with its other owners: what readers
+    /// loaded from it since the last flush.
+    loaded: concurrent::Layer<Option<Arc<dyn PhysicalStore<K, V>>>, C, K, V>,
+    /// Set while a commit reads only what the store holds; misses then load nothing.
     detached: AtomicBool,
-    /// The physical_store-to-cache conversion, fixed by the type.
-    converter: PhantomData<C>,
 }
 
 /// Construction, reads with loading on a miss, and writes.
-impl<K: Eq + Hash, V, We: Weighter<K, V>, L: Lifecycle<K, V>, C: LoadConverter<K, V>>
-    PersistentStore<K, V, We, L, C>
+impl<K, V, We, L, C> PersistentStore<K, V, We, L, C>
+where
+    K: Eq + Hash + Clone,
+    We: Weighter<K, V>,
+    L: Lifecycle<K, V>,
+    C: LoadConverter<Option<Arc<dyn PhysicalStore<K, V>>>, K, V>,
 {
-    /// Creates a cache holding up to `capacity` in weight, split evenly over `shards` shards.
+    /// Creates a cache holding up to `capacity` in weight, split evenly over `shards` shards, and a
+    /// layer of as many shards.
     pub fn new(
         capacity: u64,
         shards: usize,
@@ -93,32 +100,30 @@ impl<K: Eq + Hash, V, We: Weighter<K, V>, L: Lifecycle<K, V>, C: LoadConverter<K
         Self {
             shards: (0..shards)
                 .map(|_| {
-                    RwLock::new(unsync::Cache::with(
+                    unsync::Cache::with(
                         per_shard as usize,
                         per_shard,
                         weighter.clone(),
                         Default::default(),
                         lifecycle.clone(),
-                    ))
+                    )
                 })
                 .collect(),
             hasher: DefaultHashBuilder::default(),
             lifecycle,
-            physical_store,
+            loaded: concurrent::Layer::new(physical_store, shards),
             detached: AtomicBool::new(false),
-            converter: PhantomData,
         }
     }
 
-    /// Detaches the physical_store, keeping the cached entries.
+    /// Detaches the physical store, keeping the cached and loaded entries.
     pub fn into_cache(self) -> Self {
         Self {
             shards: self.shards,
             hasher: self.hasher,
             lifecycle: self.lifecycle,
-            physical_store: None,
+            loaded: self.loaded.with_fallback(None),
             detached: AtomicBool::new(false),
-            converter: PhantomData,
         }
     }
 
@@ -128,9 +133,8 @@ impl<K: Eq + Hash, V, We: Weighter<K, V>, L: Lifecycle<K, V>, C: LoadConverter<K
             shards: cache.shards,
             hasher: cache.hasher,
             lifecycle: cache.lifecycle,
-            physical_store,
+            loaded: cache.loaded.with_fallback(physical_store),
             detached: AtomicBool::new(false),
-            converter: PhantomData,
         }
     }
 
@@ -139,50 +143,40 @@ impl<K: Eq + Hash, V, We: Weighter<K, V>, L: Lifecycle<K, V>, C: LoadConverter<K
         self.hasher.hash_one(key) as usize % self.shards.len()
     }
 
-    /// Reads `key` with `f` under its shard's read lock; on a miss, loads it from the physical_store
-    /// through `C` and keeps it, all under the shard's write lock, so only one reader loads a key.
-    /// A key the physical_store lacks, or any miss while detached, reads as `None` and is not kept.
-    pub fn get_with<R>(&self, key: &K, f: impl FnOnce(&V) -> R) -> Result<Option<R>, store::Error>
-    where
-        K: Clone,
-    {
-        let shard = &self.shards[self.index(key)];
-        if let Some(value) = shard.read().unwrap().get(key) {
+    /// Reads `key` with `f` from the cache, without locks; on a miss, from the layer, which loads
+    /// it from the physical store through `C` once for all readers. A key the physical store lacks,
+    /// or any miss while detached, reads as `None` and is not kept.
+    pub fn get_with<R>(&self, key: &K, f: impl FnOnce(&V) -> R) -> Result<Option<R>, store::Error> {
+        if let Some(value) = self.shards[self.index(key)].get(key) {
             return Ok(Some(f(value)));
         }
-        let mut shard = shard.write().unwrap();
-        // Another reader may have loaded it while this one waited for the lock.
-        if let Some(value) = shard.get(key) {
-            return Ok(Some(f(value)));
+        if self.detached.load(Ordering::Relaxed) {
+            return Ok(self.loaded.held_with(key, f));
         }
-        let Some(physical_store) = self
-            .physical_store
-            .as_deref()
-            .filter(|_| !self.detached.load(Ordering::Relaxed))
-        else {
-            return Ok(None);
-        };
-        let Some(value) = C::load(physical_store, key)? else {
-            return Ok(None);
-        };
-        let result = f(&value);
-        shard.insert(key.clone(), value);
-        Ok(Some(result))
+        self.loaded.get_with(key, f)
     }
 
-    /// Writes `updates` under each shard's write lock, every shard in parallel: `merge` gets the
+    /// Reads `key` with `f` from what the cache or the layer holds, loading nothing.
+    fn held_with<R>(&self, key: &K, f: impl FnOnce(&V) -> R) -> Option<R> {
+        match self.shards[self.index(key)].get(key) {
+            Some(value) => Some(f(value)),
+            None => self.loaded.held_with(key, f),
+        }
+    }
+
+    /// Writes `updates` through `&mut`, without locks, every shard in parallel: `merge` gets the
     /// cached value, if any, and returns what to insert for a missing key. Returns each shard's
     /// eviction record.
     pub fn flush(
-        &self,
+        &mut self,
         updates: Vec<(K, V)>,
         merge: impl Fn(Option<&mut V>, V) -> Option<V> + Sync,
     ) -> Vec<L::RequestState>
     where
-        K: Send + Sync,
-        V: Send + Sync,
-        We: Send + Sync,
-        L: Send + Sync,
+        K: Send,
+        V: Send,
+        We: Send,
+        L: Send,
         L::RequestState: Send,
     {
         let mut batches: Vec<Vec<(K, V)>> = (0..self.shards.len()).map(|_| Vec::new()).collect();
@@ -190,10 +184,9 @@ impl<K: Eq + Hash, V, We: Weighter<K, V>, L: Lifecycle<K, V>, C: LoadConverter<K
             batches[self.index(&key)].push((key, value));
         }
         self.shards
-            .par_iter()
+            .par_iter_mut()
             .zip(batches)
             .map(|(shard, batch)| {
-                let mut shard = shard.write().unwrap();
                 let mut evicted = L::RequestState::default();
                 for (key, value) in batch {
                     let inserted = match shard.get_mut(&key) {
@@ -209,10 +202,25 @@ impl<K: Eq + Hash, V, We: Weighter<K, V>, L: Lifecycle<K, V>, C: LoadConverter<K
             .collect()
     }
 
-    /// Drops `keys`, each under its shard's write lock.
-    pub fn remove(&self, keys: &[K]) {
+    /// Merges what the layer loaded into the cache and empties the layer for the next batch; the
+    /// entries are the physical_store's, so they stay valid whatever consensus decides.
+    pub fn promote(&mut self)
+    where
+        K: Send,
+        V: Send,
+        We: Send,
+        L: Send,
+        L::RequestState: Send,
+    {
+        let loaded = self.loaded.drain().collect();
+        self.flush(loaded, |_, value| Some(value));
+    }
+
+    /// Drops `keys`, without locks.
+    pub fn remove(&mut self, keys: &[K]) {
         for key in keys {
-            self.shards[self.index(key)].write().unwrap().remove(key);
+            let index = self.index(key);
+            self.shards[index].remove(key);
         }
     }
 }
@@ -303,7 +311,7 @@ impl PersistentStore {
     /// Writes `entries` into what the cache holds: an entry it doesn't hold is skipped, as it loads
     /// from MDBX on its next read. A Set takes the changed slots, an empty one leaving it; any other
     /// entry is replaced.
-    pub fn write(&self, entries: Vec<(CacheKey, CacheVal)>) -> Result<(), store::Error> {
+    pub fn write(&mut self, entries: Vec<(CacheKey, CacheVal)>) -> Result<(), store::Error> {
         self.flush(entries, |current, new| {
             match (current, new) {
                 (Some(CacheVal::Set(slots)), CacheVal::Set(new)) => {
@@ -326,8 +334,8 @@ impl PersistentStore {
 /// Commits a block into the cache in front of MDBX, in parallel with MDBX's committer, with the
 /// same buffer, commit and flush: native values as they are, CRDT values with their deltas applied
 /// and Sets reindexed. Nothing is written before consensus accepts the block. A value the cache
-/// doesn't hold is skipped; it loads from MDBX on its next read. The cache is shared with its
-/// readers, which wait until a flush returns.
+/// doesn't hold is skipped; it loads from MDBX on its next read. Execution reads the cache through
+/// `reader` between flushes; a flush needs the only handle on it.
 #[derive(Debug)]
 pub struct PhysicalStoreCacheCommitter {
     buffered: BTreeMap<u64, EvmState>,
@@ -407,18 +415,28 @@ impl Committer<u64, EvmState> for PhysicalStoreCacheCommitter {
         Ok(None)
     }
 
-    /// Writes the prepared entries and drops the prepared accounts when `accept`, or discards
-    /// them.
+    /// Merges what execution loaded into the cache, then writes the prepared entries and drops the
+    /// prepared accounts when `accept`, or discards them. Fails while a reader still holds the
+    /// cache.
     fn flush(&mut self, accept: bool) -> Result<(), store::Error> {
         self.buffered.clear();
         let prepared = self.prepared.take();
+        let cache = Arc::get_mut(&mut self.cache).ok_or_else(|| {
+            store::Error::Transition("a reader still holds the cache at flush".into())
+        })?;
+        cache.promote();
         if accept {
             let (entries, wiped) = prepared
                 .ok_or_else(|| store::Error::Transition("flush(true) before commit".into()))?;
-            self.cache.write(entries)?;
-            self.cache.remove(&wiped);
+            cache.write(entries)?;
+            cache.remove(&wiped);
         }
         Ok(())
+    }
+
+    /// Shares the cache with execution until the next flush.
+    fn reader(&self) -> Option<Arc<PersistentStore>> {
+        Some(self.cache.clone())
     }
 }
 
@@ -449,8 +467,8 @@ impl DatabaseRef for PersistentStore {
         Ok(code.unwrap_or_default())
     }
 
-    /// Reads the slot: a removed account's slots read as zero, a created one's from the cache
-    /// only. A Set's slot reads from the whole Set. A scalar's delta reads as zero without being
+    /// Reads the slot: a removed account's slots read as zero, a created one's from what the store
+    /// holds only. A Set's slot reads from the whole Set. A scalar's delta reads as zero without being
     /// loaded or kept, as the persistent store holds no deltas.
     fn storage_ref(&self, address: Address, index: U256) -> Result<U256, store::Error> {
         if scalar::KeyCodec::is_delta(index) {
@@ -478,11 +496,7 @@ impl DatabaseRef for PersistentStore {
             _ => None,
         };
         let value = match created {
-            true => self.shards[self.index(&key)]
-                .read()
-                .unwrap()
-                .get(&key)
-                .and_then(read),
+            true => self.held_with(&key, read).flatten(),
             false => self.get_with(&key, read)?.flatten(),
         };
         Ok(value.unwrap_or_default())
@@ -504,12 +518,9 @@ impl DatabaseRef for PersistentStore {
 pub struct Expand;
 
 /// Expands a Set as the cache loads it.
-impl LoadConverter<CacheKey, CacheVal> for Expand {
+impl<DB: PhysicalStore<CacheKey, CacheVal>> LoadConverter<DB, CacheKey, CacheVal> for Expand {
     /// Loads `key`, expanding a Set from its list.
-    fn load(
-        physical_store: &dyn PhysicalStore<CacheKey, CacheVal>,
-        key: &CacheKey,
-    ) -> Result<Option<CacheVal>, store::Error> {
+    fn load(physical_store: &DB, key: &CacheKey) -> Result<Option<CacheVal>, store::Error> {
         let CacheKey::Set(owner, set) = *key else {
             return physical_store.get(key);
         };
@@ -523,11 +534,11 @@ impl LoadConverter<CacheKey, CacheVal> for Expand {
 }
 
 /// Expands one Set from the store's list into a map, which keeps only the converted slots.
-struct Expanding<'a> {
+pub(crate) struct Expanding<'a> {
     /// The store the list is read from.
-    physical_store: &'a dyn PhysicalStore<CacheKey, CacheVal>,
+    pub(crate) physical_store: &'a dyn PhysicalStore<CacheKey, CacheVal>,
     /// The Set's slots, which become its cache entry.
-    slots: HashMap<U256, EvmStorageSlot>,
+    pub(crate) slots: HashMap<U256, EvmStorageSlot>,
 }
 
 /// The slot access `Converter::expand` runs on.

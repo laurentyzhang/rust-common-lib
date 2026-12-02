@@ -1,19 +1,23 @@
-//! Routes the CRDT slots of EVM states to their namespaces' appliers.
+//! Routes the CRDT slots of EVM states to their namespaces' appliers, and merged reads to the
+//! namespaces that merge their own pending changes.
 
 use crate::common::codec;
 use crate::store;
 use std::fmt::Debug;
 
 use alloy_evm::revm::DatabaseRef;
-use alloy_evm::revm::state::{EvmState, EvmStorage};
+use alloy_evm::revm::state::{AccountInfo, Bytecode, EvmState, EvmStorage};
 use alloy_primitives::map::HashMap;
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, U256};
 
-use super::{ApplyDelta, FormatConverter, scalar, set};
+use super::{ApplyDelta, FormatConverter, database, scalar, set};
+use crate::crdt;
 use crate::execution::StateDb;
 use crate::execution::evm::state::store::OverlayWrite;
+use crate::execution::key::Key;
 use crate::execution::workload::ID;
-use crate::store::SlotStore;
+use crate::store::persistent::{CacheKey, CacheVal, Expanding, LoadConverter};
+use crate::store::{PhysicalStore, SlotStore, concurrent};
 
 /// CRDT changes of accepted states, per owner and namespace, waiting to be applied once.
 #[derive(Debug, Default)]
@@ -160,5 +164,91 @@ impl CrdtSlot {
                 (!slots.is_empty()).then_some((owner, slots))
             })
             .collect()
+    }
+}
+
+/// What a merging concurrency layer keeps per CRDT, each kind as its type answers reads.
+#[derive(Debug)]
+pub enum Loaded {
+    /// A scalar's Value with its pending deltas applied.
+    Scalar(U256),
+    /// A Set's pending changes, kept apart from its committed elements.
+    Set(set::Pending),
+}
+
+/// Loads entries for a concurrency layer with their pending changes merged, each by the type that
+/// owns it.
+impl<DB: PhysicalStore<CacheKey, CacheVal>> LoadConverter<DB, CacheKey, Loaded> for CrdtSlot {
+    /// Loads `key`: a Set's pending changes, a scalar's Value with its deltas; nothing for any
+    /// other key.
+    fn load(fallback: &DB, key: &CacheKey) -> Result<Option<Loaded>, store::Error> {
+        let mut reading = Expanding {
+            physical_store: fallback,
+            slots: HashMap::default(),
+        };
+        match *key {
+            CacheKey::Set(owner, set) => {
+                let pending = set::Pending::load(&mut reading, owner, set)?;
+                Ok(Some(Loaded::Set(pending)))
+            }
+            CacheKey::Slot(owner, index) => {
+                let mut folded = scalar::Applier::fold_pending(&mut reading, owner, index)?;
+                let value = folded.remove(&index).map(|slot| slot.present_value);
+                Ok(value.map(Loaded::Scalar))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+/// Reads the fallback as if its CRDTs' pending changes were committed: pending slots read as zero,
+/// a scalar's Value from its merged value, and a Set's slot through its pending changes, each
+/// loaded once by its type, on its first read, and shared by parallel readers.
+impl<DB> DatabaseRef for concurrent::Layer<DB, CrdtSlot, CacheKey, Loaded>
+where
+    DB: DatabaseRef + PhysicalStore<CacheKey, CacheVal>,
+    DB::Error: Debug,
+{
+    type Error = store::Error;
+
+    /// Reads the account.
+    fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, store::Error> {
+        self.fallback().basic_ref(address).map_err(database)
+    }
+
+    /// Reads the code.
+    fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, store::Error> {
+        self.fallback()
+            .code_by_hash_ref(code_hash)
+            .map_err(database)
+    }
+
+    /// Reads the slot: a pending one as zero, a scalar's Value from its merged value, a Set's slot
+    /// through the Set's pending changes, any other as is.
+    fn storage_ref(&self, address: Address, index: U256) -> Result<U256, store::Error> {
+        let read = |key| self.fallback().storage_ref(address, key).map_err(database);
+        if crdt::KeyCodec::is_delta(&Key::Storage(address, index)) {
+            return Ok(U256::ZERO);
+        }
+        let key = match (
+            scalar::KeyCodec::decode(index),
+            set::KeyCodec::decode(index),
+        ) {
+            (Some((_, property, _)), _) if property == scalar::Property::Value as u8 => {
+                CacheKey::Slot(address, index)
+            }
+            (_, Some((set, ..))) => CacheKey::Set(address, set),
+            _ => return read(index),
+        };
+        let merged = self.get_with(&key, |value| match value {
+            Loaded::Scalar(value) => Ok(*value),
+            Loaded::Set(pending) => pending.read(index, read),
+        })?;
+        merged.unwrap_or_else(|| read(index))
+    }
+
+    /// Reads the block hash.
+    fn block_hash_ref(&self, number: u64) -> Result<B256, store::Error> {
+        self.fallback().block_hash_ref(number).map_err(database)
     }
 }
