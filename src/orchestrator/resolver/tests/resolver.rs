@@ -1090,6 +1090,40 @@ fn reading_a_concurrently_created_scalar_conflicts() {
     assert_eq!(rejected_ids(&verdicts).len(), 1);
 }
 
+/// A read of an existing slot conflicts with another sequence's overwrite of it, whichever comes
+/// first.
+#[test]
+fn reading_a_slot_another_sequence_overwrites_conflicts() {
+    let access = |id: u64, reads: u32, writes: u32| {
+        let mut operations = crate::crdt::state::op::Operations::default();
+        operations.reads = reads.into();
+        operations.writes = writes.into();
+        ExecutionOutput {
+            id: ID {
+                sequence: id,
+                ..ID::new(0, id)
+            },
+            key: Key::Block(7),
+            gas_used: 0,
+            accumulated_gas: 0,
+            data: Tracked {
+                id,
+                value: ValueSnapshots {
+                    original: Status::Tag(Tag::Stripped),
+                    current: Status::Tag(Tag::Stripped),
+                },
+                operations,
+            },
+        }
+    };
+
+    for (reader, writer) in [(1, 2), (2, 1)] {
+        let verdicts = verdicts_of(vec![access(reader, 1, 0), access(writer, 0, 1)]);
+
+        assert_eq!(rejected_ids(&verdicts).len(), 1);
+    }
+}
+
 /// A record of sequence `id` adding `delta` to the scalar `value` at key 7; `created` makes the
 /// scalar new in this batch, otherwise it already exists. `read` also reads it.
 fn adding(

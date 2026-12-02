@@ -199,16 +199,26 @@ where
                 &nested,
             )
             .map_err(|error| error.to_string())?;
-        // A rejected job reads as reverted; its gas still counts.
+        // A rejected job reads as reverted; its gas and access counts still count. Only the
+        // accepted jobs' logs go to the caller, like their changes.
+        let mut accesses = Vec::new();
+        let mut logs = Vec::new();
         let outcomes = results
             .iter_mut()
             .map(|raw| {
+                accesses.append(&mut raw.inspector_record);
                 let gas = raw.gas_used().unwrap_or_default();
+                let accepted = raw.verdict.decision == CommitDecision::Accepted;
                 let (success, return_data) = match raw.result_and_state() {
-                    Ok(executed) => (
-                        executed.result.is_success(),
-                        executed.result.output().cloned().unwrap_or_default(),
-                    ),
+                    Ok(executed) => {
+                        if accepted {
+                            logs.extend_from_slice(executed.result.logs());
+                        }
+                        (
+                            executed.result.is_success(),
+                            executed.result.output().cloned().unwrap_or_default(),
+                        )
+                    }
                     Err(_) => (false, Bytes::new()),
                 };
                 (
@@ -220,7 +230,7 @@ where
                 )
             })
             .collect();
-        Ok(Some((outcomes, changes)))
+        Ok(Some((outcomes, changes, accesses, logs)))
     })
 }
 

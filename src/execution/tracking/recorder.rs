@@ -89,6 +89,16 @@ impl Recorder {
         }
     }
 
+    /// Adds the counts of drained records, such as a child EVM's, to this recorder.
+    pub(in crate::execution) fn merge_output(&mut self, output: RecorderOutput) {
+        for record in output {
+            self.access
+                .entry(record.key)
+                .or_default()
+                .merge(record.data.operations);
+        }
+    }
+
     /// Merges recorder batches, using parallel workers for larger inputs.
     pub fn merge_all(&mut self, mut recorders: Vec<Self>) {
         while Self::should_merge_parallel(&recorders) {

@@ -1,13 +1,16 @@
 //! Multiprocessor hook: runs a batch of calls in parallel inside the calling transaction.
 
 use super::ArcologyPrecompiles;
-use crate::execution::{StateDb, evm::state::StateOverlay};
+use crate::execution::{RecorderOutput, StateDb, evm::state::StateOverlay};
 use alloy_evm::{
     Database,
     env::BlockEnvironment,
     revm::{
         Context, DatabaseRef, Journal,
-        context::{Cfg, Transaction},
+        context::{
+            Cfg, JournalEntry, JournalEntryTr, JournalTr, Transaction,
+            journaled_state::account::JournaledAccountTr,
+        },
         database_interface::ErasedError,
         handler::precompile_output_to_interpreter_result,
         interpreter::{CallInputs, InterpreterResult},
@@ -15,7 +18,7 @@ use alloy_evm::{
         state::{AccountInfo, Bytecode, EvmState},
     },
 };
-use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes, Log, U256};
 use alloy_sol_types::{SolCall, sol};
 use std::{fmt::Debug, sync::Arc};
 
@@ -48,7 +51,8 @@ sol! {
 }
 
 /// Runs jobs from an origin, each with the given gas, as a block over the caller's view; returns
-/// each job's result with its gas used, and the merged changes of the conflict-free jobs, or
+/// each job's result with its gas used, the merged changes of the conflict-free jobs, the access
+/// counts of every job, rejected ones included, and the conflict-free jobs' logs in job order, or
 /// `None` past the depth, job or sub-EVM limit. Built by the block runner, which holds the block
 /// executor factory the provider can't reach.
 pub type Runner = Arc<
@@ -57,8 +61,15 @@ pub type Runner = Arc<
             u64,
             Vec<IMultiprocessor::Job>,
             Arc<dyn ParentDb>,
-        ) -> Result<Option<(Vec<(IMultiprocessor::JobResult, u64)>, EvmState)>, String>
-        + Send
+        ) -> Result<
+            Option<(
+                Vec<(IMultiprocessor::JobResult, u64)>,
+                EvmState,
+                RecorderOutput,
+                Vec<Log>,
+            )>,
+            String,
+        > + Send
         + Sync,
 >;
 
@@ -108,10 +119,12 @@ pub(in crate::execution) fn parent(
 /// Runs a `run(Job[])` call through the provider's runner, every job reading one copy of the
 /// caller's transaction state over the provider's parent; returns one result per job and charges
 /// the gas of all jobs. Reverts without a parent or runner, on a static, delegated or
-/// value-carrying call, on malformed input, or when the runner declines past its limits. The jobs'
-/// state changes are not merged yet.
+/// value-carrying call, on malformed input, or when the runner declines past its limits. Every
+/// job's access counts go into the caller's recorder, so the caller's transaction is checked
+/// against its siblings with them; the conflict-free jobs' changes and logs go into the caller's
+/// journal.
 pub(super) fn run<BlockEnv, TxEnv, CfgEnv, DB, Chain>(
-    precompiles: &ArcologyPrecompiles,
+    precompiles: &mut ArcologyPrecompiles,
     context: &mut Context<BlockEnv, TxEnv, CfgEnv, DB, Journal<DB>, Chain>,
     inputs: &CallInputs,
 ) -> Result<InterpreterResult, String>
@@ -150,11 +163,14 @@ where
         ),
         Some(parent),
     ));
-    let Some((outcomes, _changes)) =
-        runner(context.tx.caller(), inputs.gas_limit, call.jobs, view)?
+    let origin = context.tx.caller();
+    let Some((outcomes, changes, accesses, logs)) =
+        runner(origin, inputs.gas_limit, call.jobs, view)?
     else {
         return revert();
     };
+    precompiles.api_reads.merge_output(accesses);
+    merge(&mut context.journaled_state, origin, changes, logs)?;
 
     // Every job's gas is charged, whatever its verdict or outcome.
     let gas = outcomes
@@ -163,6 +179,65 @@ where
     let results: Vec<_> = outcomes.into_iter().map(|(result, _)| result).collect();
     let output = IMultiprocessor::runCall::abi_encode_returns(&results);
     finish(PrecompileOutput::new(gas, output.into(), inputs.reservoir))
+}
+
+/// Writes the jobs' merged changes and logs into the caller's journal, so a revert of the caller
+/// undoes them. Balances, nonces, code, creations and changed slots take the jobs' values; CRDT
+/// slots too, since the jobs merged their deltas over the caller's state, so the values hold the
+/// caller's pending deltas plus theirs. The origin keeps its nonce: only the jobs' deposits bumped
+/// it. Under EIP-6780 a job destroys only an account it created, so a destroyed one keeps only
+/// its balance and the touch.
+fn merge<DB: Database>(
+    journal: &mut Journal<DB>,
+    origin: Address,
+    changes: EvmState,
+    logs: Vec<Log>,
+) -> Result<(), String> {
+    for (address, changed) in changes {
+        let (created, destroyed) = (changed.is_created(), changed.is_selfdestructed());
+        let mut account = journal
+            .load_account_mut(address)
+            .map_err(|error| error.to_string())?
+            .data;
+        account.set_balance(changed.info.balance);
+        if destroyed {
+            continue;
+        }
+        if address != origin && account.nonce() != changed.info.nonce {
+            account.set_nonce(changed.info.nonce);
+        }
+        if *account.code_hash() != changed.info.code_hash {
+            let code = changed
+                .info
+                .code
+                .ok_or_else(|| format!("the jobs' code of {address} is missing"))?;
+            account.set_code(changed.info.code_hash, code);
+        }
+        // Created before its slots are written, so they start empty instead of reading the store.
+        if created {
+            let globally = journal
+                .inner
+                .state
+                .get_mut(&address)
+                .expect("the account was loaded above")
+                .mark_created_locally();
+            journal
+                .inner
+                .journal
+                .push(JournalEntry::account_created(address, globally));
+        }
+        for (key, slot) in changed.storage {
+            if slot.is_changed() {
+                journal
+                    .sstore(address, key, slot.present_value)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    for log in logs {
+        journal.log(log);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -23,7 +23,7 @@ pub struct ArcologyPrecompiles {
     /// Backend (OP/Ethereum) precompiles only.
     pub(in crate::execution) op: PrecompilesMap,
     pub(in crate::execution) router: CallRouter,
-    /// Reads made by the hooks during the current transaction.
+    /// Accesses made by the hooks and the multiprocessor's jobs during the current transaction.
     pub(in crate::execution) api_reads: Recorder,
     /// Whether the current job is executing its deferred phase.
     pub(in crate::execution) is_deferred: bool,

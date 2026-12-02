@@ -50,17 +50,21 @@ impl Access {
         mut records: Vec<ExecutionOutput<Key, Tracked<Status, Status>>>,
     ) -> Vec<Diagnostic<Key>> {
         let mut diagnostics = Vec::new();
-        // The records share one key; deltas to it commute, so only a read among them can conflict.
-        let delta = records
-            .first()
-            .is_some_and(|record| crdt::KeyCodec::is_delta(&record.key));
+
+        // Retain only records that have meaningful operations.
         records.retain(|record| {
             let operations = &record.data.operations;
             operations.reads.count() > 0
+                || operations.writes.count() > 0
                 || operations.existence_checks.count() > 0
                 || operations.deltas.count() > 0
                 || operations.removes.count() > 0
         });
+
+        // The records share one key; deltas to it commute, so only a read among them can conflict.
+        let is_delta: bool = records
+            .first()
+            .is_some_and(|record| crdt::KeyCodec::is_delta(&record.key));
 
         // Report every conflicting pair so the resolver can select either sequence.
         while let Some(record) = records.pop() {
@@ -70,12 +74,14 @@ impl Access {
                 {
                     continue;
                 }
-                if delta
+
+                if is_delta
                     && record.data.operations.reads.count() == 0
                     && first.data.operations.reads.count() == 0
                 {
                     continue;
                 }
+
                 let result = if record.data.operations.reads.count() > 0
                     && record.data.operations.deltas.count() > 0
                     && first.data.operations.deltas.count() > 0
@@ -88,6 +94,7 @@ impl Access {
                     record
                         .data
                         .read_conflict_with(key, &first.data)
+                        .and_then(|_| record.data.write_conflict_with(key, &first.data))
                         .and_then(|_| record.data.creation_conflict_with(key, &first.data))
                         .and_then(|_| record.data.delta_conflict_with(key, &first.data))
                         .and_then(|_| record.data.existence_conflict_with(key, &first.data))
@@ -127,9 +134,23 @@ impl Tracked<Status, Status> {
         }
 
         self.creation_conflict(key, other, "Creation".to_string())?;
+        self.write_conflict(key, other, "Reads".to_string())?;
         self.delta_conflict(key, other, "Reads".to_string())?;
         self.remove_conflict(key, other, "Reads".to_string())?;
         Ok(())
+    }
+
+    /// Checks a write of `key` against the other access: it conflicts with a read.
+    pub fn write_conflict_with(
+        &self,
+        key: &Key,
+        other: &Tracked<Status, Status>,
+    ) -> Result<(), AccessConflict> {
+        if self.operations.writes.count() == 0 {
+            return Ok(());
+        }
+
+        self.read_conflict(key, other, "Write".to_string())
     }
 
     /// Checks a delta to `key` against the other access.
@@ -284,6 +305,22 @@ impl Tracked<Status, Status> {
         if other.operations.deltas.count() > 0 {
             return Err(AccessConflict::DeltaConflict(format!(
                 "Delta conflict detected with: {}",
+                other_op
+            )));
+        }
+        Ok(())
+    }
+
+    // Checks for conflicts arising from write operations on the current record.
+    fn write_conflict(
+        &self,
+        _key: &Key,
+        other: &Tracked<Status, Status>,
+        other_op: String,
+    ) -> Result<(), AccessConflict> {
+        if other.operations.writes.count() > 0 {
+            return Err(AccessConflict::ReadConflict(format!(
+                "Write conflict detected with: {}",
                 other_op
             )));
         }
