@@ -2,7 +2,7 @@ use crate::crdt::{Scalar, Type};
 use crate::{
     crdt::{
         Crdt,
-        state::{Status, Tracked},
+        state::{DeltaOp, Status, Tracked},
     },
     execution::output::ExecutionOutput,
     orchestrator::resolver::checkers::util::run_parallel,
@@ -127,9 +127,16 @@ impl<K, T: Type> Sum<K, T> {
                 previous_value.max(sequence_start),
                 value.max(sequence_start),
             );
-            let failure = if let Err(error) = next_lower.add_delta(&lower_delta) {
+            // A side the sequence didn't move is skipped: checking it would test the base itself,
+            // which lies outside the bounds while the scalar is uninitialized.
+            let zero = DeltaOp::Add(T::Magnitude::default());
+            let failure = if lower_delta != zero
+                && let Err(error) = next_lower.add_delta(&lower_delta)
+            {
                 Some((error, &lower_contributors))
-            } else if let Err(error) = next_upper.add_delta(&upper_delta) {
+            } else if upper_delta != zero
+                && let Err(error) = next_upper.add_delta(&upper_delta)
+            {
                 Some((error, &upper_contributors))
             } else {
                 None

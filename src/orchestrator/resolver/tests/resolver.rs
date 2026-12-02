@@ -1298,6 +1298,59 @@ fn commuting_deltas_are_rejected_only_by_the_bounds() {
     }
 }
 
+/// An uninitialized scalar (value 0 outside its bounds, as `init` leaves it) takes deltas that land
+/// within the bounds; the side they don't move isn't checked against the base, and the side they
+/// move still rejects the sum past its bound.
+#[test]
+fn deltas_to_an_uninitialized_scalar_are_checked_only_on_the_side_they_move() {
+    // Below its minimum: additions initialize it.
+    let unsigned = CrdtValue::from(Scalar::<U256> {
+        min: U256::from(50),
+        max: U256::from(80),
+        ..Default::default()
+    });
+    // Above its maximum: subtractions initialize it.
+    let signed = CrdtValue::from(Scalar::<I256> {
+        min: I256::unchecked_from(-10),
+        max: I256::unchecked_from(-5),
+        ..Default::default()
+    });
+    // (name, value, deltas by sequence, rejected sequences)
+    let cases: [(&str, &CrdtValue<'static>, Vec<CrdtDelta>, Vec<u64>); 4] = [
+        ("one addition", &unsigned, vec![unsigned_add(70)], vec![]),
+        (
+            "additions past the maximum",
+            &unsigned,
+            vec![unsigned_add(70), unsigned_add(70)],
+            vec![2],
+        ),
+        ("one subtraction", &signed, vec![signed_add(-7)], vec![]),
+        (
+            "subtractions past the minimum",
+            &signed,
+            vec![signed_add(-7), signed_add(-7)],
+            vec![2],
+        ),
+    ];
+
+    for created in [true, false] {
+        for (name, value, deltas, rejected) in &cases {
+            let records = deltas
+                .iter()
+                .enumerate()
+                .map(|(index, delta)| {
+                    adding(value, delta.clone(), index as u64 + 1, created, false)
+                })
+                .collect();
+
+            let (actual, access, _) = outcome(&verdicts_of(records));
+
+            assert_eq!(&actual, rejected, "{name}, created {created}");
+            assert!(!access, "{name}, created {created}: the deltas commute");
+        }
+    }
+}
+
 /// An access conflict within the bounds: the read rejects one side and no numeric error is
 /// reported, for a new and an existing scalar.
 #[test]

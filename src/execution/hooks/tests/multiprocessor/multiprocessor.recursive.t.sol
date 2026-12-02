@@ -9,7 +9,6 @@ pragma solidity >=0.8.10;
 // declined, which reverts that job. So unbounded recursion keeps three levels of effects, where
 // the Go engine kept four.
 
-import "contracts/crdt/scalar/U256Cum.sol";
 import "./Helpers.sol";
 
 contract MaxRecursiveDepth4Test is Parallel {
@@ -67,10 +66,14 @@ contract MaxSelfRecursiveDepth4Test is Parallel {
 
 contract MaxRecursiveDepthOffLimitTest is Parallel {
     Set container = new Set();
-    U256Cumulative cumulative = new U256Cumulative(0, 200);
+    bytes32 constant CUMULATIVE = "cumulative";
+
+    constructor() {
+        U256.init(CUMULATIVE, 0, 200);
+    }
 
     function testCall() public {
-        cumulative.add(2);
+        U256.add(CUMULATIVE, 2);
 
         container.push(0);
         parallel(
@@ -79,11 +82,11 @@ contract MaxRecursiveDepthOffLimitTest is Parallel {
         );
 
         require(container.length() == 15); // 1 + (2 + 4 + 8)
-        require(cumulative.get() == 30); // 2 + 2 * 14
+        require(U256.get(CUMULATIVE) == 30); // 2 + 2 * 14
     }
 
     function add(uint256 id) public {
-        cumulative.add(2);
+        U256.add(CUMULATIVE, 2);
         parallel(
             abi.encodeWithSignature("add(uint256)", 2 * id + 1),
             abi.encodeWithSignature("add(uint256)", 2 * id + 2)
@@ -95,13 +98,18 @@ contract MaxRecursiveDepthOffLimitTest is Parallel {
 contract MixedRecursiveMultiprocessorTest is Parallel {
     Set container = new Set();
     uint256[2] results;
-    U256Cumulative cumulative = new U256Cumulative(0, 100);
-    U256Cumulative cumulative2 = new U256Cumulative(50, 80);
+    bytes32 constant CUMULATIVE = "cumulative";
+    bytes32 constant CUMULATIVE2 = "cumulative2";
+
+    constructor() {
+        U256.init(CUMULATIVE, 0, 100);
+        U256.init(CUMULATIVE2, 50, 80);
+    }
 
     function testCall() public {
-        cumulative.add(50);
+        U256.add(CUMULATIVE, 50);
         container.push(0);
-        // Each odd job's even job adds 70 to cumulative2, at most 80: only one odd job lands.
+        // Each odd job's even job adds 70 to CUMULATIVE2, at most 80: only one odd job lands.
         parallel(
             abi.encodeWithSignature("odd(uint256)", 1),
             abi.encodeWithSignature("odd(uint256)", 2)
@@ -110,19 +118,19 @@ contract MixedRecursiveMultiprocessorTest is Parallel {
 
         require(results[0] == 11);
         require(results[1] == 12);
-        require(cumulative.get() == 55);
-        require(cumulative2.get() == 70);
+        require(U256.get(CUMULATIVE) == 55);
+        require(U256.get(CUMULATIVE2) == 70);
     }
 
     function odd(uint256 id) public {
-        cumulative.add(10);
+        U256.add(CUMULATIVE, 10);
         parallel(abi.encodeWithSignature("even(uint256)", 10 + id));
         container.push(id);
     }
 
     function even(uint256 id) public {
-        cumulative.sub(5);
-        cumulative2.add(70);
+        U256.sub(CUMULATIVE, 5);
+        U256.add(CUMULATIVE2, 70);
         results[0] = 11;
         results[1] = 12;
         container.push(id);

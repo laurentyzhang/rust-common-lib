@@ -5,26 +5,23 @@ pragma solidity >=0.8.10;
 // engine's APIs (see Helpers.sol). Set elements are unique, so pushes that the Go arrays took as
 // duplicates push distinct elements here.
 
-import "contracts/crdt/scalar/U256Cum.sol";
 import "./Helpers.sol";
 
+// Jobs create distinct U256 scalars in parallel.
 contract U256CumulativeParallelInitTest is Parallel {
-    U256Cumulative[] containers = new U256Cumulative[](2);
-
     function testCall() public {
         require(allSucceeded(parallel(
             abi.encodeWithSignature("init(uint256)", 0),
             abi.encodeWithSignature("init(uint256)", 1)
         )));
 
-        require(containers[0].get() == 11);
-        require(containers[1].get() == 12);
+        require(U256.get(bytes32(uint256(0))) == 11);
+        require(U256.get(bytes32(uint256(1))) == 12);
     }
 
     function init(uint256 idx) public returns (uint256) {
-        bytes32 salt = keccak256(abi.encode(idx));
-        containers[idx] = new U256Cumulative{salt: salt}(1, 100);
-        containers[idx].add(idx + 11);
+        U256.init(bytes32(idx), 1, 100);
+        U256.add(bytes32(idx), idx + 11);
         return idx + 11;
     }
 }
@@ -390,65 +387,77 @@ contract ParallelizerArrayTest is Parallel {
 }
 
 contract MultiParaCumulativeU256 is Parallel {
-    U256Cumulative cumulative = new U256Cumulative(0, 100);
+    bytes32 constant CUMULATIVE = "cumulative";
+
+    constructor() {
+        U256.init(CUMULATIVE, 0, 100);
+    }
 
     function testCall() public {
         parallel(abi.encodeWithSignature("add(uint256)", 2));
-        require(cumulative.get() == 2);
+        require(U256.get(CUMULATIVE) == 2);
 
         parallel(abi.encodeWithSignature("add(uint256)", 3));
-        require(cumulative.get() == 5);
+        require(U256.get(CUMULATIVE) == 5);
 
         parallel(abi.encodeWithSignature("sub(uint256)", 4));
-        require(cumulative.get() == 1);
+        require(U256.get(CUMULATIVE) == 1);
 
         add(3);
-        require(cumulative.get() == 4);
+        require(U256.get(CUMULATIVE) == 4);
     }
 
     function add(uint256 elem) public {
-        cumulative.add(elem);
+        U256.add(CUMULATIVE, elem);
     }
 
     function sub(uint256 elem) public {
-        cumulative.sub(elem);
+        U256.sub(CUMULATIVE, elem);
     }
 }
 
 contract MultiParaCumulativeU256WithParent is Parallel {
-    U256Cumulative cumulative = new U256Cumulative(0, 100);
+    bytes32 constant CUMULATIVE = "cumulative";
+
+    constructor() {
+        U256.init(CUMULATIVE, 0, 100);
+    }
 
     function testCall() public {
-        cumulative.add(1);
+        U256.add(CUMULATIVE, 1);
 
         parallel(abi.encodeWithSignature("add(uint256)", 2));
-        require(cumulative.get() == 3);
+        require(U256.get(CUMULATIVE) == 3);
 
         parallel(abi.encodeWithSignature("add(uint256)", 3));
-        require(cumulative.get() == 6);
+        require(U256.get(CUMULATIVE) == 6);
 
         parallel(
             abi.encodeWithSignature("sub(uint256)", 2),
             abi.encodeWithSignature("sub(uint256)", 2),
             abi.encodeWithSignature("add(uint256)", 1)
         );
-        require(cumulative.get() == 3);
+        require(U256.get(CUMULATIVE) == 3);
 
         add(3);
-        require(cumulative.get() == 6);
+        require(U256.get(CUMULATIVE) == 6);
     }
 
     function add(uint256 elem) public {
-        cumulative.add(elem);
+        U256.add(CUMULATIVE, elem);
     }
 
     function sub(uint256 elem) public {
-        cumulative.sub(elem);
+        U256.sub(CUMULATIVE, elem);
     }
 }
 
 contract MultiCumulativeU256ConcurrentOperation is Parallel {
-    U256Cumulative cumulative = new U256Cumulative(0, 100);
+    bytes32 constant CUMULATIVE = "cumulative";
+
+    constructor() {
+        U256.init(CUMULATIVE, 0, 100);
+    }
 
     function testCall() public {
         // Each job sees 0, so the subtraction fails on its own.
@@ -457,18 +466,18 @@ contract MultiCumulativeU256ConcurrentOperation is Parallel {
             abi.encodeWithSignature("add(uint256)", 2),
             abi.encodeWithSignature("sub(uint256)", 2)
         );
-        require(cumulative.get() == 4);
+        require(U256.get(CUMULATIVE) == 4);
 
         add(3);
-        require(cumulative.get() == 7);
+        require(U256.get(CUMULATIVE) == 7);
     }
 
     function add(uint256 elem) public {
-        cumulative.add(elem);
+        U256.add(CUMULATIVE, elem);
     }
 
     function sub(uint256 elem) public {
-        cumulative.sub(elem);
+        U256.sub(CUMULATIVE, elem);
     }
 }
 
@@ -522,7 +531,11 @@ contract RecursiveAssignerTest is Parallel {
 contract RecursiveParallelizerOnContainerTest is Parallel {
     uint256[2] results;
     Set container = new Set();
-    U256Cumulative cumulative = new U256Cumulative(0, 100);
+    bytes32 constant CUMULATIVE = "cumulative";
+
+    constructor() {
+        U256.init(CUMULATIVE, 0, 100);
+    }
 
     function testCall() public {
         parallel(abi.encodeWithSignature("add()"));
@@ -530,25 +543,29 @@ contract RecursiveParallelizerOnContainerTest is Parallel {
         require(results[0] == 11);
         require(results[1] == 12);
         require(container.length() == 2);
-        require(cumulative.get() == 5);
+        require(U256.get(CUMULATIVE) == 5);
     }
 
     function add() public {
         container.push(1);
-        cumulative.add(10);
+        U256.add(CUMULATIVE, 10);
         parallel(abi.encodeWithSignature("add2()"));
     }
 
     function add2() public {
         container.push(2);
-        cumulative.sub(5);
+        U256.sub(CUMULATIVE, 5);
         results[0] = 11;
         results[1] = 12;
     }
 }
 
 contract SimpleParaCumU256SubTest is Parallel {
-    U256Cumulative counter = new U256Cumulative(0, 100);
+    bytes32 constant COUNTER = "counter";
+
+    constructor() {
+        U256.init(COUNTER, 0, 100);
+    }
 
     function testCall() public {
         parallel(
@@ -556,27 +573,31 @@ contract SimpleParaCumU256SubTest is Parallel {
             abi.encodeWithSignature("add(uint256)", 40)
         );
 
-        require(counter.get() == 80);
+        require(U256.get(COUNTER) == 80);
 
         // From 80, adding 80 or 60 passes the upper bound of 100, so all three additions fail.
-        counter.add(80);
+        U256.add(COUNTER, 80);
         parallel(
             abi.encodeWithSignature("add(uint256)", 60),
             abi.encodeWithSignature("add(uint256)", 60)
         );
-        require(counter.get() == 80);
+        require(U256.get(COUNTER) == 80);
     }
 
     function add(uint256 v) public {
-        counter.add(v);
+        U256.add(COUNTER, v);
     }
 }
 
 contract ParaCumU256SubTest is Parallel {
-    U256Cumulative counter = new U256Cumulative(0, 100);
+    bytes32 constant COUNTER = "counter";
+
+    constructor() {
+        U256.init(COUNTER, 0, 100);
+    }
 
     function setUp() public {
-        counter.add(100);
+        U256.add(COUNTER, 100);
     }
 
     function testCall() public {
@@ -586,28 +607,32 @@ contract ParaCumU256SubTest is Parallel {
             abi.encodeWithSignature("sub(uint256)", 40)
         );
 
-        require(counter.get() == 20);
+        require(U256.get(COUNTER) == 20);
 
         // Each subtraction fits alone, not both: one is rolled back.
-        counter.add(80);
+        U256.add(COUNTER, 80);
         parallel(
             abi.encodeWithSignature("sub(uint256)", 60),
             abi.encodeWithSignature("sub(uint256)", 60)
         );
-        require(counter.get() == 40);
+        require(U256.get(COUNTER) == 40);
     }
 
     function sub(uint256 v) public {
-        counter.sub(v);
+        U256.sub(COUNTER, v);
     }
 }
 
 contract ParallelCumulativeU256 is Parallel {
-    U256Cumulative cumulative = new U256Cumulative(0, 100);
+    bytes32 constant CUMULATIVE = "cumulative";
+
+    constructor() {
+        U256.init(CUMULATIVE, 0, 100);
+    }
 
     function setUp() public {
-        cumulative.add(1);
-        cumulative.sub(1);
+        U256.add(CUMULATIVE, 1);
+        U256.sub(CUMULATIVE, 1);
     }
 
     function testCall() public {
@@ -617,20 +642,20 @@ contract ParallelCumulativeU256 is Parallel {
             abi.encodeWithSignature("add(uint256)", 2),
             abi.encodeWithSignature("add(uint256)", 1)
         );
-        require(cumulative.get() == 5);
+        require(U256.get(CUMULATIVE) == 5);
 
         parallel(
             abi.encodeWithSignature("add(uint256)", 1),
             abi.encodeWithSignature("add(uint256)", 2),
             abi.encodeWithSignature("sub(uint256)", 2)
         );
-        require(cumulative.get() == 6);
+        require(U256.get(CUMULATIVE) == 6);
 
         parallel(abi.encodeWithSignature("sub(uint256)", 1));
-        require(cumulative.get() == 5);
+        require(U256.get(CUMULATIVE) == 5);
 
         parallel(abi.encodeWithSignature("add(uint256)", 2));
-        require(cumulative.get() == 7);
+        require(U256.get(CUMULATIVE) == 7);
 
         parallel(
             abi.encodeWithSignature("add(uint256)", 1), // 7 + 50 + 1 < 100 => 58
@@ -638,20 +663,24 @@ contract ParallelCumulativeU256 is Parallel {
             abi.encodeWithSignature("add(uint256)", 50) // 7 + 50 + 50 > 100, still 57
         );
 
-        require(cumulative.get() == 58);
+        require(U256.get(CUMULATIVE) == 58);
     }
 
     function add(uint256 elem) public {
-        cumulative.add(elem);
+        U256.add(CUMULATIVE, elem);
     }
 
     function sub(uint256 elem) public {
-        cumulative.sub(elem);
+        U256.sub(CUMULATIVE, elem);
     }
 }
 
 contract ThreadingCumulativeU256SameMpMulti is Parallel {
-    U256Cumulative cumulative = new U256Cumulative(0, 100);
+    bytes32 constant CUMULATIVE = "cumulative";
+
+    constructor() {
+        U256.init(CUMULATIVE, 0, 100);
+    }
 
     function testCall() public {
         parallel(abi.encodeWithSignature("add(uint256)", 2));
@@ -659,15 +688,15 @@ contract ThreadingCumulativeU256SameMpMulti is Parallel {
         parallel(abi.encodeWithSignature("sub(uint256)", 2));
 
         add(2);
-        require(cumulative.get() == 4);
+        require(U256.get(CUMULATIVE) == 4);
     }
 
     function add(uint256 elem) public {
-        cumulative.add(elem);
+        U256.add(CUMULATIVE, elem);
     }
 
     function sub(uint256 elem) public {
-        cumulative.sub(elem);
+        U256.sub(CUMULATIVE, elem);
     }
 }
 
@@ -688,20 +717,53 @@ contract U256ParaCompute is Parallel {
     }
 }
 
-// Parallel additions to a U256Cumulative: deltas commute, so both land.
+// Parallel additions to a U256 scalar: deltas commute, so both land.
 contract CumulativeU256ParaCompute is Parallel {
-    U256Cumulative cumulative = new U256Cumulative(0, 100);
+    bytes32 constant CUMULATIVE = "cumulative";
+
+    constructor() {
+        U256.init(CUMULATIVE, 0, 100);
+    }
 
     function testCalculate() public {
         parallel(
             abi.encodeWithSignature("add(uint256)", 2),
             abi.encodeWithSignature("add(uint256)", 2)
         );
-        require(cumulative.get() == 4);
+        require(U256.get(CUMULATIVE) == 4);
     }
 
     function add(uint256 elem) public {
-        cumulative.add(elem);
+        U256.add(CUMULATIVE, elem);
+    }
+}
+
+// Parallel deltas to an I256 scalar commute, so both land, and the value may go negative.
+contract CumulativeI256ParaCompute is Parallel {
+    bytes32 constant CUMULATIVE = "cumulative";
+
+    constructor() {
+        I256.init(CUMULATIVE, -100, 100);
+    }
+
+    function testCall() public {
+        parallel(
+            abi.encodeWithSignature("add(uint256)", 2),
+            abi.encodeWithSignature("sub(uint256)", 5)
+        );
+        require(I256.get(CUMULATIVE) == -3);
+
+        // From -3, subtracting 98 passes the lower bound of -100: rejected, value unchanged.
+        require(!I256.sub(CUMULATIVE, 98));
+        require(I256.get(CUMULATIVE) == -3);
+    }
+
+    function add(uint256 elem) public {
+        I256.add(CUMULATIVE, elem);
+    }
+
+    function sub(uint256 elem) public {
+        I256.sub(CUMULATIVE, elem);
     }
 }
 
