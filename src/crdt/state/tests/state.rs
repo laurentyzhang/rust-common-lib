@@ -155,7 +155,7 @@ mod tracked {
 
     #[test]
     fn deleting_created_value_returns_it_to_missing() {
-        let mut tracked = Tracked::new_owned(Scalar::<alloy_primitives::U256>::default().into(), 7);
+        let mut tracked = Tracked::new_owned(Scalar::<alloy_primitives::U256>::default().into());
         let _ = tracked.get();
         tracked.check();
         assert!(tracked.add_delta(CrdtDelta::None).is_ok());
@@ -174,7 +174,7 @@ mod tracked {
             alloy_primitives::U256,
         >::default(
         )));
-        let mut tracked = Tracked::new_borrowed(&value, 7);
+        let mut tracked = Tracked::new_borrowed(&value);
 
         assert!(tracked.remove().is_ok());
         assert!(tracked.is_deleted());
@@ -186,18 +186,16 @@ mod tracked {
 
     #[test]
     fn constructors_record_id_and_origin() {
-        let empty = Tracked::new_owned_empty(10);
+        let empty = Tracked::new_owned_empty();
         assert!(matches!(empty.original(), CrdtValue::None));
         assert!(matches!(empty.current(), CrdtValue::None));
 
-        let owned = Tracked::new_owned(Scalar::<alloy_primitives::U256>::default().into(), 11);
-        assert_eq!(owned.id, 11);
+        let owned = Tracked::new_owned(Scalar::<alloy_primitives::U256>::default().into());
         assert!(owned.is_created());
         assert!(matches!(owned.original(), CrdtValue::None));
 
         let value: CrdtValue<'static> = Scalar::<alloy_primitives::U256>::default().into();
-        let borrowed = Tracked::new_borrowed(&value, 12);
-        assert_eq!(borrowed.id, 12);
+        let borrowed = Tracked::new_borrowed(&value);
         assert!(!borrowed.is_created());
         assert!(borrowed.is_preexisting());
         assert!(borrowed.original() == &value);
@@ -207,7 +205,7 @@ mod tracked {
     #[test]
     fn only_mutations_make_a_record_non_read_only() {
         let value: CrdtValue<'static> = Scalar::<alloy_primitives::U256>::default().into();
-        let mut tracked = Tracked::new_borrowed(&value, 7);
+        let mut tracked = Tracked::new_borrowed(&value);
         assert!(tracked.is_read_only());
 
         assert!(tracked.get().is_some());
@@ -226,14 +224,12 @@ mod tracked {
     #[test]
     fn ownership_conversions_preserve_id() {
         let value: CrdtValue<'static> = Scalar::<alloy_primitives::U256>::default().into();
-        let tracked = Tracked::new_borrowed(&value, 42);
+        let tracked = Tracked::new_borrowed(&value);
         let cloned = tracked.owned_clone();
 
-        assert_eq!(cloned.id, 42);
         assert!(cloned.original() == &value);
 
         let owned = tracked.into_owned();
-        assert_eq!(owned.id, 42);
         assert!(owned.original() == &value);
     }
 }
@@ -243,7 +239,6 @@ mod tracked_creation {
 
     fn status_record(original: Status, current: Status) -> Tracked<Status, Status> {
         Tracked {
-            id: 0,
             value: ValueSnapshots { original, current },
             operations: Default::default(),
         }

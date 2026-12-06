@@ -43,9 +43,9 @@ where
     DB: Database,
     I: Inspector<<BaseFactory as EvmFactory>::Context<DB>>,
 {
-    /// Sets the execution phase for the next transaction.
-    pub fn set_deferred(&mut self, is_deferred: bool) {
-        self.base_evm.precompiles_mut().is_deferred = is_deferred;
+    /// Sets whether the next transaction may run join phases: false only for a planned trigger.
+    pub fn set_in_join_phase(&mut self, in_join_phase: bool) {
+        self.base_evm.precompiles_mut().in_join_phase = in_join_phase;
     }
 }
 
@@ -99,7 +99,7 @@ where
     ) -> Result<ResultAndState<Self::HaltReason>, Self::Error> {
         self.base_evm.precompiles_mut().api_reads.clear();
         let result = self.base_evm.transact_raw(tx);
-        self.base_evm.precompiles_mut().is_deferred = false;
+        self.base_evm.precompiles_mut().in_join_phase = true;
         result
     }
 
@@ -111,7 +111,7 @@ where
     ) -> Result<ResultAndState<Self::HaltReason>, Self::Error> {
         let precompiles = self.base_evm.precompiles_mut();
         precompiles.api_reads.clear();
-        precompiles.is_deferred = false;
+        precompiles.in_join_phase = true;
         self.base_evm.transact_system_call(caller, contract, data)
     }
 

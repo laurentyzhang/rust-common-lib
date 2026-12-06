@@ -9,7 +9,6 @@ use crate::crdt::{Scalar, Type};
 use std::cmp::Ordering;
 
 pub struct Tracked<T0, T1> {
-    pub(crate) id: u64,
     pub(crate) value: ValueSnapshots<T0, T1>,
     pub(crate) operations: Operations,
 }
@@ -29,7 +28,6 @@ impl<T0, T1> Tracked<T0, T1> {
 
     pub fn clone_with_states<U0, U1>(&self, value: ValueSnapshots<U0, U1>) -> Tracked<U0, U1> {
         Tracked {
-            id: self.id,
             value,
             operations: self.operations,
         }
@@ -37,7 +35,6 @@ impl<T0, T1> Tracked<T0, T1> {
 
     pub fn map_current<U>(self, map: impl FnOnce(T1) -> U) -> Tracked<T0, U> {
         Tracked {
-            id: self.id,
             value: ValueSnapshots {
                 original: self.value.original,
                 current: map(self.value.current),
@@ -58,65 +55,48 @@ impl Tracked<Status, Status> {
             self.operations.deltas,
             self.operations.existence_checks,
             self.operations.reads,
-            self.id,
         )
             .cmp(&(
                 other.operations.deltas,
                 other.operations.existence_checks,
                 other.operations.reads,
-                other.id,
             ))
     }
 }
 
 impl<T: Type> Tracked<Status, Scalar<T>> {
     pub fn compare(&self, other: &Self) -> Ordering {
-        self.value
-            .current
-            .compare(&other.value.current)
-            .then_with(|| self.id.cmp(&other.id))
+        self.value.current.compare(&other.value.current)
     }
 }
 
 impl<'a> Tracked<CrdtValue<'a>, CrdtValue<'a>> {
-    pub fn new_owned_empty(id: u64) -> Self {
-        Self::from_states(
-            id,
-            ValueSnapshots {
-                original: CrdtValue::None,
-                current: CrdtValue::None,
-            },
-        )
+    pub fn new_owned_empty() -> Self {
+        Self::from_states(ValueSnapshots {
+            original: CrdtValue::None,
+            current: CrdtValue::None,
+        })
     }
 
-    pub fn new_owned(value: CrdtValue<'a>, id: u64) -> Self {
-        Self::from_states(
-            id,
-            ValueSnapshots {
-                original: CrdtValue::None,
-                current: value,
-            },
-        )
+    pub fn new_owned(value: CrdtValue<'a>) -> Self {
+        Self::from_states(ValueSnapshots {
+            original: CrdtValue::None,
+            current: value,
+        })
     }
 
-    pub fn new_owned_existing(value: CrdtValue<'a>, id: u64) -> Self {
-        Self::from_states(
-            id,
-            ValueSnapshots {
-                original: value.clone(),
-                current: value,
-            },
-        )
+    pub fn new_owned_existing(value: CrdtValue<'a>) -> Self {
+        Self::from_states(ValueSnapshots {
+            original: value.clone(),
+            current: value,
+        })
     }
 
-    pub fn new_borrowed(value: &'a CrdtValue<'_>, id: u64) -> Self {
-        Self::from_states(
-            id,
-            ValueSnapshots {
-                original: CrdtValue::from_borrowed(value),
-                current: CrdtValue::from_borrowed(value),
-            },
-        )
+    pub fn new_borrowed(value: &'a CrdtValue<'_>) -> Self {
+        Self::from_states(ValueSnapshots {
+            original: CrdtValue::from_borrowed(value),
+            current: CrdtValue::from_borrowed(value),
+        })
     }
 
     pub fn owned_clone(&self) -> Tracked<CrdtValue<'static>, CrdtValue<'static>> {
@@ -128,7 +108,6 @@ impl<'a> Tracked<CrdtValue<'a>, CrdtValue<'a>> {
 
     pub fn into_owned(self) -> Tracked<CrdtValue<'static>, CrdtValue<'static>> {
         Tracked {
-            id: self.id,
             value: ValueSnapshots {
                 original: self.value.original.into_owned(),
                 current: self.value.current.into_owned(),
@@ -235,9 +214,8 @@ impl<'a> Tracked<CrdtValue<'a>, CrdtValue<'a>> {
 }
 
 impl<'a> Tracked<CrdtValue<'a>, CrdtValue<'a>> {
-    fn from_states(id: u64, value: ValueSnapshots<CrdtValue<'a>, CrdtValue<'a>>) -> Self {
+    fn from_states(value: ValueSnapshots<CrdtValue<'a>, CrdtValue<'a>>) -> Self {
         Self {
-            id,
             value,
             operations: Operations::default(),
         }

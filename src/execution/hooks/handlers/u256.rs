@@ -46,7 +46,7 @@ impl CallHandler for U256Handler {
     fn is_valid_slot(&self, slot: U256) -> bool {
         matches!(
             scalar::KeyCodec::decode(slot),
-            Some((scalar::Kind::U256, _, _))
+            Some((scalar::Kind::U256, ..))
         )
     }
 

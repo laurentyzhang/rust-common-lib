@@ -17,6 +17,7 @@ pub struct ConflictDetector {
     access_checker: checkers::Access,
     i256_checker: checkers::Sum<Key, I256>,
     u256_checker: checkers::Sum<Key, U256>,
+    u64_checker: checkers::Sum<Key, u64>,
     gas_lookup: BTreeMap<ScheduleKey, u64>,
 }
 
@@ -27,6 +28,7 @@ impl ConflictDetector {
             access_checker: checkers::Access::new(),
             i256_checker: checkers::Sum::new(),
             u256_checker: checkers::Sum::new(),
+            u64_checker: checkers::Sum::new(),
             gas_lookup: BTreeMap::new(),
         }
     }
@@ -59,6 +61,7 @@ impl Checker<Key> for ConflictDetector {
         self.gas_limit_checker.import(&executed_jobs);
         let mut i256_records = Vec::new();
         let mut u256_records = Vec::new();
+        let mut u64_records = Vec::new();
         for job in &executed_jobs {
             self.gas_lookup
                 .entry(ScheduleKey(job.id))
@@ -75,12 +78,18 @@ impl Checker<Key> for ConflictDetector {
                         ValueSnapshots::from_refs(&job.data.value.original, value.as_ref()),
                     )))
                 }
+                Status::Value(CrdtValue::U64(value)) => {
+                    u64_records.push(job.clone_with_data(job.data.clone_with_states(
+                        ValueSnapshots::from_refs(&job.data.value.original, value.as_ref()),
+                    )))
+                }
                 _ => {}
             }
         }
         self.access_checker.import(executed_jobs);
         self.i256_checker.import(i256_records);
         self.u256_checker.import(u256_records);
+        self.u64_checker.import(u64_records);
     }
 
     /// Consumes the batch and returns job verdicts with conflict diagnostics.
@@ -92,18 +101,23 @@ impl Checker<Key> for ConflictDetector {
         let dropped: BTreeSet<_> = diagnostics.iter().map(|diagnostic| diagnostic.id).collect();
 
         // Check general accesses and signed/unsigned numeric bounds concurrently.
-        let (access, (i256, u256)) = rayon::join(
+        let (access, (i256, (u256, u64))) = rayon::join(
             || self.access_checker.check(diagnostics.clone()),
             || {
                 rayon::join(
                     || self.i256_checker.check_bounds(diagnostics.clone()),
-                    || self.u256_checker.check_bounds(diagnostics.clone()),
+                    || {
+                        rayon::join(
+                            || self.u256_checker.check_bounds(diagnostics.clone()),
+                            || self.u64_checker.check_bounds(diagnostics.clone()),
+                        )
+                    },
                 )
             },
         );
 
         // Keep all diagnostic types for selecting accepted sequence prefixes.
-        diagnostics.extend(access.into_iter().chain(i256).chain(u256));
+        diagnostics.extend(access.into_iter().chain(i256).chain(u256).chain(u64));
 
         // Only access conflicts allow selection to reject either endpoint.
         let pairs: BTreeSet<_> = diagnostics

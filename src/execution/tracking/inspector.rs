@@ -25,13 +25,15 @@ impl<CTX> Inspector<CTX> for Recorder {
             opcode::BALANCE => {
                 if let Ok(word) = interp.stack.peek(0) {
                     // We don't care about the result, just log the read.
-                    self.log_read(Key::Balance(word.into_address()));
+                    let address = word.into_address();
+                    self.log_read(Key::balance(address));
                 }
             }
 
             opcode::SELFBALANCE => {
                 // We don't care about the result, just log the read.
-                self.log_read(Key::Balance(interp.input.target_address()));
+                let address = interp.input.target_address();
+                self.log_read(Key::balance(address));
             }
 
             opcode::SLOAD => {
@@ -57,10 +59,23 @@ impl<CTX> Inspector<CTX> for Recorder {
                 }
             }
 
-            opcode::EXTCODESIZE | opcode::EXTCODECOPY | opcode::EXTCODEHASH => {
+            opcode::EXTCODESIZE | opcode::EXTCODECOPY => {
                 if let Ok(word) = interp.stack.peek(0) {
                     self.log_read(Key::Code(word.into_address()));
                 }
+            }
+
+            // The hash is 0 for an empty account, so it reads the account itself, not its code.
+            opcode::EXTCODEHASH => {
+                if let Ok(word) = interp.stack.peek(0) {
+                    self.log_read(Key::Account(word.into_address()));
+                }
+            }
+
+            // It sends its whole balance, so the amount is a read of it.
+            opcode::SELFDESTRUCT => {
+                let address = interp.input.target_address();
+                self.log_read(Key::balance(address));
             }
             _ => {}
         }

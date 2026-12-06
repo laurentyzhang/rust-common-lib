@@ -52,6 +52,14 @@ impl<DB, Store> StateDb<DB, Store> {
     }
 }
 
+/// Copies the overlay and the fallback; the copy starts without a commit error.
+impl<DB: Clone, Store: Clone> Clone for StateDb<DB, Store> {
+    /// Returns a copy over the same fallback.
+    fn clone(&self) -> Self {
+        Self::with_fallback(self.overlay.clone(), self.fallback.clone())
+    }
+}
+
 impl<DB, Store: OverlayWrite> StateDb<DB, Store> {
     /// Recover the owned EVM state.
     pub fn into_inner(self) -> EvmState {

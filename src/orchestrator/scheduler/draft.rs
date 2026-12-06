@@ -1,5 +1,5 @@
 use crate::orchestrator::scheduler;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::job_resolver::{ExecutionMode, ResolvedJob};
 use super::sender::Sender;
@@ -10,16 +10,22 @@ type NonceKey = (u64, u64);
 /// Draft execution plan used during scheduling before finalization.
 pub(super) struct DraftPlan<'a, Tx = ()> {
     generations: Vec<DraftGeneration<'a, Tx>>,
+    /// The generation after the last batch's, holding its joiners until the next batch joins them.
+    next: DraftGeneration<'a, Tx>,
 }
 
 struct DraftGeneration<'a, Tx = ()> {
     sequences: Vec<DraftSequence<'a, Tx>>,
+    /// Each joiner's global index, with the global indexes of its triggers in the previous
+    /// generation.
+    triggers: BTreeMap<u64, Vec<u64>>,
 }
 
 impl<'a, Tx> Default for DraftPlan<'a, Tx> {
     fn default() -> Self {
         Self {
             generations: Vec::new(),
+            next: DraftGeneration::default(),
         }
     }
 }
@@ -28,6 +34,7 @@ impl<'a, Tx> Default for DraftGeneration<'a, Tx> {
     fn default() -> Self {
         Self {
             sequences: Vec::new(),
+            triggers: BTreeMap::new(),
         }
     }
 }
@@ -38,7 +45,7 @@ struct DraftSequence<'a, Tx = ()> {
 
 struct DraftTransaction<'a, Tx = ()> {
     job: ResolvedJob<'a, Tx>,
-    is_deferred: bool,
+    in_join_phase: bool,
 }
 
 impl<'a, Tx> DraftTransaction<'a, Tx> {
@@ -52,19 +59,19 @@ impl<'a, Tx> DraftTransaction<'a, Tx> {
         (self.job.job.nonce, self.job.job.id.global)
     }
 
-    /// Copies the planned deferral flag into the job and drops its resolved policy.
+    /// Copies the planned join-phase flag into the job and drops its resolved policy.
     fn finalize(self) -> Job<Tx> {
         let mut transaction = self.job.job;
-        transaction.meta.is_deferred = self.is_deferred;
+        transaction.meta.in_join_phase = self.in_join_phase;
         transaction
     }
 }
 
 impl<'a, Tx> DraftSequence<'a, Tx> {
-    /// Starts a sequence with one resolved job and its planned deferral flag.
-    fn from_job(job: ResolvedJob<'a, Tx>, is_deferred: bool) -> Self {
+    /// Starts a sequence with one resolved job and its planned join-phase flag.
+    fn from_job(job: ResolvedJob<'a, Tx>, in_join_phase: bool) -> Self {
         Self {
-            transactions: vec![DraftTransaction { job, is_deferred }],
+            transactions: vec![DraftTransaction { job, in_join_phase }],
         }
     }
 
@@ -102,24 +109,7 @@ impl<'a, Tx> DraftGeneration<'a, Tx> {
         self.sequences
             .iter()
             .map(|sequence| sequence.transactions.len())
-            .sum()
-    }
-
-    /// Finds the first call to the callee as a (sequence index, transaction index) pair.
-    /// Returns `None` if no callee was supplied or no existing call matches it.
-    fn repeated_callee(&self, callee: Option<u64>) -> Option<(usize, usize)> {
-        let callee = callee?;
-        self.sequences
-            .iter()
-            .enumerate()
-            .find_map(|(sequence_index, sequence)| {
-                sequence
-                    .transactions
-                    .iter()
-                    .enumerate()
-                    .find(|(_, current)| current.job.job.id().map(|id| id.compact) == Some(callee))
-                    .map(|(transaction_index, _)| (sequence_index, transaction_index))
-            })
+            .sum::<usize>()
     }
 
     /// Reports whether another sequence here contains a same-sender predecessor.
@@ -174,7 +164,7 @@ impl<'a, Tx> DraftGeneration<'a, Tx> {
 
     /// Finds a target sequence in this earlier generation for `source.sequences[source_seq_ind]`.
     /// Returns its index only when exactly one sequence conflicts with the candidate and
-    /// the size, execution-mode, deferral, and sender-order checks allow the merge.
+    /// the size, execution-mode, join, and sender-order checks allow the merge.
     /// Returns `None` otherwise. The whole source sequence is considered; this function
     /// only checks eligibility, while `merge_into` performs the move.
     fn find_merge_target(
@@ -187,17 +177,17 @@ impl<'a, Tx> DraftGeneration<'a, Tx> {
             return None;
         }
 
-        // Preserve isolated and deferred execution boundaries.
-        if self.transactions().any(|transaction| {
-            transaction.job.mode == ExecutionMode::Isolated || transaction.is_deferred
-        }) {
+        // Preserve isolated and join boundaries: triggers and joiners stay in their generations.
+        if self
+            .transactions()
+            .any(|transaction| transaction.job.mode == ExecutionMode::Isolated)
+        {
             return None;
         }
         let candidate = &source.sequences[source_seq_ind];
         if candidate.transactions.iter().any(|transaction| {
             transaction.job.mode == ExecutionMode::Isolated
-                || transaction.is_deferred
-                || (config.deferral_enabled && transaction.job.deferrable)
+                || (config.join_enabled && transaction.job.joinable)
         }) {
             return None;
         }
@@ -215,7 +205,14 @@ impl<'a, Tx> DraftGeneration<'a, Tx> {
             .filter(|(_, sequence)| candidate.conflicts_with(sequence))
             .map(|(index, _)| index);
         let destination = conflicts.next()?;
-        if conflicts.next().is_some() || !self.preserves_nonce_spans(destination, candidate) {
+        // A joiner runs as a sequence of its own.
+        if conflicts.next().is_some()
+            || self.sequences[destination]
+                .transactions
+                .iter()
+                .any(|transaction| self.triggers.contains_key(&transaction.job.job.id.global))
+            || !self.preserves_nonce_spans(destination, candidate)
+        {
             return None;
         }
         Some(destination)
@@ -245,77 +242,88 @@ impl<'a, Tx> DraftGeneration<'a, Tx> {
     fn finalize(mut self) -> Generation<Tx> {
         self.sequences
             .sort_unstable_by_key(|sequence| sequence.transactions[0].job.job.id.global);
-        Generation::new(
+        let mut generation = Generation::new(
             self.sequences
                 .into_iter()
                 .map(DraftSequence::finalize)
                 .collect(),
-        )
+        );
+        generation.triggers = self.triggers;
+        generation
     }
 }
 
 impl<'a, Tx> DraftPlan<'a, Tx> {
-    /// Appends generations for a conflict-compatible batch, splitting repeated
-    /// deferrable callees when deferral is enabled and recording each job's deferred flag.
-    /// A sender's later jobs stay in the same generation as its earlier jobs or a later one.
+    /// Appends a generation for a conflict-compatible batch, joined by the previous batch's
+    /// joiners when they can share it, else after their own generation. With joins enabled, each joinable callee called more than once joins its calls on
+    /// its last call whose sender has no later job in the batch: that joiner is held back into the
+    /// next generation as a sequence of its own, recording the other calls as its triggers. Every
+    /// other call to a joinable callee joins itself.
     pub(super) fn push_batch(
         &mut self,
         batch: Vec<ResolvedJob<'a, Tx>>,
         config: &scheduler::Config,
     ) {
-        let mut generations = Vec::<DraftGeneration<'a, Tx>>::new();
-        let mut sender_floor = BTreeMap::<Sender, usize>::new();
-        let mut split_sources = BTreeSet::<usize>::new();
-
-        for job in batch {
-            let sender = job.job.sender;
-            let mut generation_index = sender_floor.get(&sender).copied().unwrap_or(0);
-            let mut is_deferred = false;
-
-            loop {
-                while generations.len() <= generation_index {
-                    generations.push(DraftGeneration::default());
-                }
-
-                let repeated = if config.deferral_enabled && job.deferrable {
-                    generations[generation_index]
-                        .repeated_callee(job.job.id().map(|callee| callee.compact))
-                } else {
-                    None
-                };
-
-                let Some((sequence_index, transaction_index)) = repeated else {
-                    generations[generation_index]
-                        .sequences
-                        .push(DraftSequence::from_job(job, is_deferred));
-                    sender_floor.insert(sender, generation_index);
-                    break;
-                };
-
-                let existing = &mut generations[generation_index].sequences[sequence_index]
-                    .transactions[transaction_index];
-                if existing.job.job.id.global > job.job.id.global {
-                    existing.is_deferred = true;
-                } else {
-                    is_deferred = true;
-                }
-                split_sources.insert(generation_index);
-                generation_index += 1;
-            }
-        }
-
-        for (index, mut generation) in generations.into_iter().enumerate() {
-            if config.deferral_enabled
-                && !split_sources.contains(&index)
-                && generation.job_count() == 1
+        // Each joinable callee's calls, and each sender's last job, in the batch.
+        let mut calls = BTreeMap::<u64, Vec<(u64, Sender)>>::new();
+        let mut last_jobs = BTreeMap::<Sender, u64>::new();
+        for job in &batch {
+            last_jobs.insert(job.job.sender, job.job.id.global);
+            if config.join_enabled
+                && job.joinable
+                && let Some(callee) = job.job.id()
             {
-                let transaction = &mut generation.sequences[0].transactions[0];
-                if transaction.job.deferrable {
-                    transaction.is_deferred = true;
+                calls
+                    .entry(callee.compact)
+                    .or_default()
+                    .push((job.job.id.global, job.job.sender));
+            }
+        }
+        let joiners = calls
+            .iter()
+            .filter(|(_, calls)| calls.len() > 1)
+            .filter_map(|(callee, calls)| {
+                calls
+                    .iter()
+                    .rev()
+                    .find(|(global, sender)| last_jobs[sender] == *global)
+                    .map(|(global, _)| (*callee, *global))
+            })
+            .collect::<BTreeMap<_, _>>();
+
+        // The previous batch's joiners join this batch's generation, unless one can't share it.
+        let mut generation = std::mem::take(&mut self.next);
+        if generation
+            .transactions()
+            .any(|held| batch.iter().any(|job| !held.job.can_share_batch_with(job)))
+        {
+            self.push_generation(generation);
+            generation = DraftGeneration::default();
+        }
+        for job in batch {
+            let callee = job.job.id().map(|callee| callee.compact);
+            match callee.and_then(|callee| joiners.get(&callee).map(|joiner| (callee, *joiner))) {
+                Some((callee, joiner)) if joiner == job.job.id.global => {
+                    let triggers = calls[&callee]
+                        .iter()
+                        .map(|(global, _)| *global)
+                        .filter(|global| *global != joiner)
+                        .collect();
+                    self.next.triggers.insert(joiner, triggers);
+                    self.next.sequences.push(DraftSequence::from_job(job, true));
+                }
+                Some(_) => generation
+                    .sequences
+                    .push(DraftSequence::from_job(job, false)),
+                None => {
+                    let in_join_phase = job.joinable;
+                    generation
+                        .sequences
+                        .push(DraftSequence::from_job(job, in_join_phase));
                 }
             }
-            self.push_generation(generation);
         }
+        self.push_generation(generation);
     }
 
     /// Appends the generation only if it contains at least one sequence.
@@ -325,10 +333,13 @@ impl<'a, Tx> DraftPlan<'a, Tx> {
         }
     }
 
-    /// Reduces execution rounds by merging into the immediately preceding retained generation.
-    /// Drops generations emptied by merging; partially merged generations remain as
-    /// boundaries for subsequent moves. A zero merge threshold disables this pass.
+    /// Appends the last batch's joiners as the final generation, then reduces execution rounds by
+    /// merging into the immediately preceding retained generation. Drops generations emptied by
+    /// merging; partially merged generations remain as boundaries for subsequent moves. A zero
+    /// merge threshold disables merging.
     pub(super) fn compact(&mut self, config: &scheduler::Config) {
+        let next = std::mem::take(&mut self.next);
+        self.push_generation(next);
         if config.merge_threshold == 0 {
             return;
         }

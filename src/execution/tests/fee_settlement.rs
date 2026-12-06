@@ -147,6 +147,7 @@ fn parallel_conflicts_keep_every_fee_and_nonce() {
                 .unwrap(),
         );
         let mut generation = Generation {
+            triggers: Default::default(),
             sequences: callers
                 .into_iter()
                 .enumerate()
@@ -170,9 +171,11 @@ fn parallel_conflicts_keep_every_fee_and_nonce() {
                 &pool,
                 &mut ConflictDetector::new(),
                 block_state(fallback.clone()),
+                None,
+                false,
                 &runner(&factory),
             )
-            .map(|(raws, state)| (raws, state.into_inner()))
+            .map(|(raws, state, _)| (raws, state.into_inner()))
             .unwrap();
         let mut gas = 0;
         let mut accepted = 0;
@@ -423,9 +426,11 @@ fn single_sequence_respects_total_gas_limit() {
             &pool,
             &mut checker,
             block_state(fallback.clone()),
+            None,
+            false,
             &runner(&factory()),
         )
-        .map(|(raws, state)| (raws, state.into_inner()))
+        .map(|(raws, state, _)| (raws, state.into_inner()))
         .unwrap();
 
     assert_eq!(
@@ -435,4 +440,265 @@ fn single_sequence_respects_total_gas_limit() {
             .sum::<u64>(),
         21_000
     );
+}
+
+/// Builds a legacy call to `contract` with a joinable selector and `word` as its argument.
+fn call(id: u64, caller: Address, contract: Address, word: u8) -> Job<(ArcologyTx, Recovered)> {
+    let mut input = vec![0x11, 0x22, 0x33, 0x44];
+    input.extend_from_slice(&U256::from(word).to_be_bytes::<32>());
+    job(id, caller, TxKind::Call(contract), 0, input.into())
+}
+
+#[test]
+fn a_rejected_joiner_fails_its_triggers_and_their_readers() {
+    use crate::crdt::state::{Status, Tracked};
+    use crate::execution::output::ExecutionOutput;
+    use crate::orchestrator::resolver::{Checker, Reason};
+    use crate::store::key::Key;
+
+    /// Hands out fixed verdicts.
+    struct Verdicts(Vec<CommitVerdict<Key>>);
+    /// Ignores the records and returns the fixed verdicts.
+    impl Checker<Key> for Verdicts {
+        fn import(&mut self, _: Vec<ExecutionOutput<Key, Tracked<Status, Status>>>) {}
+
+        fn check(&mut self) -> Vec<CommitVerdict<Key>> {
+            std::mem::take(&mut self.0)
+        }
+    }
+
+    const PREPAID: u64 = 20_000;
+    let factory = factory();
+    let contract = Address::repeat_byte(0x99);
+    let beneficiary = Address::repeat_byte(0x88);
+    let callers = [0x11, 0x22, 0x33, 0x44, 0x55].map(Address::repeat_byte);
+    let mut state =
+        EvmState::from_iter(callers.map(|caller| (caller, account(FUNDS, Bytes::new()))));
+    // Word 2 reads slot 10; any other word w stores 1 in slot w + 10.
+    state.insert(
+        contract,
+        account(
+            0,
+            Bytes::from_static(&[
+                0x60, 0x04, 0x35, 0x80, 0x60, 0x02, 0x14, 0x60, 0x12, 0x57, 0x60, 0x0a, 0x01, 0x60,
+                0x01, 0x90, 0x55, 0x00, 0x5b, 0x60, 0x0a, 0x54, 0x00,
+            ]),
+        ),
+    );
+    let fallback = Arc::new(StateDb::new(state));
+    let config = ParaBlockConfig {
+        env: env(beneficiary),
+        ctx: OpBlockExecutionCtx::default(),
+    };
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap(),
+    );
+    let sequences = |jobs: Vec<Job<_>>| {
+        jobs.into_iter()
+            .map(|job| JobSequence {
+                jobs: vec![job],
+                nonce_offsets: Vec::new(),
+            })
+            .collect()
+    };
+
+    // Two triggers store slot 10.
+    let mut triggers = Generation {
+        triggers: Default::default(),
+        sequences: sequences(
+            [0, 1]
+                .map(|id| {
+                    let mut job = call(id, callers[id as usize], contract, 0);
+                    job.meta.trigger_prepaid_gas = PREPAID;
+                    job
+                })
+                .into(),
+        ),
+    };
+    triggers.assign_ids(0);
+    let (mut earlier, state, kept) = triggers
+        .run(
+            &factory,
+            &config,
+            &pool,
+            &mut ConflictDetector::new(),
+            block_state(fallback.clone()),
+            None,
+            true,
+            &runner(&factory),
+        )
+        .unwrap();
+    assert!(
+        earlier
+            .iter()
+            .all(|raw| raw.verdict.decision == CommitDecision::Accepted)
+    );
+
+    // Their joiner stores slot 11, beside a reader of slot 10 and a job storing slot 13; the
+    // joiner is rejected.
+    let mut joiner = call(2, callers[2], contract, 1);
+    joiner.meta.trigger_prepaid_gas = PREPAID;
+    joiner.meta.in_join_phase = true;
+    let mut joining = Generation {
+        triggers: [(2, vec![0, 1])].into(),
+        sequences: sequences(vec![
+            joiner,
+            call(3, callers[3], contract, 2),
+            call(4, callers[4], contract, 3),
+        ]),
+    };
+    joining.assign_ids(1);
+    let ids = joining
+        .sequences
+        .iter()
+        .map(|sequence| sequence.jobs[0].id)
+        .collect::<Vec<_>>();
+    let mut checker = Verdicts(
+        ids.iter()
+            .map(|&id| CommitVerdict {
+                id,
+                decision: if id.global == 2 {
+                    CommitDecision::Rejected
+                } else {
+                    CommitDecision::Accepted
+                },
+                conflicts: Vec::new(),
+            })
+            .collect(),
+    );
+    let (later, state, _) = joining
+        .run(
+            &factory,
+            &config,
+            &pool,
+            &mut checker,
+            state,
+            Some((kept.unwrap(), &mut earlier)),
+            false,
+            &runner(&factory),
+        )
+        .unwrap();
+    let committed = state.into_inner();
+
+    // The triggers fail with their joiner, and the reader of what they wrote with them.
+    for raw in &earlier {
+        assert_eq!(raw.verdict.decision, CommitDecision::Rejected);
+        assert!(
+            raw.verdict
+                .conflicts
+                .contains(&(raw.id, Reason::Dependency(ids[0])))
+        );
+    }
+    let decisions = later
+        .iter()
+        .map(|raw| (raw.id.global, raw.verdict.decision))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        decisions,
+        vec![
+            (2, CommitDecision::Rejected),
+            (3, CommitDecision::Rejected),
+            (4, CommitDecision::Accepted)
+        ]
+    );
+    assert!(matches!(
+        later[1].verdict.conflicts[..],
+        [(_, Reason::Dependency(writer))] if writer.generation == 0
+    ));
+
+    // Only the accepted job's slot is stored; every rejected job keeps only its nonce and fee,
+    // the triggers' prepayments included.
+    let slot = |key: u64| {
+        committed[&contract]
+            .storage
+            .get(&U256::from(key))
+            .map(|slot| slot.present_value())
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        [10, 11, 13].map(slot),
+        [U256::ZERO, U256::ZERO, U256::from(1)]
+    );
+    for mut raw in earlier.into_iter().chain(later) {
+        let used = raw
+            .result_and_state()
+            .as_ref()
+            .unwrap()
+            .result
+            .tx_gas_used();
+        let caller = callers[raw.id.global as usize];
+        assert_eq!(committed[&caller].info.nonce, 1);
+        assert_eq!(
+            committed[&caller].info.balance,
+            U256::from(FUNDS - used * 10)
+        );
+    }
+    let held = callers
+        .into_iter()
+        .chain([beneficiary, BASE_FEE_RECIPIENT])
+        .fold(U256::ZERO, |sum, address| {
+            sum + committed
+                .get(&address)
+                .map(|account| account.info.balance)
+                .unwrap_or_default()
+        });
+    assert_eq!(held, U256::from(FUNDS * 5));
+}
+
+#[test]
+fn a_reverted_trigger_gets_its_prepayment_back_in_its_own_transaction() {
+    let factory = factory();
+    let contract = Address::repeat_byte(0x99);
+    let caller = Address::repeat_byte(0x11);
+    let mut state = EvmState::from_iter([(caller, account(FUNDS, Bytes::new()))]);
+    // Reverts.
+    state.insert(
+        contract,
+        account(0, Bytes::from_static(&[0x60, 0, 0x60, 0, 0xfd])),
+    );
+    let fallback = Arc::new(StateDb::new(state));
+    let config = ParaBlockConfig {
+        env: env(Address::repeat_byte(0x88)),
+        ctx: OpBlockExecutionCtx::default(),
+    };
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap(),
+    );
+    let mut trigger = call(0, caller, contract, 0);
+    trigger.meta.trigger_prepaid_gas = 20_000;
+    let mut generation = Generation {
+        triggers: Default::default(),
+        sequences: vec![JobSequence {
+            jobs: vec![trigger],
+            nonce_offsets: Vec::new(),
+        }],
+    };
+    generation.assign_ids(0);
+    let (mut outcomes, committed) = generation
+        .run(
+            &factory,
+            &config,
+            &pool,
+            &mut ConflictDetector::new(),
+            block_state(fallback),
+            None,
+            false,
+            &runner(&factory),
+        )
+        .map(|(raws, state, _)| (raws, state.into_inner()))
+        .unwrap();
+
+    let executed = outcomes[0].result_and_state().as_ref().unwrap();
+    assert!(!executed.result.is_success());
+    let used = executed.result.tx_gas_used();
+    // It paid only its gas: its result state and the block state agree.
+    let paid = U256::from(FUNDS - used * 10);
+    assert_eq!(executed.state[&caller].info.balance, paid);
+    assert_eq!(committed[&caller].info.balance, paid);
 }

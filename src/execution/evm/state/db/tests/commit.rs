@@ -30,11 +30,13 @@ fn commit_applies_scalar_materialization_and_keeps_other_slots() {
 
     let value = scalar::KeyCodec::encode(
         Namespace::U256,
+        scalar::Flag::User,
         scalar::Property::Value as u8,
         Address::ZERO,
     );
     let delta = scalar::KeyCodec::encode(
         Namespace::U256,
+        scalar::Flag::User,
         scalar::Property::PosDelta as u8,
         Address::ZERO,
     );
@@ -141,11 +143,13 @@ fn commit_updates_code_and_keeps_it_when_not_loaded_again() {
 fn commit_rebases_slots_on_fallback_and_keeps_their_originals() {
     let delta = scalar::KeyCodec::encode(
         Namespace::U256,
+        scalar::Flag::User,
         scalar::Property::PosDelta as u8,
         Address::ZERO,
     );
     let value = scalar::KeyCodec::encode(
         Namespace::U256,
+        scalar::Flag::User,
         scalar::Property::Value as u8,
         Address::ZERO,
     );

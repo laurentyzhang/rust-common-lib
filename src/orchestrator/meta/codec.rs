@@ -15,10 +15,8 @@ pub enum MetaFieldId {
     ConflictCount = 1,
     /// Conflict peer list: index 0 holds its byte length, indexes 1.. its chunks.
     ConflictIndex = 2,
-    /// Deferred peer list: index 0 holds its byte length, indexes 1.. its chunks.
-    DeferredIndex = 4,
-    /// Gas limit of this function's deferred call, set once; zero disables deferral.
-    DeferredGasLimit = 5,
+    /// Gas each call prepays for this function's join phase, set once; zero means not joinable.
+    TriggerPrepaidGas = 5,
 }
 
 // Key: [ARCO:4][version:1][namespace:1][reserved:1][selector:4][property:1][slot index:4][host prefix:16].
@@ -30,7 +28,7 @@ impl MetaFieldId {
 
     /// Returns the slot codec for this field's list; its keys match `slot` for the same index.
     pub fn codec(self, contract: Address, selector: [u8; 4]) -> execution::Codec {
-        let mut prefix = namespace::Codec::encode(Namespace::Meta).to_vec();
+        let mut prefix = namespace::Codec::encode(Namespace::Meta, 0).to_vec();
         prefix.extend_from_slice(&selector);
         prefix.push(self as u8);
         execution::Codec::new(prefix, contract[..16].to_vec())
@@ -50,12 +48,12 @@ pub struct Codec;
 impl Codec {
     /// Recognizes metadata fields with CRDT updates.
     pub fn is_crdt(key: U256) -> bool {
-        matches!(Self::decode(key), Some((property, _, _, _)) if property == MetaFieldId::DeferredGasLimit as u8)
+        matches!(Self::decode(key), Some((property, _, _, _)) if property == MetaFieldId::TriggerPrepaidGas as u8)
     }
 
     pub fn encode(property: u8, contract: Address, selector: [u8; 4], index: u32) -> U256 {
         let mut bytes = [0; 32];
-        bytes[..PREFIX_LEN].copy_from_slice(&namespace::Codec::encode(Namespace::Meta));
+        bytes[..PREFIX_LEN].copy_from_slice(&namespace::Codec::encode(Namespace::Meta, 0));
         bytes[7..11].copy_from_slice(&selector);
         bytes[11] = property;
         bytes[12..16].copy_from_slice(&index.to_be_bytes());
@@ -65,8 +63,8 @@ impl Codec {
 
     /// Returns property, selector, slot index, and host address prefix.
     pub fn decode(key: U256) -> Option<(u8, [u8; 4], u32, [u8; 16])> {
-        let (namespace, payload) = namespace::Codec::decode(key)?;
-        if namespace != Namespace::Meta {
+        let (namespace, flag, payload) = namespace::Codec::decode(key)?;
+        if namespace != Namespace::Meta || flag != 0 {
             return None;
         }
         let property = payload[4];

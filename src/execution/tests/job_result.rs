@@ -15,6 +15,7 @@ fn zero_deletes_only_ordinary_evm_slots() {
         (
             scalar::KeyCodec::encode(
                 Namespace::U256,
+                scalar::Flag::User,
                 scalar::Property::PosDelta as u8,
                 Address::ZERO,
             ),
@@ -23,12 +24,16 @@ fn zero_deletes_only_ordinary_evm_slots() {
         (
             scalar::KeyCodec::encode(
                 Namespace::I256,
+                scalar::Flag::User,
                 scalar::Property::NegDelta as u8,
                 Address::ZERO,
             ),
             false,
         ),
-        (MetaProperty::DeferredGasLimit.slot(owner, [0; 4], 0), false),
+        (
+            MetaProperty::TriggerPrepaidGas.slot(owner, [0; 4], 0),
+            false,
+        ),
     ];
     let mut account = Account::from(AccountInfo::default().with_nonce(1));
     for &(slot, _) in &slots {
@@ -166,6 +171,7 @@ fn scalar_value_records_carry_the_combined_scalar_and_ordinary_slots_are_strippe
     let current = [0, 100, 42, 5, 0];
     let slots = scalar::Indexer::new(scalar::KeyCodec::encode(
         Namespace::U256,
+        scalar::Flag::User,
         scalar::Property::Value as u8,
         Address::ZERO,
     ));

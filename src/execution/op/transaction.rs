@@ -26,6 +26,14 @@ impl From<TxEnv> for ArcologyTx {
     }
 }
 
+/// Execution-only adjustments; the signed transaction is unchanged.
+impl ArcologyTx {
+    /// Sets the gas limit the EVM runs with, for the join phase's prepayment and pool.
+    pub(crate) fn set_gas_limit(&mut self, gas_limit: u64) {
+        self.op_tx.base.gas_limit = gas_limit;
+    }
+}
+
 impl IntoTxEnv<Self> for ArcologyTx {
     fn into_tx_env(self) -> Self {
         self

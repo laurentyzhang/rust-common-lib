@@ -35,15 +35,13 @@ fn pairs<K>(verdicts: &[CommitVerdict<K>]) -> BTreeSet<(ID, ID)> {
 }
 
 pub(super) fn transition(
+    global: u64,
     key: u64,
     data: Tracked<CrdtValue<'static>, CrdtValue<'static>>,
 ) -> ExecutionOutput<Key, Tracked<Status, Status>> {
     let snapshots = crate::crdt::state::status::reduce_to_statuses(&data.value);
     ExecutionOutput {
-        id: ID {
-            sequence: data.id,
-            ..ID::new(0, data.id)
-        },
+        id: job_id(global),
         key: Key::Block(key),
         gas_used: 0,
         accumulated_gas: 0,
@@ -58,7 +56,7 @@ fn record(
     key: u64,
     gas_used: u64,
 ) -> ExecutionOutput<Key, Tracked<Status, Status>> {
-    let mut data = Tracked::new_owned_existing(CrdtValue::from(Scalar::<U256>::default()), global);
+    let mut data = Tracked::new_owned_existing(CrdtValue::from(Scalar::<U256>::default()));
     assert!(data.get().is_some());
     data.add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(1))))
         .unwrap();
@@ -161,7 +159,7 @@ fn checks_numeric_bounds_across_multiple_imports() {
     for (index, (delta, gas)) in [(1, 1), (6, 1), (7, 20), (8, 10)].into_iter().enumerate() {
         let id = index as u64 + 1;
         let scalar = Scalar::<U256>::new(U256::ZERO, U256::from(10)).unwrap();
-        let mut data = Tracked::new_owned_existing(CrdtValue::from(scalar), id);
+        let mut data = Tracked::new_owned_existing(CrdtValue::from(scalar));
         data.add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(delta))))
             .unwrap();
         records.push(ExecutionOutput {
@@ -308,7 +306,7 @@ fn numeric_checks_use_job_differences_and_independent_directions() {
                             max: U256::from(upper as u64),
                         })
                     };
-                    let mut record = transition(7, Tracked::new_owned_existing(scalar, global));
+                    let mut record = transition(global, 7, Tracked::new_owned_existing(scalar));
                     record.id.sequence = sequence;
                     record.id.job = job;
                     record.gas_used = 100 - global;
@@ -419,23 +417,23 @@ fn combined_records() -> Vec<Record> {
     let signed = CrdtValue::from(
         Scalar::<I256>::new(I256::unchecked_from(-5), I256::unchecked_from(5)).unwrap(),
     );
-    let mut deleter = Tracked::new_owned_existing(unsigned.clone(), 11);
+    let mut deleter = Tracked::new_owned_existing(unsigned.clone());
     deleter.remove().unwrap();
-    let mut reader = Tracked::new_owned_existing(unsigned, 30);
+    let mut reader = Tracked::new_owned_existing(unsigned);
     assert!(reader.get().is_some());
-    let mut first_delta = Tracked::new_owned_existing(signed.clone(), 5);
+    let mut first_delta = Tracked::new_owned_existing(signed.clone());
     first_delta
         .add_delta(CrdtDelta::I256(DeltaOp::Add(U256::from(3))))
         .unwrap();
-    let mut second_delta = Tracked::new_owned_existing(signed, 20);
+    let mut second_delta = Tracked::new_owned_existing(signed);
     second_delta
         .add_delta(CrdtDelta::I256(DeltaOp::Add(U256::from(4))))
         .unwrap();
     vec![
-        transition(10, reader),
-        transition(20, second_delta),
-        transition(10, deleter),
-        transition(20, first_delta),
+        transition(30, 10, reader),
+        transition(20, 20, second_delta),
+        transition(11, 10, deleter),
+        transition(5, 20, first_delta),
     ]
 }
 
@@ -531,18 +529,18 @@ fn preserves_access_and_numeric_reasons_for_the_same_job() {
     let value = CrdtValue::from(
         Scalar::<I256>::new(I256::unchecked_from(-5), I256::unchecked_from(5)).unwrap(),
     );
-    let mut first = Tracked::new_owned_existing(value.clone(), 1);
+    let mut first = Tracked::new_owned_existing(value.clone());
     first
         .add_delta(CrdtDelta::I256(DeltaOp::Add(U256::from(3))))
         .unwrap();
-    let mut second = Tracked::new_owned_existing(value, 2);
+    let mut second = Tracked::new_owned_existing(value);
     assert!(second.get().is_some());
     second
         .add_delta(CrdtDelta::I256(DeltaOp::Add(U256::from(4))))
         .unwrap();
     let mut detector = ConflictDetector::new();
-    detector.import(vec![transition(7, second)]);
-    detector.import(vec![transition(7, first)]);
+    detector.import(vec![transition(2, 7, second)]);
+    detector.import(vec![transition(1, 7, first)]);
     let result = detector.check();
     assert_eq!(
         accepted_ids(&result)
@@ -591,13 +589,13 @@ fn single_sequence_is_accepted_without_checks_and_consumes_the_batch() {
             CrdtDelta::U256(DeltaOp::Add(U256::from(1))),
         ),
     ] {
-        let mut first = Tracked::new_owned_existing(value.clone(), 9);
+        let mut first = Tracked::new_owned_existing(value.clone());
         first.add_delta(first_delta).unwrap();
-        let mut second = Tracked::new_owned_existing(value, 3);
+        let mut second = Tracked::new_owned_existing(value);
         second.add_delta(second_delta).unwrap();
-        let mut first = transition(7, first);
+        let mut first = transition(9, 7, first);
         first.id.sequence = 0;
-        let mut second = transition(7, second);
+        let mut second = transition(3, 7, second);
         second.id.sequence = 0;
         second.id.job = 1;
         let ids = vec![second.id, first.id];
@@ -654,13 +652,13 @@ fn numeric_reads_remain_visible_to_access_detection() {
             CrdtDelta::U256(DeltaOp::Add(U256::from(1))),
         ),
     ] {
-        let mut reader = Tracked::new_owned_existing(value.clone(), 1);
+        let mut reader = Tracked::new_owned_existing(value.clone());
         assert!(reader.get().is_some());
-        let mut writer = Tracked::new_owned_existing(value, 2);
+        let mut writer = Tracked::new_owned_existing(value);
         writer.add_delta(delta).unwrap();
         let mut detector = ConflictDetector::new();
-        detector.import(vec![transition(7, writer)]);
-        detector.import(vec![transition(7, reader)]);
+        detector.import(vec![transition(2, 7, writer)]);
+        detector.import(vec![transition(1, 7, reader)]);
         let result = detector.check();
         assert_eq!(
             rejected_ids(&result)
@@ -736,13 +734,13 @@ fn numeric_overflow_and_underflow_reach_the_checker_for_every_numeric_type() {
             true,
         ),
     ] {
-        let mut first = Tracked::new_owned_existing(value.clone(), 1);
+        let mut first = Tracked::new_owned_existing(value.clone());
         first.add_delta(first_delta).unwrap();
-        let mut second = Tracked::new_owned_existing(value, 2);
+        let mut second = Tracked::new_owned_existing(value);
         second.add_delta(second_delta).unwrap();
         let mut detector = ConflictDetector::new();
-        detector.import(vec![transition(7, second)]);
-        detector.import(vec![transition(7, first)]);
+        detector.import(vec![transition(2, 7, second)]);
+        detector.import(vec![transition(1, 7, first)]);
         let result = detector.check();
         assert_eq!(
             rejected_ids(&result)
@@ -995,11 +993,11 @@ fn concurrent_deltas_to_a_new_scalar_do_not_conflict() {
             CrdtDelta::I256(DeltaOp::Sub(U256::from(5))),
         ),
     ] {
-        let mut first = Tracked::new_owned(value.clone(), 1);
+        let mut first = Tracked::new_owned(value.clone());
         first.add_delta(first_delta).unwrap();
-        let mut second = Tracked::new_owned(value, 2);
+        let mut second = Tracked::new_owned(value);
         second.add_delta(second_delta).unwrap();
-        let (first, second) = (transition(7, first), transition(7, second));
+        let (first, second) = (transition(1, 7, first), transition(2, 7, second));
         assert!(first.data.is_newly_created() && second.data.is_newly_created());
 
         let verdicts = verdicts_of(vec![first, second]);
@@ -1015,11 +1013,11 @@ fn concurrent_deltas_to_a_new_scalar_do_not_conflict() {
 fn new_scalars_with_different_bounds_conflict() {
     let created = |max: u64, id: u64| {
         let scalar = Scalar::<U256>::new(U256::ZERO, U256::from(max)).unwrap();
-        let mut record = Tracked::new_owned(CrdtValue::from(scalar), id);
+        let mut record = Tracked::new_owned(CrdtValue::from(scalar));
         record
             .add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(3))))
             .unwrap();
-        transition(7, record)
+        transition(id, 7, record)
     };
 
     let verdicts = verdicts_of(vec![created(100, 1), created(200, 2)]);
@@ -1035,11 +1033,11 @@ fn new_scalars_with_different_values_conflict() {
     let created = |value: u64, id: u64| {
         let scalar =
             Scalar::<U256>::with_delta(U256::from(value), DeltaOp::Add(U256::ZERO)).unwrap();
-        let mut record = Tracked::new_owned(CrdtValue::from(scalar), id);
+        let mut record = Tracked::new_owned(CrdtValue::from(scalar));
         record
             .add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(1))))
             .unwrap();
-        transition(7, record)
+        transition(id, 7, record)
     };
 
     let verdicts = verdicts_of(vec![created(3, 1), created(5, 2)]);
@@ -1052,15 +1050,15 @@ fn new_scalars_with_different_values_conflict() {
 /// matter, so both land.
 #[test]
 fn new_delta_key_values_do_not_conflict() {
-    let balance = Key::Balance(Address::repeat_byte(1));
+    let balance = Key::balance(Address::repeat_byte(1));
     let created = |value: u64, id: u64| {
         let scalar =
             Scalar::<U256>::with_delta(U256::from(value), DeltaOp::Add(U256::ZERO)).unwrap();
-        let mut record = Tracked::new_owned(CrdtValue::from(scalar), id);
+        let mut record = Tracked::new_owned(CrdtValue::from(scalar));
         record
             .add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(1))))
             .unwrap();
-        let mut record = transition(0, record);
+        let mut record = transition(id, 0, record);
         record.key = balance.clone();
         record
     };
@@ -1075,17 +1073,17 @@ fn new_delta_key_values_do_not_conflict() {
 #[test]
 fn reading_a_concurrently_created_scalar_conflicts() {
     let value = CrdtValue::from(Scalar::<U256>::default());
-    let mut reader = Tracked::new_owned(value.clone(), 1);
+    let mut reader = Tracked::new_owned(value.clone());
     assert!(reader.get().is_some());
     reader
         .add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(3))))
         .unwrap();
-    let mut adder = Tracked::new_owned(value, 2);
+    let mut adder = Tracked::new_owned(value);
     adder
         .add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(5))))
         .unwrap();
 
-    let verdicts = verdicts_of(vec![transition(7, reader), transition(7, adder)]);
+    let verdicts = verdicts_of(vec![transition(1, 7, reader), transition(2, 7, adder)]);
 
     assert_eq!(rejected_ids(&verdicts).len(), 1);
 }
@@ -1107,7 +1105,6 @@ fn reading_a_slot_another_sequence_overwrites_conflicts() {
             gas_used: 0,
             accumulated_gas: 0,
             data: Tracked {
-                id,
                 value: ValueSnapshots {
                     original: Status::Tag(Tag::Stripped),
                     current: Status::Tag(Tag::Stripped),
@@ -1134,15 +1131,15 @@ fn adding(
     read: bool,
 ) -> Record {
     let mut record = if created {
-        Tracked::new_owned(value.clone(), id)
+        Tracked::new_owned(value.clone())
     } else {
-        Tracked::new_owned_existing(value.clone(), id)
+        Tracked::new_owned_existing(value.clone())
     };
     if read {
         assert!(record.get().is_some());
     }
     record.add_delta(delta).unwrap();
-    transition(7, record)
+    transition(id, 7, record)
 }
 
 /// The rejected globals, whether any access conflict was reported, and each verdict's numeric
@@ -1404,4 +1401,12 @@ fn a_creation_conflict_and_a_broken_bound_reject_one_side() {
     assert_eq!(rejected, vec![2]);
     assert!(access && has_creation_conflict(&verdicts, &Key::Block(7)));
     assert_eq!(numeric.len(), 1);
+}
+
+/// The ID of the job with global index `global`, in a sequence of its own.
+fn job_id(global: u64) -> ID {
+    ID {
+        sequence: global,
+        ..ID::new(0, global)
+    }
 }

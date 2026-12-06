@@ -415,3 +415,163 @@ fn concurrent_payments_to_a_new_address_both_land() {
         U256::from(3_000)
     );
 }
+
+#[test]
+fn parallel_calls_share_their_join_work() {
+    use crate::orchestrator::meta::{self, MetaFieldId};
+    use crate::orchestrator::resolver::CommitDecision;
+    use alloy_evm::revm::state::{Bytecode, EvmStorageSlot};
+    use alloy_primitives::Bytes;
+
+    const PREPAID: u64 = 50_000;
+    const SELECTOR: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
+    // Stores 1 in slot 1 when the word after the selector is non-zero, else just stops.
+    let code = Bytecode::new_raw(Bytes::from_static(&[
+        0x60, 0x04, 0x35, 0x15, 0x60, 0x0d, 0x57, 0x60, 0x01, 0x60, 0x01, 0x55, 0x00, 0x5b, 0x00,
+    ]));
+    let contract = address(0xcc, 0);
+    let mut joinable = Account::from(AccountInfo {
+        code_hash: code.hash_slow(),
+        code: Some(code),
+        nonce: 1,
+        ..Default::default()
+    });
+    joinable.mark_touch();
+    joinable.storage.insert(
+        MetaFieldId::TriggerPrepaidGas.slot(contract, SELECTOR, 0),
+        EvmStorageSlot::new_changed(
+            U256::ZERO,
+            meta::Codec::encode_u64(PREPAID),
+            Default::default(),
+        ),
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let mdbx = Arc::new(LocalMdbxStore::open_for_test(directory.path()).unwrap());
+    let store = Arc::new(<PersistentStore>::new(
+        1 << 20,
+        64,
+        ByWeight,
+        Default::default(),
+        Some(mdbx.clone()),
+    ));
+    let mut committer = PersistentStoreCommitter::default();
+    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
+    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
+    let mut runner = SyncBlockRunner {
+        factory: ArcologyBlockExecutorFactory::new(
+            OpAlloyReceiptBuilder::default(),
+            OpChainHardforks::op_mainnet(),
+            ArcologyEvmFactory::try_new(CallRouter::new()).unwrap(),
+        ),
+        pool: Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap(),
+        ),
+        set_cumulative: ignore_cumulative,
+        planner: planner::Greedy::new(
+            StateDb::new(EvmState::from_iter([(contract, joinable.clone())])),
+            Default::default(),
+        ),
+        committer,
+    };
+    let senders = [address(0xaa, 0), address(0xaa, 1), address(0xaa, 2)];
+    let funded = || {
+        let mut account = Account::from(AccountInfo {
+            balance: U256::from(FUNDS),
+            ..Default::default()
+        });
+        account.mark_touch();
+        account
+    };
+    let mut genesis = EvmState::from_iter(
+        [
+            senders[0],
+            senders[1],
+            senders[2],
+            BENEFICIARY,
+            BASE_FEE_RECIPIENT,
+        ]
+        .map(|address| (address, funded())),
+    );
+    genesis.insert(contract, joinable);
+    runner.committer.buffer(0, genesis);
+    runner.commit_block(vec![0]).unwrap();
+
+    // Three calls to the joinable function; the last one, the join call, stores a slot.
+    let call = |caller: Address, word: u8| {
+        let mut typed = OpTypedTransaction::Legacy(Default::default());
+        let OpTypedTransaction::Legacy(tx) = &mut typed else {
+            unreachable!()
+        };
+        tx.to = TxKind::Call(contract);
+        tx.gas_limit = 150_000;
+        tx.gas_price = 10;
+        let mut input = SELECTOR.to_vec();
+        input.extend_from_slice(&U256::from(word).to_be_bytes::<32>());
+        tx.input = input.into();
+        let tx =
+            OpTxEnvelope::new_unhashed(typed, Signature::new(U256::from(1), U256::from(1), false));
+        (
+            ArcologyTx::from_recovered_tx(&tx, caller),
+            Recovered { tx, signer: caller },
+        )
+    };
+    let config = ParaBlockConfig {
+        env: env(1),
+        ctx: OpBlockExecutionCtx::default(),
+    };
+    let (mut results, _) = runner
+        .run(
+            &config,
+            [
+                call(senders[0], 0),
+                call(senders[1], 0),
+                call(senders[2], 1),
+            ],
+        )
+        .unwrap();
+
+    let mut gas = Vec::new();
+    for result in &mut results {
+        assert_eq!(result.verdict.decision, CommitDecision::Accepted);
+        let id = result.id;
+        let executed = result.result_and_state().as_ref().unwrap();
+        assert!(executed.result.is_success());
+        gas.push((id.global, id.generation, executed.result.tx_gas_used()));
+    }
+    gas.sort_unstable();
+    // The two parallel calls, then their joiner in the next generation.
+    let [(0, 0, fork), (1, 0, other), (2, 1, joined)] = gas[..] else {
+        panic!("unexpected layout {gas:?}");
+    };
+    assert_eq!(fork, other);
+    let work = joined - fork;
+    assert!(work > 0 && work <= 2 * PREPAID);
+
+    // Each caller paid its own part plus a third of the join work: the parallel callers through
+    // prepayments, the join caller through its own gas.
+    let paid = work - work / 3;
+    let balance = |address| mdbx.basic_ref(address).unwrap().unwrap_or_default().balance;
+    let funds = U256::from(FUNDS);
+    for sender in &senders[..2] {
+        assert_eq!(balance(*sender), funds - U256::from(fork * 10 + paid * 5));
+    }
+    assert_eq!(
+        balance(senders[2]),
+        funds - U256::from((joined - paid) * 10)
+    );
+    // Every debit was matched by credits: the senders and fee recipients hold what they started with.
+    let held = [
+        senders[0],
+        senders[1],
+        senders[2],
+        BENEFICIARY,
+        BASE_FEE_RECIPIENT,
+    ]
+    .into_iter()
+    .fold(U256::ZERO, |sum, address| sum + balance(address));
+    assert_eq!(held, funds * U256::from(5));
+}

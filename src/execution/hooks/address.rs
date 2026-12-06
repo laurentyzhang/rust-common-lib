@@ -26,7 +26,7 @@ impl ApiAddress {
 
     pub fn is_api_storage_key(key: U256) -> bool {
         namespace::Codec::decode(key)
-            .is_some_and(|(namespace, _)| Self::try_from(namespace).is_ok())
+            .is_some_and(|(namespace, ..)| Self::try_from(namespace).is_ok())
     }
 
     /// Builds the canonical low Arcology address for a one-byte suffix.

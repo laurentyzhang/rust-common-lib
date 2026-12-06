@@ -38,13 +38,14 @@ impl<DB: Database> Greedy<DB> {
         }
     }
 
-    /// Validates declared block gas, loads each callee's metadata into the scheduler's profiles,
-    /// and records each job's callee for learning from its conflicts; returns the jobs to schedule.
+    /// Validates declared block gas, loads each callee's metadata into the scheduler's profiles and
+    /// each job's prepaid join gas, and records each job's callee for learning from its conflicts;
+    /// returns the jobs to schedule.
     pub(super) fn prepare<Tx: TransactionGasLimit>(
         &mut self,
         jobs: impl IntoIterator<Item = Job<Tx>>,
     ) -> Result<Vec<Job<Tx>>, BlockExecutionError> {
-        let jobs = jobs.into_iter().collect::<Vec<_>>();
+        let mut jobs = jobs.into_iter().collect::<Vec<_>>();
         let mut gas = 0u128;
         let mut callees = BTreeSet::new();
         let mut job_callees = BTreeMap::new();
@@ -79,9 +80,17 @@ impl<DB: Database> Greedy<DB> {
                 CalleeProfile {
                     conflict_peers: meta.conflict_peers.clone(),
                     sequential_only: meta.sequential_only,
-                    deferrable: meta.deferred_gas_limit > 0,
+                    joinable: meta.trigger_prepaid_gas > 0,
                 },
             );
+        }
+        // A call to a joinable function is a trigger: it prepays its callee's join gas.
+        for job in &mut jobs {
+            if let Some(Some(callee)) = job_callees.get(&job.id.global)
+                && let Some(meta) = Meta::get_by_id(&meta_lookup, *callee)
+            {
+                job.meta.trigger_prepaid_gas = meta.trigger_prepaid_gas;
+            }
         }
         self.meta_lookup = meta_lookup;
 
@@ -104,6 +113,10 @@ impl<DB: Database> Plan for Greedy<DB> {
         let mut generations = self.scheduler.schedule(other);
         if !deposits.is_empty() {
             deposits.sort_by_key(|job| job.id.global);
+            // Deposits aren't scheduled, so a call to a joinable function joins itself.
+            for job in &mut deposits {
+                job.meta.in_join_phase = true;
+            }
             generations.insert(0, Generation::new(vec![JobSequence::new(deposits)]));
             for (index, generation) in generations.iter_mut().enumerate() {
                 generation.assign_ids(index as u64);

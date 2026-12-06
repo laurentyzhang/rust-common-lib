@@ -39,7 +39,7 @@ fn invoke(
     let tx = TxEnv::default();
     let data = call.abi_encode();
     let input = CallInput {
-        is_deferred: false,
+        in_join_phase: false,
         caller: owner,
         target: ApiAddress::U256.address(),
         code_address: ApiAddress::U256.address(),
@@ -60,7 +60,7 @@ fn invoke(
 }
 
 fn scalar_key(handle: Address) -> B256 {
-    scalar::KeyCodec::encode(Namespace::U256, 2, handle).into()
+    scalar::KeyCodec::encode(Namespace::U256, scalar::Flag::User, 2, handle).into()
 }
 
 fn slots(handle: Address) -> scalar::Indexer {
@@ -68,6 +68,11 @@ fn slots(handle: Address) -> scalar::Indexer {
         Namespace::U256,
         scalar_key(handle).into(),
     ))
+}
+
+/// The slots the U256 handler derives for the caller's `key`.
+fn key_slots(key: B256) -> scalar::Indexer {
+    scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::U256, key.into()))
 }
 
 fn invoke_delta(
@@ -136,13 +141,15 @@ fn scalar_handler_recognizes_slots_through_the_trait() {
         for field in 5..=u8::MAX {
             assert!(!handler.is_valid_slot(scalar::KeyCodec::encode(
                 Namespace::U256,
+                scalar::Flag::User,
                 field,
                 handle
             )));
         }
         for api in ApiAddress::iter().filter(|api| *api != ApiAddress::U256) {
             let mut bytes =
-                scalar::KeyCodec::encode(Namespace::U256, 0, handle).to_be_bytes::<32>();
+                scalar::KeyCodec::encode(Namespace::U256, scalar::Flag::User, 0, handle)
+                    .to_be_bytes::<32>();
             bytes[5] = api as u8;
             assert!(!handler.is_valid_slot(U256::from_be_bytes(bytes)));
         }
@@ -283,7 +290,7 @@ fn native_scalar_calls_record_each_field_access() {
     .enumerate()
     {
         let input = CallInput {
-            is_deferred: false,
+            in_join_phase: false,
             caller: owner,
             target: ApiAddress::U256.address(),
             code_address: ApiAddress::U256.address(),
@@ -336,7 +343,7 @@ fn native_scalar_calls_record_each_field_access() {
 #[test]
 fn signed_scalar_calls_record_writes_and_deltas() {
     let owner = Address::repeat_byte(0x11);
-    let key = scalar::KeyCodec::encode(Namespace::I256, 2, Address::ZERO);
+    let key = scalar::KeyCodec::encode(Namespace::I256, scalar::Flag::User, 2, Address::ZERO);
     let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::I256, key));
     let mut journal: Journal<EmptyDB> = Journal::new(EmptyDB::default());
     let block = BlockEnv::default();
@@ -367,7 +374,7 @@ fn signed_scalar_calls_record_writes_and_deltas() {
     .enumerate()
     {
         let input = CallInput {
-            is_deferred: false,
+            in_join_phase: false,
             caller: owner,
             target: ApiAddress::I256.address(),
             code_address: ApiAddress::I256.address(),
@@ -460,7 +467,6 @@ fn native_records_are_isolated_between_evms_and_transactions() {
                 .find(|read| read.key == Key::Storage(owner, *slot))
                 .unwrap();
             assert_eq!(read.id.global, id);
-            assert_eq!(read.data.id, id);
             assert_eq!(read.data.operations.reads.count(), 0);
             assert_eq!(read.data.operations.writes.count(), 1);
             assert_eq!(read.data.operations.deltas.count(), 0);
@@ -555,11 +561,7 @@ fn native_writes_and_opcode_reads_merge_even_when_the_contract_reverts() {
             U256::from(5)
         );
         let reads = evm.drain_recorder();
-        assert!(
-            reads
-                .iter()
-                .all(|read| read.id.global == 33 && read.data.id == 33)
-        );
+        assert!(reads.iter().all(|read| read.id.global == 33));
         let storage: Vec<_> = reads
             .iter()
             .filter(|read| matches!(read.key, Key::Storage(..)))
@@ -639,23 +641,19 @@ fn scalar_load_sees_journal_changes_and_checkpoint_reverts() {
     {
         let mut internals = EvmInternals::new(&mut journal, &block, &cfg, &tx);
         internals
-            .sstore(
-                owner,
-                slots(Address::from_word(call.key)).value,
-                U256::from(50),
-            )
+            .sstore(owner, key_slots(call.key).value, U256::from(50))
             .unwrap();
-        let (state, loaded_slots) = slots(Address::from_word(call.key))
+        let (state, loaded_slots) = key_slots(call.key)
             .load::<U256, _>(&mut internals, owner)
             .unwrap();
-        assert_eq!(loaded_slots, slots(Address::from_word(call.key)));
+        assert_eq!(loaded_slots, key_slots(call.key));
         assert_eq!(state.value, U256::from(50));
         assert_eq!((state.min, state.max), (call.min, call.max));
         assert_eq!(state.delta, None);
     }
     journal.checkpoint_revert(checkpoint);
     let mut internals = EvmInternals::new(&mut journal, &block, &cfg, &tx);
-    let (state, _) = slots(Address::from_word(call.key))
+    let (state, _) = key_slots(call.key)
         .load::<U256, _>(&mut internals, owner)
         .unwrap();
     assert_eq!(state.value, U256::ZERO);
@@ -766,8 +764,8 @@ fn initializes_five_fields_and_returns_the_supplied_key() {
         let bytes = slot.to_be_bytes::<32>();
         assert_eq!(&bytes[..6], &[b'A', b'R', b'C', b'O', VERSION, 0x85]);
         assert_eq!(bytes[6], 0);
-        assert_eq!(bytes[7], field as u8);
-        assert_eq!(&bytes[8..], &keccak256(call.key)[..24]);
+        assert_eq!(&bytes[7..27], &keccak256(call.key)[..20]);
+        assert_eq!(bytes[27], field as u8);
     }
 }
 
@@ -843,7 +841,7 @@ fn initialization_reverts_with_the_journal_checkpoint() {
     invoke(&mut journal, owner, &call, CallScheme::Call, U256::ZERO);
     journal.checkpoint_revert(checkpoint);
     assert_eq!(
-        stored_values(&mut journal, owner, slots(Address::from_word(call.key))),
+        stored_values(&mut journal, owner, key_slots(call.key)),
         [U256::ZERO; 5]
     );
 }
@@ -1490,7 +1488,7 @@ fn get_rejects_invalid_call_contexts_without_loading_state() {
         (CallScheme::StaticCall, U256::ZERO, owner),
     ] {
         let input = CallInput {
-            is_deferred: false,
+            in_join_phase: false,
             caller: owner,
             target,
             code_address: api,
@@ -1584,7 +1582,7 @@ fn evm_exports_the_fields_under_the_caller_account() {
         B256::abi_decode_validate(result.result.output().unwrap()).unwrap(),
         call.key
     );
-    let keys = slots(Address::from_word(call.key));
+    let keys = key_slots(call.key);
     assert_eq!(
         [
             keys.min,
@@ -1609,7 +1607,7 @@ fn invoke_i256(
     let tx = TxEnv::default();
     let data = call.abi_encode();
     let input = CallInput {
-        is_deferred: false,
+        in_join_phase: false,
         caller: owner,
         target: ApiAddress::I256.address(),
         code_address: ApiAddress::I256.address(),
@@ -1632,7 +1630,8 @@ fn invoke_i256(
 #[test]
 fn signed_deltas_cross_zero_without_materializing() {
     let owner = Address::repeat_byte(0x11);
-    let key: B256 = scalar::KeyCodec::encode(Namespace::I256, 2, Address::ZERO).into();
+    let key: B256 =
+        scalar::KeyCodec::encode(Namespace::I256, scalar::Flag::User, 2, Address::ZERO).into();
     let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::I256, key.into()));
     let mut journal = Journal::new(EmptyDB::default());
     assert_eq!(
@@ -1693,7 +1692,8 @@ fn signed_deltas_cross_zero_without_materializing() {
 #[test]
 fn signed_arithmetic_supports_full_width_magnitudes_and_rejects_overflow() {
     let owner = Address::repeat_byte(0x11);
-    let key: B256 = scalar::KeyCodec::encode(Namespace::I256, 2, Address::ZERO).into();
+    let key: B256 =
+        scalar::KeyCodec::encode(Namespace::I256, scalar::Flag::User, 2, Address::ZERO).into();
     let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::I256, key.into()));
     let mut journal = Journal::new(EmptyDB::default());
     let block = BlockEnv::default();
@@ -1789,7 +1789,8 @@ fn signed_arithmetic_supports_full_width_magnitudes_and_rejects_overflow() {
 #[test]
 fn signed_calls_reject_wrong_keys_bounds_and_call_modes() {
     let owner = Address::repeat_byte(0x11);
-    let key: B256 = scalar::KeyCodec::encode(Namespace::I256, 2, Address::ZERO).into();
+    let key: B256 =
+        scalar::KeyCodec::encode(Namespace::I256, scalar::Flag::User, 2, Address::ZERO).into();
     for scheme in [CallScheme::StaticCall, CallScheme::CallCodeOrDelegateCall] {
         let mut journal = Journal::new(EmptyDB::default());
         assert_eq!(
@@ -1823,7 +1824,8 @@ fn signed_calls_reject_wrong_keys_bounds_and_call_modes() {
         .status,
         ExitStatus::Revert
     );
-    let unsigned: B256 = scalar::KeyCodec::encode(Namespace::U256, 2, Address::ZERO).into();
+    let unsigned: B256 =
+        scalar::KeyCodec::encode(Namespace::U256, scalar::Flag::User, 2, Address::ZERO).into();
     assert!(journal.evm_state().is_empty());
     assert!(!U256Handler.is_valid_slot(key.into()));
     assert!(!I256Handler.is_valid_slot(unsigned.into()));
@@ -1833,7 +1835,8 @@ fn signed_calls_reject_wrong_keys_bounds_and_call_modes() {
 #[test]
 fn signed_evm_output_keeps_signed_numeric_records_and_rolls_back() {
     let owner = Address::repeat_byte(0x11);
-    let key: B256 = scalar::KeyCodec::encode(Namespace::I256, 2, Address::ZERO).into();
+    let key: B256 =
+        scalar::KeyCodec::encode(Namespace::I256, scalar::Flag::User, 2, Address::ZERO).into();
     let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::I256, key.into()));
     let mut db = InMemoryDB::default();
     for (slot, value) in [
@@ -1876,7 +1879,6 @@ fn signed_evm_output_keeps_signed_numeric_records_and_rolls_back() {
     assert!(!records.is_empty());
     assert!(records.iter().all(|record| {
         record.id == outcome.id
-            && record.data.id == outcome.id.global
             && record.gas_used
                 == outcome
                     .result_and_state()
@@ -1936,8 +1938,8 @@ fn factory() -> ArcologyEvmFactory {
     ArcologyEvmFactory::try_new(router).unwrap()
 }
 
-fn deferral_slot(host: Address, selector: [u8; 4]) -> U256 {
-    Property::DeferredGasLimit.slot(host, selector, 0)
+fn join_gas_slot(host: Address, selector: [u8; 4]) -> U256 {
+    Property::TriggerPrepaidGas.slot(host, selector, 0)
 }
 
 fn invoke_runtime(
@@ -1954,7 +1956,7 @@ fn invoke_runtime(
         input: data,
         gas_limit: 500_000,
         scheme,
-        is_deferred: false,
+        in_join_phase: false,
     };
     let block = BlockEnv::default();
     let cfg: CfgEnv = CfgEnv::default();
@@ -1971,7 +1973,7 @@ fn invoke_runtime(
 }
 
 fn constructor(selector: [u8; 4], gas: u64, revert: bool) -> Bytes {
-    let data = IRuntime::setDeferralCall {
+    let data = IRuntime::setJoinableCall {
         selector: selector.into(),
         prepaidGas: gas,
     }
@@ -2033,7 +2035,7 @@ fn constructor_configuration_persists_and_drives_scheduling() {
         .unwrap();
     assert!(result.result.is_success());
     let host = result.result.created_address().unwrap();
-    let slot = deferral_slot(host, selector);
+    let slot = join_gas_slot(host, selector);
     assert_eq!(
         result.state[&host].storage[&slot].present_value(),
         U256::from(123_456)
@@ -2063,7 +2065,7 @@ fn constructor_configuration_persists_and_drives_scheduling() {
         assert_eq!(
             scheduled.generations[0].sequences[0].jobs[0]
                 .meta
-                .is_deferred,
+                .in_join_phase,
             expected
         );
     }
@@ -2125,19 +2127,19 @@ fn configuration_is_owned_by_the_child_in_create_and_create2() {
         let child = Address::from_word(B256::from_slice(result.result.output().unwrap()));
         assert_ne!(child, Address::ZERO);
         assert_eq!(
-            result.state[&child].storage[&deferral_slot(child, selector)].present_value(),
+            result.state[&child].storage[&join_gas_slot(child, selector)].present_value(),
             U256::from(u64::MAX)
         );
         assert!(
             !result.state[&parent]
                 .storage
-                .contains_key(&deferral_slot(parent, selector))
+                .contains_key(&join_gas_slot(parent, selector))
         );
     }
 }
 
 #[test]
-fn reverting_deployment_removes_deferral_configuration() {
+fn reverting_deployment_removes_joinable_configuration() {
     let factory = factory();
     let mut evm = factory.create_evm(InMemoryDB::default(), EvmEnv::default());
     let result = evm
@@ -2162,7 +2164,7 @@ fn reverting_deployment_removes_deferral_configuration() {
 #[test]
 fn registration_rejects_eoas_deployed_code_and_indirect_or_static_calls() {
     let owner = Address::repeat_byte(0x11);
-    let data = IRuntime::setDeferralCall {
+    let data = IRuntime::setJoinableCall {
         selector: [1, 2, 3, 4].into(),
         prepaidGas: 123,
     }
@@ -2200,7 +2202,7 @@ fn function_settings_are_independent_and_malformed_calls_do_not_write() {
     account.mark_created_locally();
     journal.evm_state_mut().insert(owner, account);
     for (selector, gas) in [([1, 2, 3, 4], 123), ([5, 6, 7, 8], 456), ([1, 2, 3, 4], 0)] {
-        let data = IRuntime::setDeferralCall {
+        let data = IRuntime::setJoinableCall {
             selector: selector.into(),
             prepaidGas: gas,
         }
@@ -2211,17 +2213,17 @@ fn function_settings_are_independent_and_malformed_calls_do_not_write() {
         );
     }
     assert_eq!(
-        journal.evm_state()[&owner].storage[&deferral_slot(owner, [1, 2, 3, 4])].present_value(),
+        journal.evm_state()[&owner].storage[&join_gas_slot(owner, [1, 2, 3, 4])].present_value(),
         U256::ZERO
     );
     assert_eq!(
-        journal.evm_state()[&owner].storage[&deferral_slot(owner, [5, 6, 7, 8])].present_value(),
+        journal.evm_state()[&owner].storage[&join_gas_slot(owner, [5, 6, 7, 8])].present_value(),
         U256::from(456)
     );
     for data in [
         vec![],
         vec![0xff; 4],
-        IRuntime::setDeferralCall::SELECTOR.to_vec(),
+        IRuntime::setJoinableCall::SELECTOR.to_vec(),
     ] {
         assert_eq!(
             invoke_runtime(&mut journal, owner, &data, CallScheme::Call).status,
@@ -2232,37 +2234,47 @@ fn function_settings_are_independent_and_malformed_calls_do_not_write() {
 }
 
 #[test]
-fn execution_phase_is_evm_local_and_cleared_after_each_transaction() {
+fn execution_phase_is_evm_local_and_reset_after_each_transaction() {
     let owner = Address::repeat_byte(0x11);
     let nested = Address::repeat_byte(0x22);
     let code = Bytecode::new_raw(Bytes::from_static(&[
         0x36, 0x60, 0, 0x60, 0, 0x37, 0x60, 32, 0x60, 0, 0x36, 0x60, 0, 0x60, 0xa0, 0x61, 0xff,
         0xff, 0xfa, 0x50, 0x60, 32, 0x60, 0, 0xf3,
     ]));
-    let mut db = InMemoryDB::default();
-    db.insert_account_info(
-        nested,
-        AccountInfo {
-            code_hash: code.hash_slow(),
-            code: Some(code),
-            ..Default::default()
-        },
-    );
+    // `nested` forwards the call to the hook from a function declared joinable.
+    let db = || {
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            nested,
+            AccountInfo {
+                code_hash: code.hash_slow(),
+                code: Some(code.clone()),
+                ..Default::default()
+            },
+        );
+        db.insert_account_storage(
+            nested,
+            Property::TriggerPrepaidGas.slot(nested, [0; 4], 0),
+            U256::from(1),
+        )
+        .unwrap();
+        db
+    };
     let factory = factory();
-    let mut left = factory.create_evm(db, EvmEnv::default());
-    let mut right = factory.create_evm(InMemoryDB::default(), EvmEnv::default());
-    left.set_deferred(true);
-    for (use_left, target, expected) in [
-        (false, ApiAddress::Runtime.address(), false),
-        (true, nested, true),
-        (true, ApiAddress::Runtime.address(), false),
-    ] {
+    let mut left = factory.create_evm(db(), EvmEnv::default());
+    let mut right = factory.create_evm(db(), EvmEnv::default());
+    left.set_in_join_phase(false);
+    for (use_left, expected) in [(false, true), (true, false), (true, true)] {
         let evm = if use_left { &mut left } else { &mut right };
         let result = evm
             .transact(ArcologyTx::from(TxEnv {
                 caller: owner,
-                kind: TxKind::Call(target),
-                data: IRuntime::isDeferredCall {}.abi_encode().into(),
+                kind: TxKind::Call(nested),
+                data: IRuntime::inJoinPhaseCall {
+                    selector: Default::default(),
+                }
+                .abi_encode()
+                .into(),
                 gas_limit: 500_000,
                 gas_price: 0,
                 ..Default::default()
@@ -2272,6 +2284,73 @@ fn execution_phase_is_evm_local_and_cleared_after_each_transaction() {
         assert_eq!(
             bool::abi_decode_validate(result.result.output().unwrap()).unwrap(),
             expected
+        );
+    }
+}
+
+#[test]
+fn a_joinable_function_joins_unless_it_runs_as_a_planned_trigger() {
+    let owner = Address::repeat_byte(0x11);
+    let (outer, nested) = (Address::repeat_byte(0x33), Address::repeat_byte(0x22));
+    let joinable = [1, 2, 3, 4];
+    // Forwards its calldata to `to` with STATICCALL and returns the 32-byte answer.
+    let forward = |to: Address| {
+        let mut code = vec![
+            0x36, 0x60, 0, 0x60, 0, 0x37, 0x60, 32, 0x60, 0, 0x36, 0x60, 0, 0x73,
+        ];
+        code.extend_from_slice(to.as_slice());
+        code.extend_from_slice(&[0x61, 0xff, 0xff, 0xfa, 0x50, 0x60, 32, 0x60, 0, 0xf3]);
+        Bytecode::new_raw(code.into())
+    };
+    let mut db = InMemoryDB::default();
+    for (address, code) in [
+        (outer, forward(nested)),
+        (nested, forward(ApiAddress::Runtime.address())),
+    ] {
+        db.insert_account_info(
+            address,
+            AccountInfo {
+                code_hash: code.hash_slow(),
+                code: Some(code),
+                ..Default::default()
+            },
+        );
+    }
+    db.insert_account_storage(
+        nested,
+        Property::TriggerPrepaidGas.slot(nested, joinable, 0),
+        U256::from(1),
+    )
+    .unwrap();
+    let mut evm = factory().create_evm(db, EvmEnv::default());
+
+    // However deep it is called, only a joinable function joins, and not in a planned trigger.
+    for (joins, selector, expected) in [
+        (true, joinable, true),
+        (false, joinable, false),
+        (true, [5, 6, 7, 8], false),
+        (false, [5, 6, 7, 8], false),
+    ] {
+        evm.set_in_join_phase(joins);
+        let result = evm
+            .transact(ArcologyTx::from(TxEnv {
+                caller: owner,
+                kind: TxKind::Call(outer),
+                data: IRuntime::inJoinPhaseCall {
+                    selector: selector.into(),
+                }
+                .abi_encode()
+                .into(),
+                gas_limit: 500_000,
+                gas_price: 0,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert!(result.result.is_success());
+        assert_eq!(
+            bool::abi_decode_validate(result.result.output().unwrap()).unwrap(),
+            expected,
+            "joins {joins}, selector {selector:?}"
         );
     }
 }

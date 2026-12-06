@@ -25,6 +25,7 @@ impl<T0: Clone, T1: Clone> ValueSnapshots<T0, T1> {
 pub enum CrdtDelta {
     I256(DeltaOp<alloy_primitives::U256>),
     U256(DeltaOp<alloy_primitives::U256>),
+    U64(DeltaOp<u64>),
     U64Set(SetDelta<u64>),
     U256Set(SetDelta<alloy_primitives::U256>),
     None,
@@ -44,6 +45,7 @@ pub enum CrdtValue<'a> {
     U256Set(std::borrow::Cow<'a, Set<alloy_primitives::U256>>),
     I256(std::borrow::Cow<'a, Scalar<alloy_primitives::I256>>),
     U256(std::borrow::Cow<'a, Scalar<alloy_primitives::U256>>),
+    U64(std::borrow::Cow<'a, Scalar<u64>>),
     None,
 }
 
@@ -60,6 +62,7 @@ impl<'a> CrdtValue<'a> {
             Self::U256Set(value) => CrdtValue::U256Set(std::borrow::Cow::Owned(value.into_owned())),
             Self::I256(value) => CrdtValue::I256(std::borrow::Cow::Owned(value.into_owned())),
             Self::U256(value) => CrdtValue::U256(std::borrow::Cow::Owned(value.into_owned())),
+            Self::U64(value) => CrdtValue::U64(std::borrow::Cow::Owned(value.into_owned())),
             Self::None => CrdtValue::None,
         }
     }
@@ -70,6 +73,7 @@ impl<'a> CrdtValue<'a> {
             Self::U256Set(value) => Self::U256Set(std::borrow::Cow::Borrowed(value.as_ref())),
             Self::I256(value) => Self::I256(std::borrow::Cow::Borrowed(value.as_ref())),
             Self::U256(value) => Self::U256(std::borrow::Cow::Borrowed(value.as_ref())),
+            Self::U64(value) => Self::U64(std::borrow::Cow::Borrowed(value.as_ref())),
             Self::None => Self::None,
         }
     }
@@ -102,6 +106,7 @@ impl<'a> CrdtValue<'a> {
             (Self::U256Set(a), Self::U256Set(b)) => a.equal_base(b),
             (Self::I256(a), Self::I256(b)) => a.equal_base(b),
             (Self::U256(a), Self::U256(b)) => a.equal_base(b),
+            (Self::U64(a), Self::U64(b)) => a.equal_base(b),
             (Self::None, Self::None) => true,
             _ => false,
         }
@@ -121,6 +126,9 @@ impl<'a> CrdtValue<'a> {
             Self::U256(value) => value
                 .delta()
                 .map_or(CrdtDelta::None, |delta| CrdtDelta::U256(*delta)),
+            Self::U64(value) => value
+                .delta()
+                .map_or(CrdtDelta::None, |delta| CrdtDelta::U64(*delta)),
             Self::None => CrdtDelta::None,
         }
     }
@@ -131,6 +139,7 @@ impl<'a> CrdtValue<'a> {
             Self::U256Set(value) => value.delta().is_some(),
             Self::I256(value) => value.delta().is_some(),
             Self::U256(value) => value.delta().is_some(),
+            Self::U64(value) => value.delta().is_some(),
             Self::None => false,
         }
     }
@@ -143,6 +152,7 @@ impl<'a> CrdtValue<'a> {
             (Self::U256Set(value), CrdtDelta::U256Set(delta)) => value.to_mut().add_delta(delta),
             (Self::I256(value), CrdtDelta::I256(delta)) => value.to_mut().add_delta(delta),
             (Self::U256(value), CrdtDelta::U256(delta)) => value.to_mut().add_delta(delta),
+            (Self::U64(value), CrdtDelta::U64(delta)) => value.to_mut().add_delta(delta),
 
             _ => Err(crdt::Error::TypeMismatch),
         }
@@ -164,6 +174,10 @@ impl<'a> CrdtValue<'a> {
                 self
             }
             Self::U256(value) => {
+                value.to_mut().apply_delta();
+                self
+            }
+            Self::U64(value) => {
                 value.to_mut().apply_delta();
                 self
             }

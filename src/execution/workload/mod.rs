@@ -2,6 +2,7 @@ mod block;
 mod generation;
 mod job;
 mod job_result;
+pub mod join;
 mod order;
 mod sequence;
 

@@ -25,8 +25,8 @@ pub struct ArcologyPrecompiles {
     pub(in crate::execution) router: CallRouter,
     /// Accesses made by the hooks and the multiprocessor's jobs during the current transaction.
     pub(in crate::execution) api_reads: Recorder,
-    /// Whether the current job is executing its deferred phase.
-    pub(in crate::execution) is_deferred: bool,
+    /// False only while a planned trigger runs its fork phase.
+    pub(in crate::execution) in_join_phase: bool,
     /// Backend addresses plus the Arcology addresses; warmed at transaction start.
     pub(in crate::execution) warm: AddressSet,
     /// The state below this EVM's transaction, read by the multiprocessor's jobs; set by the
@@ -45,7 +45,7 @@ impl ArcologyPrecompiles {
             op,
             router: CallRouter::default(),
             api_reads: Recorder::new(0),
-            is_deferred: false,
+            in_join_phase: true,
             parent: None,
             runner: None,
         }
@@ -89,7 +89,7 @@ where
             context,
             inputs,
             &mut self.api_reads,
-            self.is_deferred,
+            self.in_join_phase,
         )
         .map(Some)
     }

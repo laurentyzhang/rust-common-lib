@@ -11,21 +11,25 @@ pub struct KeyCodec;
 impl KeyCodec {
     /// Validates the namespace prefix and returns only CRDT keys with their payload.
     pub fn decode(key: U256) -> Option<(Namespace, [u8; 25])> {
-        let (namespace, payload) = namespace::Codec::decode(key)?;
+        let (namespace, _, payload) = namespace::Codec::decode(key)?;
         match namespace {
-            Namespace::U256 | Namespace::I256 | Namespace::Set => Some((namespace, payload)),
+            Namespace::U256 | Namespace::I256 | Namespace::U64 | Namespace::Set => {
+                Some((namespace, payload))
+            }
             _ => None,
         }
     }
 
     /// Whether `key` holds deltas, which commute, so the detector checks a pair of accesses to it
-    /// only when one of them reads it: a balance, or a slot holding a CRDT's pending deltas (a
-    /// scalar's PosDelta or NegDelta, or a Set's pending additions, removals and their flags).
+    /// only when one of them reads it: an account field held as a scalar (balance or nonce), or a
+    /// slot holding a CRDT's pending deltas (a scalar's PosDelta or NegDelta, or a Set's pending
+    /// additions, removals and their flags).
     pub fn is_delta(key: &Key) -> bool {
         match *key {
-            Key::Balance(_) => true,
             Key::Storage(_, slot) => {
                 scalar::KeyCodec::is_delta(slot)
+                    || scalar::KeyCodec::decode(slot)
+                        .is_some_and(|(_, flag, ..)| flag != scalar::Flag::User)
                     || set::KeyCodec::decode(slot).is_some_and(|(_, property, _)| {
                         matches!(
                             property,

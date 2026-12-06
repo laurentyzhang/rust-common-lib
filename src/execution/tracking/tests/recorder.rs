@@ -119,7 +119,6 @@ fn evm_local_counts_merge_under_the_transaction_id() {
     let reads = transaction.drain();
     assert_eq!(reads.len(), 1);
     assert_eq!(reads[0].id.global, 17);
-    assert_eq!(reads[0].data.id, 17);
     assert_eq!(reads[0].key, key);
     assert_eq!(reads[0].data.operations.reads.count(), 3);
     assert_eq!(reads[0].data.operations.writes.count(), 2);
@@ -150,13 +149,13 @@ fn reset_and_drain_keep_reads_scoped_to_the_current_transaction() {
 }
 
 #[test]
-fn drain_preserves_write_delta_and_delete_keys_and_groups_account_reads() {
+fn drain_preserves_write_delta_and_delete_keys_and_keeps_account_fields_apart() {
     let owner = Address::with_last_byte(1);
     let write = Key::Storage(owner, U256::from(7));
     let delete = Key::Storage(owner, U256::from(8));
     let delta = Key::Storage(owner, U256::from(9));
     let mut recorder = Recorder::new(3);
-    recorder.log_read(Key::Balance(owner));
+    recorder.log_read(Key::balance(owner));
     recorder.log_read(Key::Code(owner));
     recorder.log_read(Key::Account(owner));
     recorder.log_write(write.clone());
@@ -169,8 +168,10 @@ fn drain_preserves_write_delta_and_delete_keys_and_groups_account_reads() {
         .map(|record| (record.key, record.data.operations))
         .collect::<HashMap<_, _>>();
 
-    assert_eq!(records.len(), 4);
-    assert_eq!(records[&Key::Account(owner)].reads.count(), 3);
+    assert_eq!(records.len(), 6);
+    for field in [Key::balance(owner), Key::Code(owner), Key::Account(owner)] {
+        assert_eq!(records[&field].reads.count(), 1);
+    }
     assert_eq!(records[&write].reads.count(), 0);
     assert_eq!(records[&write].writes.count(), 2);
     assert_eq!(records[&write].deltas.count(), 0);

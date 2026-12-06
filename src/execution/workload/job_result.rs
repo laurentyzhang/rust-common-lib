@@ -60,6 +60,8 @@ pub struct JobResult<R, H = HaltReason> {
     pub sender: Address,
     pub fee: U256,
     pub fee_recipients: Vec<(Address, U256)>,
+    /// The gas price the transaction paid, for settling its join phase.
+    pub gas_price: u128,
     pub verdict: CommitVerdict<Key>, // Commit decision and conflict diagnostics
 }
 
@@ -142,6 +144,7 @@ impl<R, H> JobResult<R, H> {
             sender: Address::ZERO,
             fee: U256::ZERO,
             fee_recipients: Vec::new(),
+            gas_price: 0,
             verdict: CommitVerdict {
                 id,
                 decision: CommitDecision::Pending,
@@ -158,17 +161,16 @@ impl<R, H> JobResult<R, H> {
 
         // Add inspector_record operations to the unique accessed map.
         for item in &self.inspector_record {
-            let mut tracked = item.data.clone_with_states(ValueSnapshots {
+            let tracked = item.data.clone_with_states(ValueSnapshots {
                 original: item.data.original().clone(),
                 current: item.data.current().clone(),
             });
-            tracked.id = id.global;
             unique_accessed.insert(item.key.clone(), tracked);
         }
 
         // Get unique accessed records from the evmState and
         // combine them with the inspector_record operations.
-        for (key, mut journal_records) in self.collect_state_changes(id.global) {
+        for (key, mut journal_records) in self.collect_state_changes() {
             // At this point, the unique accessed map only
             // have keys from the inspector_record operations.
             if let Some(inspector_record) = unique_accessed.get(&key) {
@@ -192,17 +194,19 @@ impl<R, H> JobResult<R, H> {
     }
 
     /// Exports REVM account and storage accesses without consuming the result.
-    fn collect_state_changes(&self, id: u64) -> Vec<(Key, Tracked<Status, Status>)> {
+    fn collect_state_changes(&self) -> Vec<(Key, Tracked<Status, Status>)> {
         // Collect account delta records for the job.
-        let mut records = self.collect_account_changes(id);
+        let mut records = self.collect_account_changes();
 
         // Collect storage delta records for the job.
-        records.extend(self.collect_storage_changes(id));
+        records.extend(self.collect_storage_changes());
         records
     }
 
-    /// Collects account records from the result state.
-    fn collect_account_changes(&self, id: u64) -> Vec<(Key, Tracked<Status, Status>)> {
+    /// Collects account records from the result state, each field under its own key: the code
+    /// when it changed, the balance and nonce as account-owned scalars when they changed, and the
+    /// account itself (existence).
+    fn collect_account_changes(&self) -> Vec<(Key, Tracked<Status, Status>)> {
         let Ok(result_and_state) = &self.raw_result_and_state else {
             return Vec::new();
         };
@@ -217,10 +221,30 @@ impl<R, H> JobResult<R, H> {
                 Tag::Stripped
             };
 
+            // A deployment writes the code; the load's read comes from the job's recorder.
+            if account.info.code_hash != account.original_info().code_hash {
+                let mut operations = Operations::default();
+                operations.writes.increment();
+                records.push((
+                    Key::Code(*address),
+                    Tracked {
+                        value: ValueSnapshots {
+                            original: Status::Tag(original),
+                            current: Status::Tag(Tag::Stripped),
+                        },
+                        operations,
+                    },
+                ));
+            }
+
+            // Only a change of existence changes the account itself; balance and nonce changes
+            // are their scalars' records.
             let current = if account.is_selfdestructed() {
                 operations.removes.increment();
                 Tag::Deleted
-            } else if account.is_changed() || account.is_created() {
+            } else if account.is_created()
+                || (account.is_loaded_as_not_existing() && !account.is_empty())
+            {
                 operations.deltas.increment();
                 if account.is_empty() {
                     Tag::Default // Two transactions write the same default value with no conflict.
@@ -242,9 +266,8 @@ impl<R, H> JobResult<R, H> {
                     DeltaOp::Sub(account.original_info().balance - after)
                 };
                 records.push((
-                    Key::Balance(*address),
+                    Key::balance(*address),
                     Tracked {
-                        id,
                         value: ValueSnapshots {
                             original: Status::Tag(original),
                             current: Status::Value(
@@ -262,10 +285,39 @@ impl<R, H> JobResult<R, H> {
                 ));
             }
 
+            // Nonce changes are exported as a U64 scalar with the default bounds.
+            let after = account.info.nonce;
+            if account.original_info().nonce != after {
+                let mut operations = Operations::default();
+                operations.deltas.increment();
+                let delta = if after > account.original_info().nonce {
+                    DeltaOp::Add(after - account.original_info().nonce)
+                } else {
+                    DeltaOp::Sub(account.original_info().nonce - after)
+                };
+                records.push((
+                    Key::nonce(*address),
+                    Tracked {
+                        value: ValueSnapshots {
+                            original: Status::Tag(original),
+                            current: Status::Value(
+                                Scalar {
+                                    min: u64::MIN,
+                                    max: u64::MAX,
+                                    value: account.original_info().nonce,
+                                    delta: Some(delta),
+                                }
+                                .into(),
+                            ),
+                        },
+                        operations,
+                    },
+                ));
+            }
+
             records.push((
                 Key::Account(*address),
                 Tracked {
-                    id,
                     value: ValueSnapshots {
                         original: Status::Tag(original),
                         current: Status::Tag(current),
@@ -279,7 +331,7 @@ impl<R, H> JobResult<R, H> {
 
     /// Collects storage records from the result state for access and bound checks.
     /// It need to handle both original and current storage slot values.
-    fn collect_storage_changes(&self, id: u64) -> Vec<(Key, Tracked<Status, Status>)> {
+    fn collect_storage_changes(&self) -> Vec<(Key, Tracked<Status, Status>)> {
         let Ok(result_and_state) = &self.raw_result_and_state else {
             return Vec::new();
         };
@@ -295,7 +347,8 @@ impl<R, H> JobResult<R, H> {
                     Tag::Stripped
                 };
 
-                let current = if let Some((kind, property, _)) = scalar::KeyCodec::decode(*slot_key)
+                let current = if let Some((kind, _, property, _)) =
+                    scalar::KeyCodec::decode(*slot_key)
                     && property == scalar::Property::Value as u8
                 {
                     let slots = scalar::Indexer::new(*slot_key);
@@ -367,7 +420,6 @@ impl<R, H> JobResult<R, H> {
                 records.push((
                     Key::Storage(*address, *slot_key),
                     Tracked {
-                        id,
                         value: ValueSnapshots {
                             original: Status::Tag(original),
                             current,

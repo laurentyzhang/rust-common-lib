@@ -154,18 +154,20 @@ fn accumulated_state_and_recorder_track_balance_reads() {
     let reads = recorder.drain();
     let keys: Vec<_> = reads.iter().map(|read| read.key.clone()).collect();
 
-    assert!(keys.contains(&Key::Account(contract)));
-    assert!(keys.contains(&Key::Account(external)));
-    assert!(!keys.contains(&Key::Balance(external)));
-    assert!(!keys.contains(&Key::Code(contract)));
-    let external_read = reads
-        .iter()
-        .find(|read| read.key == Key::Account(external))
-        .unwrap();
-    assert_eq!(external_read.data.operations.reads.count(), 2);
-    let contract_read = reads
-        .iter()
-        .find(|read| read.key == Key::Account(contract))
-        .unwrap();
-    assert_eq!(contract_read.data.operations.reads.count(), 2);
+    // Each field is read under its own key, never the account's.
+    assert!(!keys.contains(&Key::Account(contract)));
+    assert!(!keys.contains(&Key::Account(external)));
+    let reads_of = |key: Key| {
+        reads
+            .iter()
+            .find(|read| read.key == key)
+            .unwrap()
+            .data
+            .operations
+            .reads
+            .count()
+    };
+    assert_eq!(reads_of(Key::balance(external)), 2);
+    assert_eq!(reads_of(Key::balance(contract)), 1);
+    assert_eq!(reads_of(Key::Code(contract)), 1);
 }

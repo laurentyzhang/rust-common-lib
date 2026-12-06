@@ -37,6 +37,7 @@ fn numeric_checks_count_each_job_delta_once() {
     let owner = Address::with_last_byte(1);
     let key = scalar::KeyCodec::encode(
         Namespace::U256,
+        scalar::Flag::User,
         scalar::Property::Value as u8,
         Address::ZERO,
     );

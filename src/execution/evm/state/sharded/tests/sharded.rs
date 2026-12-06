@@ -471,8 +471,14 @@ fn a_sharded_committer_applies_crdt_deltas_like_a_plain_one() {
     use crate::namespace::Namespace;
 
     let owners: Vec<Address> = (1..=20u8).map(Address::with_last_byte).collect();
-    let key =
-        |owner| scalar::KeyCodec::encode(Namespace::U256, scalar::Property::PosDelta as u8, owner);
+    let key = |owner| {
+        scalar::KeyCodec::encode(
+            Namespace::U256,
+            scalar::Flag::User,
+            scalar::Property::PosDelta as u8,
+            owner,
+        )
+    };
     let info = alloy_evm::revm::state::AccountInfo {
         balance: U256::from(100),
         ..Default::default()

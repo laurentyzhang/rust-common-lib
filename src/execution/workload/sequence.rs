@@ -224,7 +224,8 @@ impl<Tx> JobSequence<Tx> {
                     result.id
                 )));
             }
-            remaining_gas -= result.gas_used().unwrap_or_default();
+            // A join call's pool may take it past its own declared gas.
+            remaining_gas = remaining_gas.saturating_sub(result.gas_used().unwrap_or_default());
             raws.push(result);
         }
 

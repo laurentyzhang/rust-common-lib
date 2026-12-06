@@ -8,6 +8,7 @@ use alloy_primitives::{Address, U256};
 fn commit_combines_buffered_deltas_and_a_later_commit_adds_only_its_own() {
     let key = scalar::KeyCodec::encode(
         Namespace::U256,
+        scalar::Flag::User,
         scalar::Property::PosDelta as u8,
         Address::ZERO,
     );

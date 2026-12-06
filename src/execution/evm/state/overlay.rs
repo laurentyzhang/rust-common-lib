@@ -19,7 +19,7 @@ pub(super) fn clone_without_storage(account: &Account) -> Account {
     kept
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct StateOverlay<Store = EvmState> {
     state: Store,
     balance_nonce_handler: fn(&mut Account, &Account) -> Result<(), crdt::Error>,

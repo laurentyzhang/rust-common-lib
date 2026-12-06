@@ -8,6 +8,6 @@ mod merger;
 mod tests;
 
 pub use indexer::{Indexer, Property};
-pub use key_codec::KeyCodec;
+pub use key_codec::{Flag, KeyCodec};
 pub use kind::Kind;
 pub use merger::{Applier, Delta};

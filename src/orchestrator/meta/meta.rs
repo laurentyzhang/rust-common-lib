@@ -16,13 +16,12 @@ use super::{CalleeId, MetaFieldId};
 pub struct Meta {
     pub id: CalleeId,
     pub fully_parallelizable: bool,
-    pub is_deferred: bool,
+    pub in_join_phase: bool,
     pub conflict_peers: BTreeSet<u64>,
     /// Stored conflict peers in storage order; new peers are appended after them.
     pub conflict_list: Vec<u64>,
     pub sequential_only: bool,
-    pub deferred_peers: BTreeSet<u64>,
-    pub deferred_gas_limit: u64,
+    pub trigger_prepaid_gas: u64,
     /// Sorted peer IDs staged for the current conflict meta_lookup update.
     pub pending_peers: Vec<u64>,
 }
@@ -86,16 +85,15 @@ impl Meta {
         contract: Address,
         selector: [u8; 4],
     ) -> Result<Self, BlockExecutionError> {
-        // create an instance and populate its conflict and deferred meta_lookup from storage.
+        // create an instance and populate its conflict and join gas meta_lookup from storage.
         let meta = Self {
             id: CalleeId::new(contract, selector),
             ..Self::default()
         };
-        let deferred_peers = Self::load_peers(db, contract, selector, MetaFieldId::DeferredIndex)?;
-        let deferred_gas_limit = db
+        let trigger_prepaid_gas = db
             .storage(
                 contract,
-                MetaFieldId::DeferredGasLimit.slot(contract, selector, 0),
+                MetaFieldId::TriggerPrepaidGas.slot(contract, selector, 0),
             )
             .map_err(BlockExecutionError::other)?;
 
@@ -104,8 +102,7 @@ impl Meta {
             conflict_peers: conflict_list.iter().copied().collect(),
             conflict_list,
             sequential_only,
-            deferred_peers: deferred_peers.into_iter().collect(),
-            deferred_gas_limit: Self::decode_u64(deferred_gas_limit, "deferred gas limit")?,
+            trigger_prepaid_gas: Self::decode_u64(trigger_prepaid_gas, "trigger prepaid gas")?,
             ..meta
         })
     }

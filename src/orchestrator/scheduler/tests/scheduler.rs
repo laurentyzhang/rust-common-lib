@@ -22,6 +22,7 @@ fn transaction(id: u64, sender: u8, nonce: u64, callee: u64) -> Job<()> {
         nonce,
         is_l1_deposit: false,
         contract: None,
+        triggers: Vec::new(),
         meta: Meta {
             id: self::id(callee),
             ..Meta::default()
@@ -29,6 +30,7 @@ fn transaction(id: u64, sender: u8, nonce: u64, callee: u64) -> Job<()> {
     }
 }
 
+/// The IDs of a generation's jobs.
 fn ids(generation: &Generation<()>) -> Vec<u64> {
     let mut ids = generation
         .sequences
@@ -125,36 +127,39 @@ fn sequential_only_callee_runs_alone() {
 }
 
 #[test]
-fn repeated_deferrable_callee_places_one_call_in_next_generation() {
+fn a_repeated_joinable_callees_last_call_joins_after_the_sequences() {
     let mut scheduler = scheduler::Greedy::new();
     scheduler.set_profile(
         1,
         CalleeProfile {
-            deferrable: true,
+            joinable: true,
             ..CalleeProfile::default()
         },
     );
 
     let plan = scheduler.schedule([transaction(1, 1, 0, 1), transaction(2, 2, 0, 1)]);
 
+    // Call 2 joins call 1 in the next generation.
     assert_eq!(plan.len(), 2);
     assert_eq!(ids(&plan[0]), vec![1]);
-    assert_eq!(ids(&plan[1]), vec![2]);
-    assert!(plan[1].sequences[0].jobs[0].meta.is_deferred);
-    assert_eq!(plan[0].sequences[0].jobs[0].id.generation, 0);
-    assert_eq!(plan[1].sequences[0].jobs[0].id.generation, 1);
+    assert!(!plan[0].sequences[0].jobs[0].meta.in_join_phase);
+    assert_eq!(plan[1].triggers, BTreeMap::from([(2, vec![1])]));
+    let join = &plan[1].sequences[0].jobs[0];
+    assert_eq!(join.id.global, 2);
+    assert!(join.meta.in_join_phase);
+    assert_eq!((join.id.generation, join.id.sequence), (1, 0));
 }
 
 #[test]
-fn disabling_deferral_keeps_repeated_deferrable_calls_in_current_generation() {
+fn disabling_join_keeps_repeated_joinable_calls_in_current_generation() {
     let mut scheduler = scheduler::Greedy::with_config(scheduler::Config {
-        deferral_enabled: false,
+        join_enabled: false,
         ..scheduler::Config::default()
     });
     scheduler.set_profile(
         1,
         CalleeProfile {
-            deferrable: true,
+            joinable: true,
             ..CalleeProfile::default()
         },
     );
@@ -168,7 +173,7 @@ fn disabling_deferral_keeps_repeated_deferrable_calls_in_current_generation() {
             .sequences
             .iter()
             .flat_map(|sequence| &sequence.jobs)
-            .all(|transaction| !transaction.meta.is_deferred)
+            .all(|transaction| transaction.meta.in_join_phase)
     );
 }
 
@@ -200,6 +205,7 @@ fn uncompacted_scheduler() -> scheduler::Greedy {
     })
 }
 
+/// Where a job runs: its generation, sequence and position.
 fn location(plan: &[Generation<()>], id: u64) -> (usize, usize, usize) {
     for (generation_index, generation) in plan.iter().enumerate() {
         for (sequence_index, sequence) in generation.sequences.iter().enumerate() {
@@ -234,7 +240,7 @@ fn triangle_profiles(scheduler: &mut scheduler::Greedy) {
         2,
         CalleeProfile {
             conflict_peers: BTreeSet::from([3]),
-            deferrable: true,
+            joinable: true,
             ..CalleeProfile::default()
         },
     );
@@ -325,7 +331,7 @@ fn replacing_a_profile_removes_its_stale_incoming_conflict_edges() {
 }
 
 #[test]
-fn compaction_preserves_sender_order_across_a_deferred_predecessor() {
+fn compaction_preserves_sender_order_across_a_join_phase_predecessor() {
     let mut scheduler = scheduler::Greedy::new();
     triangle_profiles(&mut scheduler);
 
@@ -429,12 +435,12 @@ fn compaction_does_not_jump_over_an_isolated_transaction() {
 }
 
 #[test]
-fn deferral_preserves_sender_order_when_ids_disagree_with_nonces() {
+fn calls_followed_by_their_senders_jobs_join_themselves() {
     let mut scheduler = scheduler::Greedy::new();
     scheduler.set_profile(
         1,
         CalleeProfile {
-            deferrable: true,
+            joinable: true,
             ..CalleeProfile::default()
         },
     );
@@ -447,14 +453,18 @@ fn deferral_preserves_sender_order_when_ids_disagree_with_nonces() {
 
     assert!(location(&plan, 20).0 <= location(&plan, 10).0);
     assert!(location(&plan, 10).0 <= location(&plan, 30).0);
-    let marked_deferred = plan
+    // Neither call to callee 1 can run after the generation without overtaking job 30 of the same
+    // sender, so there is no join call: each joins itself in place.
+    assert!(plan.iter().all(|generation| generation.triggers.is_empty()));
+    let mut marked_join_phase = plan
         .iter()
         .flat_map(|generation| &generation.sequences)
         .flat_map(|sequence| &sequence.jobs)
-        .filter(|transaction| transaction.meta.is_deferred)
+        .filter(|transaction| transaction.meta.in_join_phase)
         .map(|transaction| transaction.id.global)
         .collect::<Vec<_>>();
-    assert_eq!(marked_deferred, vec![20]);
+    marked_join_phase.sort_unstable();
+    assert_eq!(marked_join_phase, vec![10, 20]);
 }
 
 #[test]
@@ -547,6 +557,7 @@ fn schedulers_preserve_transaction_payloads() {
             nonce: 0,
             is_l1_deposit: false,
             contract: None,
+            triggers: Vec::new(),
             meta: Meta::default(),
         },
         Job {
@@ -556,6 +567,7 @@ fn schedulers_preserve_transaction_payloads() {
             nonce: 0,
             is_l1_deposit: false,
             contract: None,
+            triggers: Vec::new(),
             meta: Meta::default(),
         },
     ];
@@ -695,7 +707,7 @@ fn assert_plan_invariants(
 fn small_profile_combinations_preserve_public_plan_invariants() {
     for conflict_mask in 0..8 {
         for isolated_callee in 0..=3 {
-            for deferral_enabled in [false, true] {
+            for join_enabled in [false, true] {
                 for fully_parallelizable in [false, true] {
                     for merge_threshold in [0, 16] {
                         let mut profiles = (1..=3)
@@ -704,7 +716,7 @@ fn small_profile_combinations_preserve_public_plan_invariants() {
                                     callee,
                                     CalleeProfile {
                                         sequential_only: callee == isolated_callee,
-                                        deferrable: callee != 3,
+                                        joinable: callee != 3,
                                         ..CalleeProfile::default()
                                     },
                                 )
@@ -721,7 +733,7 @@ fn small_profile_combinations_preserve_public_plan_invariants() {
                             }
                         }
                         let mut scheduler = scheduler::Greedy::with_config(scheduler::Config {
-                            deferral_enabled,
+                            join_enabled,
                             merge_threshold,
                         });
                         for (callee, profile) in &profiles {
@@ -758,6 +770,7 @@ mod model_tests {
             nonce,
             is_l1_deposit: false,
             contract: None,
+            triggers: Vec::new(),
             meta: Meta {
                 fully_parallelizable: true,
                 ..Meta::default()
@@ -815,6 +828,7 @@ mod policy_tests {
             nonce: 0,
             is_l1_deposit: false,
             contract: None,
+            triggers: Vec::new(),
             meta: Meta {
                 fully_parallelizable,
                 id: id(callee),
@@ -843,14 +857,14 @@ mod policy_tests {
     }
 
     #[test]
-    fn parallel_override_preserves_deferral_and_respects_peer_isolation() {
+    fn parallel_override_preserves_join_and_respects_peer_isolation() {
         let profiles = BTreeMap::from([
             (
                 1,
                 CalleeProfile {
                     conflict_peers: BTreeSet::from([2]),
                     sequential_only: true,
-                    deferrable: true,
+                    joinable: true,
                 },
             ),
             (
@@ -867,7 +881,7 @@ mod policy_tests {
         let isolated = index.resolve(transaction(3, false));
 
         assert_eq!(parallel.mode, ExecutionMode::FullyParallel);
-        assert!(parallel.deferrable);
+        assert!(parallel.joinable);
         assert!(parallel.can_share_batch_with(&constrained));
         assert!(constrained.can_share_batch_with(&parallel));
         assert!(!parallel.can_share_batch_with(&isolated));
@@ -892,6 +906,7 @@ mod queue_tests {
             nonce,
             is_l1_deposit: false,
             contract: None,
+            triggers: Vec::new(),
             meta: Meta {
                 id: super::id(callee),
                 ..Meta::default()
@@ -983,4 +998,44 @@ fn scheduled_ids_preserve_block_identity() {
         BTreeSet::from([ScheduleKey(ID::new(41, 8)), ScheduleKey(ID::new(42, 8))]).len(),
         2
     );
+}
+
+#[test]
+fn a_joinable_callees_last_call_joins_its_other_calls_in_the_same_generation() {
+    let mut scheduler = uncompacted_scheduler();
+    scheduler.set_profile(
+        1,
+        CalleeProfile {
+            joinable: true,
+            ..CalleeProfile::default()
+        },
+    );
+    scheduler.set_profile(
+        2,
+        CalleeProfile {
+            joinable: true,
+            ..CalleeProfile::default()
+        },
+    );
+
+    let plan = scheduler.schedule([
+        transaction(1, 1, 0, 1),
+        transaction(2, 2, 0, 1),
+        transaction(3, 3, 0, 1),
+        transaction(4, 4, 0, 2),
+    ]);
+
+    // Calls 1 and 2 run in parallel, 3 joins them in the next generation, and 4, its callee's
+    // only call, joins itself in place.
+    assert_eq!(plan.len(), 2);
+    assert_eq!(ids(&plan[1]), vec![3]);
+    assert_eq!(plan[1].triggers, BTreeMap::from([(3, vec![1, 2])]));
+    let joined = plan[0]
+        .sequences
+        .iter()
+        .flat_map(|sequence| &sequence.jobs)
+        .filter(|transaction| transaction.meta.in_join_phase)
+        .map(|transaction| transaction.id.global)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(joined, BTreeSet::from([4]));
 }

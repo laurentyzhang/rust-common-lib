@@ -30,7 +30,7 @@ use alloy_evm::revm::{
     state::{Account, EvmState, EvmStorageSlot},
 };
 use alloy_primitives::{Address, U256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn pairs<K>(verdicts: &[CommitVerdict<K>]) -> BTreeSet<(ID, ID)> {
     verdicts
@@ -84,15 +84,8 @@ fn meta_loads_all_stored_fields_for_a_function() {
         selector,
         vec![1, 2, 3, 4, 5],
     );
-    store_peers(
-        &mut account,
-        Property::DeferredIndex,
-        host,
-        selector,
-        vec![6, 7],
-    );
     account.storage.insert(
-        Property::DeferredGasLimit.slot(host, selector, 0),
+        Property::TriggerPrepaidGas.slot(host, selector, 0),
         EvmStorageSlot::new(meta::Codec::encode_u64(123), Default::default()),
     );
     let mut db = StateDb::new(EvmState::from_iter([(host, account)]));
@@ -101,8 +94,7 @@ fn meta_loads_all_stored_fields_for_a_function() {
 
     assert_eq!(meta.id, CalleeId::new(host, 10u32.to_be_bytes()));
     assert_eq!(meta.conflict_peers, BTreeSet::from([1, 2, 3, 4, 5]));
-    assert_eq!(meta.deferred_peers, BTreeSet::from([6, 7]));
-    assert_eq!(meta.deferred_gas_limit, 123);
+    assert_eq!(meta.trigger_prepaid_gas, 123);
     assert!(!meta.sequential_only);
 }
 
@@ -114,6 +106,7 @@ fn job(id: u64, contract: Address, selector: u32) -> Job<()> {
         nonce: 0,
         is_l1_deposit: false,
         contract: Some(contract),
+        triggers: Vec::new(),
         meta: Meta {
             id: CalleeId::new(contract, selector.to_be_bytes()),
             ..Meta::default()
@@ -122,7 +115,7 @@ fn job(id: u64, contract: Address, selector: u32) -> Job<()> {
 }
 
 fn record(id: u64, key: u64, remove: bool) -> ExecutionOutput<Key, Tracked<Status, Status>> {
-    let mut tracked = Tracked::new_owned_existing(CrdtValue::from(Scalar::<U256>::default()), id);
+    let mut tracked = Tracked::new_owned_existing(CrdtValue::from(Scalar::<U256>::default()));
     if remove {
         tracked.remove().unwrap();
     } else {
@@ -479,12 +472,12 @@ fn conflict_metadata_is_committed_alongside_accepted_job_state() {
             .collect::<Vec<_>>(),
         vec![1, 3]
     );
-    let deferred = Property::DeferredIndex.slot(a, 11u32.to_be_bytes(), 0);
+    let trigger_prepaid_gas = Property::TriggerPrepaidGas.slot(a, 11u32.to_be_bytes(), 0);
     let mut accepted = Account::default().with_touched_mark();
     accepted.info.nonce = 9;
     accepted.info.balance = U256::from(42);
     accepted.storage.insert(
-        deferred,
+        trigger_prepaid_gas,
         EvmStorageSlot::new_changed(U256::ZERO, U256::from(2), Default::default()),
     );
     let mut committer = EvmStateCommitter::new_parallel(EmptyDB::default());
@@ -496,7 +489,7 @@ fn conflict_metadata_is_committed_alongside_accepted_job_state() {
     db.commit(metadata);
     assert_eq!(db.basic(a).unwrap().unwrap().nonce, 9);
     assert_eq!(db.basic(a).unwrap().unwrap().balance, U256::from(42));
-    assert_eq!(db.storage(a, deferred).unwrap(), U256::from(2));
+    assert_eq!(db.storage(a, trigger_prepaid_gas).unwrap(), U256::from(2));
     assert_eq!(db.storage(a, U256::from(7)).unwrap(), U256::ZERO);
     for (host, selector) in [(a, 10u32.to_be_bytes()), (b, 20u32.to_be_bytes())] {
         assert_eq!(
@@ -615,7 +608,7 @@ fn numeric_conflicts_report_contributing_transactions() {
     let records = (1..=3)
         .map(|id| {
             let value = Scalar::<U256>::new(U256::ZERO, U256::from(5)).unwrap();
-            let mut tracked = Tracked::new_owned_existing(CrdtValue::from(value), id);
+            let mut tracked = Tracked::new_owned_existing(CrdtValue::from(value));
             tracked
                 .add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(2))))
                 .unwrap();
@@ -672,17 +665,17 @@ fn contract_metadata_keys_encode_field_selector_index_and_host() {
         &entry.to_be_bytes::<32>()[..7]
     );
     assert_eq!(Property::Reserved as u8, 0);
-    assert_eq!(Property::DeferredIndex as u8, 4);
+    assert_eq!(Property::TriggerPrepaidGas as u8, 5);
     assert_eq!(
         Property::ConflictIndex
             .codec(host, function_selector)
             .key(42),
         Ok(entry)
     );
-    let deferred = Property::DeferredIndex.slot(host, function_selector, 42);
+    let trigger_prepaid_gas = Property::TriggerPrepaidGas.slot(host, function_selector, 42);
     assert_eq!(
-        meta::Codec::decode(deferred).unwrap(),
-        (4, selector, index, host_prefix)
+        meta::Codec::decode(trigger_prepaid_gas).unwrap(),
+        (5, selector, index, host_prefix)
     );
     assert!(!ApiAddress::is_api_storage_key(count));
     assert!(!U256Handler.is_valid_slot(count));
@@ -925,4 +918,64 @@ fn complete_verdicts_preserve_the_checked_block_and_generation() {
         .build_conflict_meta_updates(&verdicts, &EvmState::default())
         .unwrap();
     assert_eq!(metadata.len(), 2);
+}
+
+#[test]
+fn the_multiprocessor_planner_joins_each_joinable_functions_last_call() {
+    let (joined, alone, plain) = (
+        Address::repeat_byte(0x11),
+        Address::repeat_byte(0x22),
+        Address::repeat_byte(0x33),
+    );
+    let mut state = EvmState::default();
+    for contract in [joined, alone] {
+        let mut account = Account::default();
+        account.storage.insert(
+            Property::TriggerPrepaidGas.slot(contract, 1u32.to_be_bytes(), 0),
+            EvmStorageSlot::new(meta::Codec::encode_u64(500), Default::default()),
+        );
+        state.insert(contract, account);
+    }
+    let mut planner = PassThrough::new(StateDb::new(state));
+    let block = planner
+        .plan([
+            job(0, joined, 1),
+            job(1, plain, 1),
+            job(2, joined, 1),
+            job(3, alone, 1),
+            job(4, joined, 1),
+        ])
+        .unwrap();
+
+    // The joined function's last call joins its other calls in a second generation; the function
+    // called once joins itself in place.
+    assert_eq!(block.generations.len(), 2);
+    let generation = &block.generations[0];
+    let layout = generation
+        .sequences
+        .iter()
+        .map(|sequence| {
+            let job = &sequence.jobs[0];
+            (
+                job.id.global,
+                job.meta.in_join_phase,
+                job.meta.trigger_prepaid_gas,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        layout,
+        vec![
+            (0, false, 500),
+            (1, false, 0),
+            (2, false, 500),
+            (3, true, 500)
+        ]
+    );
+    let joiners = &block.generations[1];
+    assert_eq!(joiners.triggers, BTreeMap::from([(4, vec![0, 2])]));
+    let join = &joiners.sequences[0].jobs[0];
+    assert_eq!(join.id.global, 4);
+    assert!(join.meta.in_join_phase);
+    assert_eq!((join.id.generation, join.id.sequence), (1, 0));
 }

@@ -14,7 +14,7 @@ pub(super) enum ExecutionMode {
 pub(super) struct ResolvedJob<'a, Tx = ()> {
     pub(super) job: Job<Tx>,
     pub(super) mode: ExecutionMode,
-    pub(super) deferrable: bool,
+    pub(super) joinable: bool,
     conflict_peers: &'a BTreeSet<u64>,
 }
 
@@ -67,9 +67,9 @@ impl<'a> JobResolver<'a> {
         }
     }
 
-    /// Resolves a job's execution mode, deferral eligibility, and conflict peers.
+    /// Resolves a job's execution mode, join eligibility, and conflict peers.
     /// The fully parallel flag overrides this job's callee restrictions;
-    /// deferral eligibility still comes from its profile.
+    /// join eligibility still comes from its profile.
     pub(super) fn resolve<'resolver, Tx>(
         &'resolver self,
         job: Job<Tx>,
@@ -83,14 +83,14 @@ impl<'a> JobResolver<'a> {
         } else {
             ExecutionMode::ConflictChecked
         };
-        let deferrable = profile.is_some_and(|profile| profile.deferrable);
+        let joinable = profile.is_some_and(|profile| profile.joinable);
         let conflict_peers = callee
             .and_then(|callee| self.peers.get(&callee))
             .unwrap_or(&self.empty_peers);
         ResolvedJob {
             job,
             mode,
-            deferrable,
+            joinable,
             conflict_peers,
         }
     }

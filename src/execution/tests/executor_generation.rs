@@ -135,7 +135,7 @@ fn job_returns_raw_state_and_commits_to_database() {
 }
 
 #[test]
-fn scheduled_jobs_expose_their_own_deferred_phase() {
+fn scheduled_jobs_expose_their_own_join_phase() {
     use crate::execution::{ApiAddress, IRuntime, RuntimeHandler};
     use alloy_sol_types::{SolCall, SolValue};
 
@@ -154,25 +154,30 @@ fn scheduled_jobs_expose_their_own_deferred_phase() {
     env.block_env.gas_limit = 200_000;
     let contract = Address::repeat_byte(0x99);
     let mut code = vec![0x63];
-    code.extend_from_slice(&IRuntime::isDeferredCall::SELECTOR);
+    code.extend_from_slice(&IRuntime::inJoinPhaseCall::SELECTOR);
     code.extend_from_slice(&[
-        0x60, 0xe0, 0x1b, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0x60, 4, 0x60, 0, 0x60, 0xa0, 0x61,
+        0x60, 0xe0, 0x1b, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0x60, 36, 0x60, 0, 0x60, 0xa0, 0x61,
         0xff, 0xff, 0xfa, 0x50, 0x60, 32, 0x60, 0, 0xf3,
     ]);
     let code = Bytecode::new_raw(code.into());
-    let fallback = Arc::new(StateDb::new(EvmState::from_iter([(
-        contract,
-        Account::from(AccountInfo {
-            code_hash: code.hash_slow(),
-            code: Some(code),
-            ..Default::default()
-        }),
-    )])));
+    // The contract's function asks with selector zero, which it declares joinable.
+    let mut account = Account::from(AccountInfo {
+        code_hash: code.hash_slow(),
+        code: Some(code),
+        ..Default::default()
+    });
+    account.storage.insert(
+        crate::orchestrator::meta::MetaFieldId::TriggerPrepaidGas.slot(contract, [0; 4], 0),
+        alloy_evm::revm::state::EvmStorageSlot::new(U256::from(1), Default::default()),
+    );
+    let fallback = Arc::new(StateDb::new(EvmState::from_iter([(contract, account)])));
+    // Job 1 is the joiner, job 2 a planned trigger in its fork phase.
     let jobs = [(1, true), (2, false)]
         .into_iter()
-        .map(|(id, is_deferred)| {
+        .map(|(id, in_join_phase)| {
             let mut job = job(id, contract);
-            job.meta.is_deferred = is_deferred;
+            job.meta.in_join_phase = in_join_phase;
+            job.meta.trigger_prepaid_gas = 1;
             job
         })
         .collect();
@@ -300,9 +305,11 @@ fn parallel_storage_reads_do_not_conflict() {
                 &pool,
                 &mut ConflictDetector::new(),
                 block_state(fallback.clone()),
+                None,
+                false,
                 &runner(&factory),
             )
-            .map(|(raws, state)| (raws, state.into_inner()))
+            .map(|(raws, state, _)| (raws, state.into_inner()))
             .unwrap();
         assert!(
             outcomes
@@ -342,6 +349,7 @@ fn single_sequence_gets_accepted_verdicts_from_checker() {
         ctx: OpBlockExecutionCtx::default(),
     };
     let generation = Generation {
+        triggers: Default::default(),
         sequences: vec![JobSequence {
             jobs: vec![job(1, Address::repeat_byte(0x99))],
             nonce_offsets: Vec::new(),
@@ -361,9 +369,11 @@ fn single_sequence_gets_accepted_verdicts_from_checker() {
             &pool,
             &mut checker,
             block_state(StateDb::default()),
+            None,
+            false,
             &runner(&factory),
         )
-        .map(|(raws, state)| (raws, state.into_inner()))
+        .map(|(raws, state, _)| (raws, state.into_inner()))
         .unwrap();
     assert_eq!(outcomes[0].verdict.decision, CommitDecision::Accepted);
     assert!(checker.check().is_empty());
@@ -463,6 +473,7 @@ fn detects_conflicts_in_serial_and_parallel_generations_without_reusing_records(
         let mut checker = ConflictDetector::new();
         let order = if workers == 1 { [2, 1] } else { [1, 2] };
         let generation = Generation {
+            triggers: Default::default(),
             sequences: order
                 .into_iter()
                 .map(|id| JobSequence {
@@ -478,9 +489,11 @@ fn detects_conflicts_in_serial_and_parallel_generations_without_reusing_records(
                 &pool,
                 &mut checker,
                 block_state(persistent.clone()),
+                None,
+                false,
                 &runner(&factory),
             )
-            .map(|(raws, state)| (raws, state.into_inner()))
+            .map(|(raws, state, _)| (raws, state.into_inner()))
             .unwrap();
         assert_eq!(outcomes.len(), 2);
         assert_eq!(
@@ -543,6 +556,7 @@ fn detects_conflicts_in_serial_and_parallel_generations_without_reusing_records(
         );
 
         let generation = Generation {
+            triggers: Default::default(),
             sequences: vec![JobSequence {
                 jobs: vec![job(3, contract)],
                 nonce_offsets: Vec::new(),
@@ -560,9 +574,11 @@ fn detects_conflicts_in_serial_and_parallel_generations_without_reusing_records(
                 &pool,
                 &mut checker,
                 block_state(fallback.clone()),
+                None,
+                false,
                 &runner(&factory),
             )
-            .map(|(raws, state)| (raws, state.into_inner()))
+            .map(|(raws, state, _)| (raws, state.into_inner()))
             .unwrap();
         assert_eq!(outcomes.len(), 1);
         assert_eq!(
@@ -647,6 +663,7 @@ fn commits_all_conflict_free_parallel_jobs() {
     let fallback = Arc::new(StateDb::new(state));
     let mut checker = ConflictDetector::new();
     let generation = Generation {
+        triggers: Default::default(),
         sequences: contracts
             .into_iter()
             .enumerate()
@@ -669,9 +686,11 @@ fn commits_all_conflict_free_parallel_jobs() {
             &pool,
             &mut checker,
             block_state(fallback.clone()),
+            None,
+            false,
             &runner(&factory),
         )
-        .map(|(raws, state)| (raws, state.into_inner()))
+        .map(|(raws, state, _)| (raws, state.into_inner()))
         .unwrap();
     assert!(rejected_ids(outcomes.iter().map(|raw| &raw.verdict)).is_empty());
     assert_eq!(
@@ -768,10 +787,10 @@ fn deposits_run_in_order_and_preserve_storage_and_sender_nonces() {
         code: Some(code),
         ..Default::default()
     });
-    // Deposits remain in one ordered sequence even when the callee is deferrable.
+    // Deposits remain in one ordered sequence even when the callee is joinable.
     account.storage.insert(
-        MetaFieldId::DeferredGasLimit.slot(contract, selector, 0),
-        EvmStorageSlot::new(U256::from(1), Default::default()),
+        MetaFieldId::TriggerPrepaidGas.slot(contract, selector, 0),
+        alloy_evm::revm::state::EvmStorageSlot::new(U256::from(1), Default::default()),
     );
     let state = EvmState::from_iter([(contract, account)]);
     let fallback = Arc::new(StateDb::new(state.clone()));
@@ -880,6 +899,7 @@ fn sequence_keeps_api_transitions_for_rejected_suffixes() {
     let handle = Address::with_last_byte(7);
     let key = crate::execution::scalar::KeyCodec::encode(
         crate::namespace::Namespace::U256,
+        crate::execution::scalar::Flag::User,
         crate::execution::scalar::Property::Value as u8,
         handle,
     );
@@ -938,6 +958,7 @@ fn sequence_keeps_api_transitions_for_rejected_suffixes() {
                 .collect(),
         );
         let (mut outcomes, committed) = Generation {
+            triggers: Default::default(),
             sequences: vec![JobSequence {
                 jobs,
                 nonce_offsets: vec![crate::orchestrator::scheduler::sender::SenderNonceOffset {
@@ -952,9 +973,11 @@ fn sequence_keeps_api_transitions_for_rejected_suffixes() {
             &pool,
             &mut checker,
             block_state(fallback.clone()),
+            None,
+            false,
             &runner(&factory),
         )
-        .map(|(raws, state)| (raws, state.into_inner()))
+        .map(|(raws, state, _)| (raws, state.into_inner()))
         .unwrap();
         let account = &committed[&caller];
         assert_eq!(account.original_info().nonce, 7);
@@ -1018,6 +1041,7 @@ fn execution_errors_are_reported_without_committing_state() {
         ),
     );
     let generation = Generation {
+        triggers: Default::default(),
         sequences: vec![JobSequence {
             jobs: vec![job],
             nonce_offsets: Vec::new(),
@@ -1036,6 +1060,8 @@ fn execution_errors_are_reported_without_committing_state() {
         &pool,
         &mut checker,
         block_state(StateDb::default()),
+        None,
+        false,
         &runner(&factory),
     );
     assert!(matches!(result, Err(error) if error.to_string().contains(
@@ -1171,6 +1197,7 @@ fn sequences_over_an_earlier_generations_delta_count_only_their_own() {
     let code = Bytecode::new_raw(Bytes::from(forward));
     let key = scalar::KeyCodec::encode(
         Namespace::U256,
+        scalar::Flag::User,
         scalar::Property::Value as u8,
         Address::with_last_byte(7),
     );
@@ -1212,6 +1239,7 @@ fn sequences_over_an_earlier_generations_delta_count_only_their_own() {
         )
     };
     let generation = Generation {
+        triggers: Default::default(),
         sequences: [1, 2]
             .into_iter()
             .map(|id| JobSequence {
@@ -1232,9 +1260,11 @@ fn sequences_over_an_earlier_generations_delta_count_only_their_own() {
             &pool,
             &mut ConflictDetector::new(),
             block_state(persistent),
+            None,
+            false,
             &runner(&factory),
         )
-        .map(|(raws, state)| (raws, state.into_inner()))
+        .map(|(raws, state, _)| (raws, state.into_inner()))
         .unwrap();
 
     assert!(

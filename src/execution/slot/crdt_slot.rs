@@ -234,7 +234,7 @@ where
             scalar::KeyCodec::decode(index),
             set::KeyCodec::decode(index),
         ) {
-            (Some((_, property, _)), _) if property == scalar::Property::Value as u8 => {
+            (Some((_, _, property, _)), _) if property == scalar::Property::Value as u8 => {
                 CacheKey::Slot(address, index)
             }
             (_, Some((set, ..))) => CacheKey::Set(address, set),

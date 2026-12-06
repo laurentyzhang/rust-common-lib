@@ -5,5 +5,5 @@ use std::collections::BTreeSet;
 pub struct CalleeProfile {
     pub conflict_peers: BTreeSet<u64>,
     pub sequential_only: bool,
-    pub deferrable: bool,
+    pub joinable: bool,
 }

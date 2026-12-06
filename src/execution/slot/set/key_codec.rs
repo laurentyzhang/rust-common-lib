@@ -32,7 +32,7 @@ impl KeyCodec {
     /// Builds a Set slot key from its set ID, property and 16-byte ID; the reserved bytes are zero.
     pub fn encode(set: [u8; 6], property: Property, id: [u8; 16]) -> U256 {
         let mut bytes = [0; 32];
-        bytes[..PREFIX_LEN].copy_from_slice(&namespace::Codec::encode(Namespace::Set));
+        bytes[..PREFIX_LEN].copy_from_slice(&namespace::Codec::encode(Namespace::Set, 0));
         bytes[PREFIX_LEN..PREFIX_LEN + SET_ID_LEN].copy_from_slice(&set);
         bytes[PREFIX_LEN + SET_ID_LEN] = property as u8;
         bytes[PREFIX_LEN + SET_ID_LEN + 1..ID_END].copy_from_slice(&id);
@@ -75,18 +75,18 @@ impl KeyCodec {
     /// Returns the codec storing one log (DeltaAdded, PendingRemovals, DeltaCancelled or Index):
     /// [namespace prefix:7][set ID:6][property:1][index:16][reserved:2 = 0].
     pub fn delta(property: Property, set: [u8; 6]) -> execution::Codec {
-        let mut prefix = namespace::Codec::encode(Namespace::Set).to_vec();
+        let mut prefix = namespace::Codec::encode(Namespace::Set, 0).to_vec();
         prefix.extend_from_slice(&set);
         prefix.push(property as u8);
         execution::Codec::new(prefix, vec![0, 0])
     }
 
     /// Returns the set ID, property and 16-byte ID of a key, rejecting other namespaces,
-    /// undefined properties and non-zero reserved bytes.
+    /// undefined properties and non-zero flag or reserved bytes.
     pub fn decode(key: U256) -> Option<([u8; 6], Property, [u8; 16])> {
-        let (namespace, _) = namespace::Codec::decode(key)?;
+        let (namespace, flag, _) = namespace::Codec::decode(key)?;
         let bytes = key.to_be_bytes::<32>();
-        if namespace != Namespace::Set || bytes[ID_END..] != [0, 0] {
+        if namespace != Namespace::Set || flag != 0 || bytes[ID_END..] != [0, 0] {
             return None;
         }
         Some((

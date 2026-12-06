@@ -31,7 +31,8 @@ pub struct Block<Tx> {
 impl<Tx> Block<Tx> {
     /// Executes planned generations over `cache`, carrying unused gas forward after each
     /// generation, and hands `buffer` the merged transitions of the generations so far after each
-    /// one but the last; every EVM gets `runner` for its multiprocessor jobs. Returns the results
+    /// one but the last; every EVM gets `runner` for its multiprocessor jobs. A generation followed
+    /// by joiners is kept, its results open, until the next one is decided. Returns the results
     /// and the changes in the execution format; they are committed only once consensus accepts the
     /// block. `cache` is the persistent store for a block, or the caller's view for jobs.
     #[allow(clippy::too_many_arguments)]
@@ -77,20 +78,38 @@ impl<Tx> Block<Tx> {
         );
         let mut results = Vec::new();
         let mut remaining_gas = config.env.block_env.gas_limit;
-        let last = self.generations.len().saturating_sub(1);
-        for (index, generation) in self.generations.into_iter().enumerate() {
+        // The kept generation and its results.
+        let mut previous = None;
+        let mut generations = self.generations.into_iter().peekable();
+        while let Some(generation) = generations.next() {
             planner.checker().set_gas_limit(remaining_gas);
-            let (raws, next) =
-                generation.run(factory, config, pool, planner.checker(), state, runner)?;
+            let keep = generations
+                .peek()
+                .is_some_and(|next| !next.triggers.is_empty());
+            let (kept, mut earlier) = previous.take().unzip();
+            let (raws, next, kept) = generation.run(
+                factory,
+                config,
+                pool,
+                planner.checker(),
+                state,
+                kept.zip(earlier.as_deref_mut()),
+                keep,
+                runner,
+            )?;
             state = next;
+            results.extend(earlier.into_iter().flatten());
             // A copy of the merged transitions so far; the last generation's go out with the block.
-            if index < last {
+            if generations.peek().is_some() {
                 let mut merged = state.inner().clone().into_inner();
                 merged.retain(|_, account| account.is_touched());
                 buffer(merged);
             }
             remaining_gas -= raws.iter().filter_map(|raw| raw.gas_used()).sum::<u64>();
-            results.extend(raws);
+            match kept {
+                Some(kept) => previous = Some((kept, raws)),
+                None => results.extend(raws),
+            }
         }
 
         // The block's results, without accounts only read, in the execution format.
@@ -199,20 +218,26 @@ where
                 &nested,
             )
             .map_err(|error| error.to_string())?;
-        // A rejected job reads as reverted; its gas and access counts still count. Only the
-        // accepted jobs' logs go to the caller, like their changes.
+        // A rejected job reads as reverted and keeps only its gas. The accepted jobs' access
+        // counts, logs and loaded accounts and slots go to the caller, like their changes.
         let mut accesses = Vec::new();
         let mut logs = Vec::new();
+        let mut loads = Vec::new();
         let outcomes = results
             .iter_mut()
             .map(|raw| {
-                accesses.append(&mut raw.inspector_record);
                 let gas = raw.gas_used().unwrap_or_default();
                 let accepted = raw.verdict.decision == CommitDecision::Accepted;
+                if accepted {
+                    accesses.append(&mut raw.inspector_record);
+                }
                 let (success, return_data) = match raw.result_and_state() {
                     Ok(executed) => {
                         if accepted {
                             logs.extend_from_slice(executed.result.logs());
+                            loads.extend(executed.state.iter().map(|(address, account)| {
+                                (*address, account.storage.keys().copied().collect())
+                            }));
                         }
                         (
                             executed.result.is_success(),
@@ -230,7 +255,7 @@ where
                 )
             })
             .collect();
-        Ok(Some((outcomes, changes, accesses, logs)))
+        Ok(Some((outcomes, changes, accesses, logs, loads)))
     })
 }
 

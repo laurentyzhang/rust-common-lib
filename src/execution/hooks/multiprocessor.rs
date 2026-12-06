@@ -54,9 +54,9 @@ sol! {
 }
 
 /// Runs jobs from an origin, each with the given gas, as a block over the caller's view; returns
-/// each job's result with its gas used, the merged changes of the conflict-free jobs, the access
-/// counts of every job, rejected ones included, and the conflict-free jobs' logs in job order, or
-/// `None` past the depth, job or sub-EVM limit. Built by the block runner, which holds the block
+/// each job's result with its gas used, the merged changes of the conflict-free jobs, their access
+/// counts, their logs in job order and the accounts and slots they loaded, or `None` past the
+/// depth, job or sub-EVM limit; a rejected job keeps only its gas. Built by the block runner, which holds the block
 /// executor factory the provider can't reach.
 pub type Runner = Arc<
     dyn Fn(
@@ -70,6 +70,7 @@ pub type Runner = Arc<
                 EvmState,
                 RecorderOutput,
                 Vec<Log>,
+                Vec<(Address, Vec<U256>)>,
             )>,
             String,
         > + Send
@@ -123,9 +124,9 @@ pub(in crate::execution) fn parent(
 /// caller's transaction state over the provider's parent; returns one result per job and charges
 /// the gas of all jobs. Reverts without a parent or runner, on a static, delegated or
 /// value-carrying call, on malformed input, or when the runner declines past its limits. Every
-/// job's access counts go into the caller's recorder, so the caller's transaction is checked
-/// against its siblings with them; the conflict-free jobs' changes and logs go into the caller's
-/// journal.
+/// conflict-free job's access counts go into the caller's recorder, so the caller's transaction is
+/// checked against its siblings with them; the conflict-free jobs' changes, logs and loads go into
+/// the caller's journal, as if they were calls. A rejected job leaves only its gas.
 pub(super) fn run<BlockEnv, TxEnv, CfgEnv, DB, Chain>(
     precompiles: &mut ArcologyPrecompiles,
     context: &mut Context<BlockEnv, TxEnv, CfgEnv, DB, Journal<DB>, Chain>,
@@ -158,22 +159,23 @@ where
         return revert();
     };
 
-    // The caller's transaction state over its parent, copied once and shared by all jobs through a
-    // concurrency layer, which gives them every CRDT's pending changes as committed values.
+    // The caller's transaction state over its parent, moved out of the journal while the caller
+    // waits and shared by all jobs through a concurrency layer, which gives them every CRDT's
+    // pending changes as committed values. Each job copies only what it touches.
+    let state = Arc::new(std::mem::take(&mut context.journaled_state.inner.state));
     let view = self::parent(concurrent::Layer::<_, CrdtSlot, CacheKey, Loaded>::new(
         StateDb::with_fallback(
-            StateOverlay::new(
-                context.journaled_state.inner.state.clone(),
-                StateOverlay::copy_balance_nonce,
-            ),
+            StateOverlay::new(state.clone(), StateOverlay::copy_balance_nonce),
             Some(parent),
         ),
         MAX_JOBS,
     ));
     let origin = context.tx.caller();
-    let Some((outcomes, changes, accesses, logs)) =
-        runner(origin, inputs.gas_limit, call.jobs, view)?
-    else {
+    let ran = runner(origin, inputs.gas_limit, call.jobs, view);
+    // The jobs are done, so the view and every reader of the state are gone.
+    context.journaled_state.inner.state =
+        Arc::try_unwrap(state).expect("no job holds the caller's state after the run");
+    let Some((outcomes, changes, accesses, logs, loads)) = ran? else {
         return revert();
     };
     precompiles.api_reads.merge_output(accesses);
@@ -183,7 +185,7 @@ where
     let native = crdt
         .merge_delta_from(ID::default(), changes)
         .map_err(|error| format!("{error:?}"))?;
-    merge(&mut context.journaled_state, origin, native, logs)?;
+    merge(&mut context.journaled_state, origin, native, logs, loads)?;
     let mut internals = EvmInternals::new(
         &mut context.journaled_state,
         &context.block,
@@ -208,12 +210,14 @@ where
 /// revert of the caller undoes them. Balances, nonces, code, creations and changed slots take the
 /// jobs' values. The origin keeps its nonce: only the jobs' deposits bumped it. Under EIP-6780 a
 /// job destroys only an account it created, so a destroyed one keeps only its balance and the
-/// touch.
+/// touch. The accounts and slots the jobs only loaded are loaded into the journal too, as a call
+/// would leave them; one the caller already holds stays as it is.
 fn merge<DB: Database>(
     journal: &mut Journal<DB>,
     origin: Address,
     changes: EvmState,
     logs: Vec<Log>,
+    loads: Vec<(Address, Vec<U256>)>,
 ) -> Result<(), String> {
     for (address, changed) in changes {
         let (created, destroyed) = (changed.is_created(), changed.is_selfdestructed());
@@ -254,6 +258,16 @@ fn merge<DB: Database>(
                     .sstore(address, key, slot.present_value)
                     .map_err(|error| error.to_string())?;
             }
+        }
+    }
+    for (address, keys) in loads {
+        journal
+            .load_account(address)
+            .map_err(|error| error.to_string())?;
+        for key in keys {
+            journal
+                .sload(address, key)
+                .map_err(|error| error.to_string())?;
         }
     }
     for log in logs {

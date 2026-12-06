@@ -41,8 +41,8 @@ pub struct CallInput<'a> {
     pub input: &'a [u8],
     pub gas_limit: u64,
     pub scheme: CallScheme,
-    /// Whether the current job is executing its deferred phase.
-    pub is_deferred: bool,
+    /// False only while a planned trigger runs its fork phase.
+    pub in_join_phase: bool,
 }
 
 /// Routes reserved-address calls to Arcology runtime handlers.
@@ -131,7 +131,7 @@ pub fn dispatch_precompile<CTX>(
     context: &mut CTX,
     inputs: &CallInputs,
     api_reads: &mut Recorder,
-    is_deferred: bool,
+    in_join_phase: bool,
 ) -> Result<InterpreterResult, String>
 where
     CTX: ContextTr<Block: BlockEnvironment, Journal: JournalTr<Database: Database> + Debug>,
@@ -155,7 +155,7 @@ where
         input: &data,
         gas_limit: inputs.gas_limit,
         scheme,
-        is_deferred,
+        in_join_phase,
     };
     let mut internals = EvmInternals::new(journal, block, cfg, tx);
 

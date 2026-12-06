@@ -29,7 +29,7 @@ fn invoke(journal: &mut Journal<EmptyDB>, call: &impl SolCall, scheme: CallSchem
     let cfg: CfgEnv = CfgEnv::default();
     let data = call.abi_encode();
     let input = CallInput {
-        is_deferred: false,
+        in_join_phase: false,
         caller: OWNER,
         target: ApiAddress::Set.address(),
         code_address: ApiAddress::Set.address(),

@@ -1,5 +1,5 @@
-use super::KeyCodec;
 use super::{Applier, Delta, Indexer, Property};
+use super::{Flag, KeyCodec};
 use crate::crdt::{self, state::DeltaOp};
 use crate::execution::ApplyDelta;
 use crate::execution::workload::ID;
@@ -12,7 +12,12 @@ use alloy_primitives::{Address, I256, U256};
 #[test]
 fn u256_values_and_full_width_deltas_round_trip() {
     let owner = Address::ZERO;
-    let key = KeyCodec::encode(Namespace::U256, Property::Value as u8, Address::ZERO);
+    let key = KeyCodec::encode(
+        Namespace::U256,
+        Flag::User,
+        Property::Value as u8,
+        Address::ZERO,
+    );
     let slots = Indexer::new(key);
     let mut storage = StateDb::default();
     let mut recorder = Recorder::new(0);
@@ -39,7 +44,12 @@ fn u256_values_and_full_width_deltas_round_trip() {
 #[test]
 fn i256_values_use_twos_complement_and_unsigned_delta_magnitudes() {
     let owner = Address::ZERO;
-    let key = KeyCodec::encode(Namespace::U256, Property::Value as u8, Address::ZERO);
+    let key = KeyCodec::encode(
+        Namespace::U256,
+        Flag::User,
+        Property::Value as u8,
+        Address::ZERO,
+    );
     let slots = Indexer::new(key);
     let mut storage = StateDb::default();
     let mut recorder = Recorder::new(0);
@@ -69,7 +79,12 @@ fn i256_values_use_twos_complement_and_unsigned_delta_magnitudes() {
 #[test]
 fn typed_loads_accept_full_width_values_and_magnitudes() {
     let owner = Address::ZERO;
-    let key = KeyCodec::encode(Namespace::U256, Property::Value as u8, Address::ZERO);
+    let key = KeyCodec::encode(
+        Namespace::U256,
+        Flag::User,
+        Property::Value as u8,
+        Address::ZERO,
+    );
     let slots = Indexer::new(key);
     let mut storage = StateDb::default();
     let mut recorder = Recorder::new(0);
@@ -114,7 +129,12 @@ fn typed_loads_accept_full_width_values_and_magnitudes() {
 #[test]
 fn split_deltas_round_trip_and_clear_the_opposite_slot() {
     let owner = Address::ZERO;
-    let key = KeyCodec::encode(Namespace::U256, Property::Value as u8, Address::ZERO);
+    let key = KeyCodec::encode(
+        Namespace::U256,
+        Flag::User,
+        Property::Value as u8,
+        Address::ZERO,
+    );
     let slots = Indexer::new(key);
     let mut storage = StateDb::default();
     let mut recorder = Recorder::new(0);
@@ -166,7 +186,12 @@ fn split_deltas_round_trip_and_clear_the_opposite_slot() {
 #[test]
 fn load_combines_magnitudes_without_changing_storage() {
     let owner = Address::ZERO;
-    let key = KeyCodec::encode(Namespace::U256, Property::Value as u8, Address::ZERO);
+    let key = KeyCodec::encode(
+        Namespace::U256,
+        Flag::User,
+        Property::Value as u8,
+        Address::ZERO,
+    );
     let slots = Indexer::new(key);
     let mut storage = StateDb::default();
     let mut recorder = Recorder::new(0);
@@ -203,7 +228,12 @@ fn load_combines_magnitudes_without_changing_storage() {
 
 #[test]
 fn invalid_pending_arithmetic_does_not_write_any_slots() {
-    let key = KeyCodec::encode(Namespace::U256, Property::Value as u8, Address::ZERO);
+    let key = KeyCodec::encode(
+        Namespace::U256,
+        Flag::User,
+        Property::Value as u8,
+        Address::ZERO,
+    );
     for (value, delta) in [
         (U256::MAX, DeltaOp::Add(U256::from(1))),
         (U256::ZERO, DeltaOp::Sub(U256::from(1))),
@@ -230,6 +260,7 @@ fn scalar_store_records_writes_without_internal_reads() {
     let owner = Address::repeat_byte(0x11);
     let slots = Indexer::new(KeyCodec::encode(
         Namespace::U256,
+        Flag::User,
         Property::Value as u8,
         Address::ZERO,
     ));
@@ -274,6 +305,7 @@ fn merged_deltas_apply_like_the_states_in_turn() {
     let owner = Address::ZERO;
     let slots = Indexer::new(KeyCodec::encode(
         Namespace::U256,
+        Flag::User,
         Property::Value as u8,
         owner,
     ));

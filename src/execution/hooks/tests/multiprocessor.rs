@@ -13,7 +13,7 @@ use alloy_evm::revm::{
 use alloy_evm::{Evm, EvmEnv, EvmFactory, FromRecoveredTx, RecoveredTx};
 use alloy_op_evm::{OpBlockExecutionCtx, block::OpAlloyReceiptBuilder};
 use alloy_op_hardforks::OpChainHardforks;
-use alloy_primitives::{Signature, TxKind, hex};
+use alloy_primitives::{Signature, TxKind, hex, keccak256};
 use op_alloy::consensus::{OpTxEnvelope, OpTypedTransaction};
 use op_revm::OpHaltReason;
 use std::{path::PathBuf, process::Command};
@@ -31,6 +31,22 @@ const LOGGER: Address = Address::repeat_byte(0x24);
 const FACTORY: Address = Address::repeat_byte(0x25);
 /// Adds 1 to slot 0.
 const INCREMENT: Address = Address::repeat_byte(0x26);
+/// Deploys ANSWER's code with CREATE2, salted with the calldata word.
+const FACTORY2: Address = Address::repeat_byte(0x27);
+/// Holds 5 wei; with calldata it self-destructs to address 0, without it stops.
+const DESTRUCT: Address = Address::repeat_byte(0x28);
+/// Holds 10 wei and sends 1 wei to the address in the calldata word.
+const PAYER: Address = Address::repeat_byte(0x29);
+/// Stores EMPTY's code hash in slot 0.
+const HASHER: Address = Address::repeat_byte(0x2a);
+/// Never exists in the store.
+const EMPTY: Address = Address::repeat_byte(0x2b);
+/// Stores FACTORY2's code size in slot 0.
+const SIZER: Address = Address::repeat_byte(0x2c);
+/// Stores FACTORY2's code hash in slot 0.
+const FACTORY2_HASHER: Address = Address::repeat_byte(0x2d);
+/// ANSWER's code, deployed by FACTORY and FACTORY2.
+const ANSWER_CODE: [u8; 10] = [0x60, 0x2a, 0x60, 0, 0x52, 0x60, 0x20, 0x60, 0, 0xf3];
 /// Gas of a transaction that runs its jobs to the end.
 const GAS: u64 = 1_000_000;
 
@@ -51,6 +67,7 @@ fn word(value: u64) -> Bytes {
 fn counter(handle: u8) -> (B256, scalar::Indexer) {
     let key = scalar::KeyCodec::encode(
         Namespace::U256,
+        scalar::Flag::User,
         scalar::Property::Value as u8,
         Address::with_last_byte(handle),
     );
@@ -92,12 +109,63 @@ fn db() -> InMemoryDB {
                 0x0a, 0x60, 0x16, 0x60, 0, 0xf0, 0x00,
             ],
         ),
+        (
+            FACTORY2,
+            // As FACTORY, with CREATE2 salted by CALLDATALOAD(0).
+            [
+                &[0x69][..],
+                &ANSWER_CODE,
+                &[
+                    0x60, 0, 0x52, 0x60, 0, 0x35, 0x60, 0x0a, 0x60, 0x16, 0x60, 0, 0xf5, 0x00,
+                ],
+            ]
+            .concat(),
+        ),
+        (
+            DESTRUCT,
+            vec![0x36, 0x15, 0x60, 0x08, 0x57, 0x60, 0, 0xff, 0x5b, 0x00],
+        ),
+        (
+            PAYER,
+            // CALL(gas, CALLDATALOAD(0), 1 wei, no input, no output).
+            vec![
+                0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0x01, 0x60, 0, 0x35, 0x5a, 0xf1, 0x00,
+            ],
+        ),
+        (
+            HASHER,
+            [&[0x73][..], EMPTY.as_slice(), &[0x3f, 0x60, 0, 0x55, 0x00]].concat(),
+        ),
+        (
+            SIZER,
+            [
+                &[0x73][..],
+                FACTORY2.as_slice(),
+                &[0x3b, 0x60, 0, 0x55, 0x00],
+            ]
+            .concat(),
+        ),
+        (
+            FACTORY2_HASHER,
+            [
+                &[0x73][..],
+                FACTORY2.as_slice(),
+                &[0x3f, 0x60, 0, 0x55, 0x00],
+            ]
+            .concat(),
+        ),
     ];
     for (address, code) in codes {
         let code = Bytecode::new_raw(code.into());
+        let balance = match address {
+            DESTRUCT => U256::from(5),
+            PAYER => U256::from(10),
+            _ => U256::ZERO,
+        };
         db.insert_account_info(
             address,
             AccountInfo {
+                balance,
                 code_hash: code.hash_slow(),
                 code: Some(code),
                 ..Default::default()
@@ -213,10 +281,10 @@ fn conflicting_jobs_leave_one_rejected() {
     assert_eq!(succeeded, 1);
 }
 
-/// Every job's accesses reach the caller's recorder, the rejected job's included, so the caller's
-/// transaction is checked against its siblings with them.
+/// Only the accepted jobs' accesses reach the caller's recorder: the reader, rejected against the
+/// writers, keeps only its gas.
 #[test]
-fn every_jobs_accesses_reach_the_caller() {
+fn only_accepted_jobs_accesses_reach_the_caller() {
     let (executed, accesses) = run_jobs(
         vec![job(STORE, &[1]), job(STORE, &[1]), job(STORE, &[])],
         false,
@@ -224,12 +292,23 @@ fn every_jobs_accesses_reach_the_caller() {
     );
 
     assert!(executed.result.is_success());
+    assert_eq!(succeeded(&executed), 2);
     let slot = accesses
         .iter()
         .find(|record| record.key == Key::Storage(STORE, U256::ZERO))
         .expect("the jobs' slot access is recorded");
     assert_eq!(slot.data.operations.writes.count(), 2);
-    assert_eq!(slot.data.operations.reads.count(), 1);
+    assert_eq!(slot.data.operations.reads.count(), 0);
+}
+
+/// A slot a job only reads stays loaded in the caller's state, as a call would leave it.
+#[test]
+fn a_slot_a_job_reads_stays_in_the_callers_state() {
+    let (executed, _) = run_jobs(vec![job(STORE, &[])], false, GAS);
+
+    assert_eq!(succeeded(&executed), 1);
+    let slot = &executed.state[&STORE].storage[&U256::ZERO];
+    assert!(!slot.is_changed());
 }
 
 /// A job's own `run` reads the same parent through its caller's view and returns its results.
@@ -379,6 +458,111 @@ fn a_contract_a_job_deploys_is_created_in_the_caller() {
         word(42)
     );
     assert_eq!(executed.state[&FACTORY].info.nonce, 1);
+}
+
+/// The number of jobs that succeeded; a rejected job reads as reverted.
+fn succeeded(executed: &ResultAndState<OpHaltReason>) -> usize {
+    results(&executed.result)
+        .iter()
+        .filter(|(success, _)| *success)
+        .count()
+}
+
+/// A job running `target` with the address `to` as its calldata word.
+fn job_to(target: Address, to: Address) -> IMultiprocessor::Job {
+    IMultiprocessor::Job {
+        target,
+        data: Bytes::copy_from_slice(to.into_word().as_slice()),
+    }
+}
+
+/// A job deploying ANSWER's code from FACTORY2 with `salt`.
+fn salted(salt: u64) -> IMultiprocessor::Job {
+    IMultiprocessor::Job {
+        target: FACTORY2,
+        data: word(salt),
+    }
+}
+
+/// CREATE2 from one contract with different salts deploys to different addresses: the jobs share
+/// only the deployer's nonce, whose bumps add up, and running its code doesn't meet them.
+#[test]
+fn create2_jobs_with_different_salts_from_one_contract_all_land() {
+    let (executed, _) = run_jobs(vec![salted(1), salted(2)], false, GAS);
+
+    assert_eq!(succeeded(&executed), 2);
+    assert_eq!(executed.state[&FACTORY2].info.nonce, 2);
+    for salt in [1u64, 2] {
+        let address =
+            FACTORY2.create2(U256::from(salt).to_be_bytes::<32>(), keccak256(ANSWER_CODE));
+        assert!(executed.state[&address].is_created());
+    }
+}
+
+/// Jobs deploying to one address conflict on its code, which each loads and writes: CREATE2 with
+/// the same salt, and CREATE from the same nonce. One of them lands.
+#[test]
+fn jobs_deploying_to_one_address_conflict() {
+    for jobs in [
+        vec![salted(1), salted(1)],
+        vec![job(FACTORY, &[]), job(FACTORY, &[])],
+    ] {
+        let (executed, _) = run_jobs(jobs, false, GAS);
+
+        assert_eq!(succeeded(&executed), 1);
+    }
+}
+
+/// A call to an address without code loads it, a read of its code, so it conflicts with a job
+/// deploying there.
+#[test]
+fn a_call_to_an_address_another_job_deploys_to_conflicts() {
+    let (executed, _) = run_jobs(
+        vec![job(FACTORY, &[]), job(FACTORY.create(0), &[])],
+        false,
+        GAS,
+    );
+
+    assert_eq!(succeeded(&executed), 1);
+}
+
+/// A self-destruct sends the contract's whole balance, a read of it, so it conflicts with a job
+/// paying the contract.
+#[test]
+fn a_self_destruct_conflicts_with_a_payment_to_the_contract() {
+    let (executed, _) = run_jobs(
+        vec![job(DESTRUCT, &[1]), job_to(PAYER, DESTRUCT)],
+        false,
+        GAS,
+    );
+
+    assert_eq!(succeeded(&executed), 1);
+}
+
+/// EXTCODEHASH reads whether the account exists, so it conflicts with a job funding that empty
+/// account.
+#[test]
+fn a_code_hash_read_conflicts_with_funding_the_account() {
+    let (executed, _) = run_jobs(vec![job(HASHER, &[]), job_to(PAYER, EMPTY)], false, GAS);
+
+    assert_eq!(succeeded(&executed), 1);
+}
+
+/// Reading a contract's code doesn't meet a job bumping its nonce: they are different fields.
+#[test]
+fn reading_a_contracts_code_does_not_conflict_with_its_nonce_bump() {
+    let (executed, _) = run_jobs(vec![job(SIZER, &[]), salted(1)], false, GAS);
+
+    assert_eq!(succeeded(&executed), 2);
+}
+
+/// A code-hash read of a contract doesn't meet a job bumping its nonce: the nonce has its own
+/// scalar key, apart from the account.
+#[test]
+fn a_code_hash_read_does_not_conflict_with_a_nonce_bump() {
+    let (executed, _) = run_jobs(vec![job(FACTORY2_HASHER, &[]), salted(1)], false, GAS);
+
+    assert_eq!(succeeded(&executed), 2);
 }
 
 /// A run that runs out of gas after its jobs reverts with its frame: none of their changes stay.

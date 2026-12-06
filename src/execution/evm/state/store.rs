@@ -73,6 +73,29 @@ impl<T: OverlayRead> OverlayRead for &T {
     }
 }
 
+/// Reads a store shared across threads, as a multiprocessor's jobs share their caller's state.
+impl<T: OverlayRead> OverlayRead for std::sync::Arc<T> {
+    /// Reads through the shared store.
+    fn account<R>(&self, address: Address, f: impl FnOnce(Option<&Account>) -> R) -> R {
+        (**self).account(address, f)
+    }
+
+    /// Reads through the shared store.
+    fn slot<R>(
+        &self,
+        address: Address,
+        key: U256,
+        f: impl FnOnce(Option<&EvmStorageSlot>) -> R,
+    ) -> R {
+        (**self).slot(address, key, f)
+    }
+
+    /// Reads through the shared store.
+    fn code(&self, code_hash: B256) -> Option<Bytecode> {
+        (**self).code(code_hash)
+    }
+}
+
 impl OverlayRead for EvmState {
     /// Reads the account entry.
     fn account<R>(&self, address: Address, f: impl FnOnce(Option<&Account>) -> R) -> R {

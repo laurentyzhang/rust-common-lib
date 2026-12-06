@@ -8,6 +8,7 @@ use crate::namespace::Namespace;
 pub enum Kind {
     U256 = Namespace::U256 as u8,
     I256 = Namespace::I256 as u8,
+    U64 = Namespace::U64 as u8,
 }
 
 impl TryFrom<Namespace> for Kind {
@@ -23,6 +24,7 @@ impl From<Kind> for Namespace {
         match kind {
             Kind::U256 => Self::U256,
             Kind::I256 => Self::I256,
+            Kind::U64 => Self::U64,
         }
     }
 }

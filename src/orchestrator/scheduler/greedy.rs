@@ -55,15 +55,15 @@ impl Greedy {
         self.profiles.entry(callee).or_default().sequential_only = true;
     }
 
-    pub fn set_defer(&mut self, callee: u64, deferrable: bool) {
-        self.profiles.entry(callee).or_default().deferrable = deferrable;
+    pub fn set_joinable(&mut self, callee: u64, joinable: bool) {
+        self.profiles.entry(callee).or_default().joinable = joinable;
     }
 }
 
 impl<Tx> Scheduler<Tx> for Greedy {
     /// Builds and compacts an execution plan using the current callee profiles.
     /// Orders each sender's jobs by nonce, then ID, and applies the configured
-    /// deferral rules. Finalizes each sequence's nonce offsets after compaction.
+    /// join rules. Finalizes each sequence's nonce offsets after compaction.
     fn schedule(&self, txs: impl IntoIterator<Item = Job<Tx>>) -> Vec<Generation<Tx>> {
         let resolver = JobResolver::new(&self.profiles);
         let mut batches = SenderBatcher::new(txs.into_iter().map(|job| resolver.resolve(job)));

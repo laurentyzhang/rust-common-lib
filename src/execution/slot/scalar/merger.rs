@@ -40,7 +40,7 @@ impl ApplyDelta for Applier {
         slots: &EvmStorage,
     ) -> Result<(), codec::Error> {
         for (&key, slot) in slots {
-            let Some((_, property, _)) = KeyCodec::decode(key) else {
+            let Some((_, _, property, _)) = KeyCodec::decode(key) else {
                 continue;
             };
             if is_delta(property) {
@@ -61,7 +61,7 @@ impl ApplyDelta for Applier {
     {
         for (key, value) in delta.slots {
             let value = match KeyCodec::decode(key) {
-                Some((_, property, _)) if is_delta(property) => store
+                Some((_, _, property, _)) if is_delta(property) => store
                     .read(owner, key)
                     .map_err(database)?
                     .wrapping_add(value),
@@ -92,11 +92,11 @@ impl Applier {
         for (key, value) in delta.slots {
             let value_key = KeyCodec::with_property(key, Property::Value as u8);
             match KeyCodec::decode(key) {
-                Some((_, property, _)) if property == Property::PosDelta as u8 => {
+                Some((_, _, property, _)) if property == Property::PosDelta as u8 => {
                     let total = net.entry(value_key).or_default();
                     *total = total.wrapping_add(value);
                 }
-                Some((_, property, _)) if property == Property::NegDelta as u8 => {
+                Some((_, _, property, _)) if property == Property::NegDelta as u8 => {
                     let total = net.entry(value_key).or_default();
                     *total = total.wrapping_sub(value);
                 }

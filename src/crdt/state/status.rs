@@ -39,7 +39,7 @@ pub fn reduce_to_statuses(
     };
 
     let current = match &value.current {
-        value @ (CrdtValue::I256(_) | CrdtValue::U256(_)) => {
+        value @ (CrdtValue::I256(_) | CrdtValue::U256(_) | CrdtValue::U64(_)) => {
             Status::Value(value.clone().into_owned())
         }
         CrdtValue::None => {

@@ -10,36 +10,36 @@ const MARKER: [u8; 4] = *b"ARCO";
 /// Byte positions of the prefix fields after the marker.
 const VERSION_AT: usize = 4;
 const NAMESPACE_AT: usize = 5;
-const RESERVED_AT: usize = 6;
+const FLAG_AT: usize = 6;
 
 /// Encodes and validates the prefix shared by all ARCO namespaces.
 ///
-/// Layout: ARCO(4) | version(1) | namespace(1) | reserved(1).
-/// The reserved byte must be zero. Payload encoding belongs to the caller.
+/// Layout: ARCO(4) | version(1) | namespace(1) | flag(1).
+/// The flag types keys within a namespace; its meaning and the payload belong to the caller.
 pub struct Codec;
 
 /// Building and checking the ARCO prefix.
 impl Codec {
-    /// Builds the prefix using the current version and a registered namespace ID.
-    pub fn encode(namespace: Namespace) -> [u8; PREFIX_LEN] {
+    /// Builds the prefix using the current version, a registered namespace ID and a flag.
+    pub fn encode(namespace: Namespace, flag: u8) -> [u8; PREFIX_LEN] {
         let mut prefix = [0; PREFIX_LEN];
         prefix[..VERSION_AT].copy_from_slice(&MARKER);
         prefix[VERSION_AT] = VERSION;
         prefix[NAMESPACE_AT] = namespace as u8;
+        prefix[FLAG_AT] = flag;
         prefix
     }
 
-    /// Returns the registered namespace and an owned 25-byte payload.
-    /// Rejects invalid markers, versions, reserved bytes, and unknown namespaces.
-    pub fn decode(key: U256) -> Option<(Namespace, [u8; 25])> {
+    /// Returns the registered namespace, the flag and an owned 25-byte payload.
+    /// Rejects invalid markers, versions, and unknown namespaces.
+    pub fn decode(key: U256) -> Option<(Namespace, u8, [u8; 25])> {
         let bytes = key.to_be_bytes::<32>();
-        if bytes[..VERSION_AT] != MARKER || bytes[VERSION_AT] != VERSION || bytes[RESERVED_AT] != 0
-        {
+        if bytes[..VERSION_AT] != MARKER || bytes[VERSION_AT] != VERSION {
             return None;
         }
         let namespace = Namespace::from_repr(bytes[NAMESPACE_AT])?;
         let payload = bytes[PREFIX_LEN..].try_into().ok()?;
-        Some((namespace, payload))
+        Some((namespace, bytes[FLAG_AT], payload))
     }
 }
 

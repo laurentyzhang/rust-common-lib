@@ -546,7 +546,12 @@ fn concurrent_adds_to_a_zero_based_scalar_land_within_the_bounds() {
     runner.committer.buffer(0, genesis);
     runner.commit_block(vec![0]).unwrap();
 
-    let key = scalar::KeyCodec::encode(Namespace::U256, 2, Address::with_last_byte(7));
+    let key = scalar::KeyCodec::encode(
+        Namespace::U256,
+        scalar::Flag::User,
+        2,
+        Address::with_last_byte(7),
+    );
     let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::U256, key));
     let fields = [
         slots.min,
