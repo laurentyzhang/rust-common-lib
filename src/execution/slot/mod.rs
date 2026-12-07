@@ -1,4 +1,5 @@
 mod codec;
+mod crdt_loader;
 mod crdt_slot;
 mod database;
 pub mod scalar;

@@ -1,11 +1,10 @@
 use super::join::Trigger;
 use super::{ID, JobResult, JobSequence, ReceiptStatus, TransactionGasLimit};
 use crate::crdt::state::CrdtDelta;
-use crate::execution::CrdtSlot;
 use crate::execution::evm::state::sharded;
 use crate::execution::hooks::multiprocessor::Runner;
 use crate::orchestrator::scheduler::sender::{Sender, SenderNonceOffset};
-use crate::store::{concurrent, persistent::CacheKey};
+use crate::store::concurrent;
 use alloy_evm::{
     EvmFactory,
     block::{BlockExecutorFactory, ExecutableTxParts},
@@ -116,7 +115,7 @@ impl<Tx> Generation<Tx> {
 
         // Shared through a merging concurrency layer by the sequences and their multiprocessor
         // readers until they all end.
-        let state = Arc::new(concurrent::Layer::<_, CrdtSlot, CacheKey, CrdtDelta>::new(
+        let state = Arc::new(concurrent::Layer::<_, CrdtDelta>::new(
             state,
             self.sequences.len().max(1),
         ));
@@ -348,7 +347,7 @@ impl<Tx> Generation<Tx> {
     where
         Fallback: DatabaseRef + Send + Sync + std::fmt::Debug + 'static,
     {
-        let state = concurrent::Layer::<_, CrdtSlot, CacheKey, CrdtDelta>::new(state, 1);
+        let state = concurrent::Layer::<_, CrdtDelta>::new(state, 1);
         for (results, committed) in sequences {
             if !JobSequence::<Tx>::is_all_accepted(results) {
                 *committed = JobSequence::<Tx>::rebuild_sequence_state(results, &state)?;

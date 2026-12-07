@@ -2,6 +2,7 @@ use crate::crdt;
 use crate::crdt::Crdt;
 use crate::crdt::types::collections::SetDelta;
 use crate::crdt::{Scalar, Set};
+use crate::store;
 
 /// The original and current states of a tracked value.
 #[derive(Clone, PartialEq)]
@@ -29,6 +30,25 @@ pub enum CrdtDelta {
     U64Set(SetDelta<u64>),
     U256Set(SetDelta<alloy_primitives::U256>),
     None,
+}
+
+/// Reads a slot with the pending change applied.
+impl CrdtDelta {
+    /// Reads slot `index` as if this pending change were committed, `read` reading the committed
+    /// slots: a U256 Value plus or minus its net delta, a Set's slot through its pending changes;
+    /// any other as committed.
+    pub fn read(
+        &self,
+        index: alloy_primitives::U256,
+        mut read: impl FnMut(alloy_primitives::U256) -> Result<alloy_primitives::U256, store::Error>,
+    ) -> Result<alloy_primitives::U256, store::Error> {
+        match self {
+            Self::U256(DeltaOp::Add(delta)) => Ok(read(index)?.wrapping_add(*delta)),
+            Self::U256(DeltaOp::Sub(delta)) => Ok(read(index)?.wrapping_sub(*delta)),
+            Self::U256Set(pending) => pending.read(index, read),
+            _ => read(index),
+        }
+    }
 }
 
 /// An arithmetic operation used by numeric and set CRDT deltas.

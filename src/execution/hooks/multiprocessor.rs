@@ -3,7 +3,7 @@
 use super::ArcologyPrecompiles;
 use crate::crdt::state::CrdtDelta;
 use crate::execution::{CrdtSlot, RecorderOutput, StateDb, evm::state::StateOverlay, workload::ID};
-use crate::store::{concurrent, persistent::CacheKey};
+use crate::store::concurrent;
 use alloy_evm::{
     Database, EvmInternals,
     env::BlockEnvironment,
@@ -162,7 +162,7 @@ where
     // waits and shared by all jobs through a concurrency layer, which gives them every CRDT's
     // pending changes as committed values. Each job copies only what it touches.
     let state = Arc::new(std::mem::take(&mut context.journaled_state.inner.state));
-    let view = self::parent(concurrent::Layer::<_, CrdtSlot, CacheKey, CrdtDelta>::new(
+    let view = self::parent(concurrent::Layer::<_, CrdtDelta>::new(
         StateDb::with_fallback(
             StateOverlay::new(state.clone(), StateOverlay::copy_balance_nonce),
             Some(parent),

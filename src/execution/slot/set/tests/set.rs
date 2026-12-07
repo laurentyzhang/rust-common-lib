@@ -1,15 +1,16 @@
 use super::property::{self, Cached, Persistent};
-use super::{Applier, Converter, KeyCodec, Property, Set, delta};
+use super::{Applier, Converter, KeyCodec, Property, Set};
+use crate::crdt::collections::SetDelta;
 use crate::crdt::state::CrdtDelta;
-use crate::execution::CrdtSlot;
 use crate::execution::evm::state::StateOverlay;
 use crate::execution::{
     ApiAddress, ApplyDelta, CallInput, CallOutput, CallRouter, CallScheme, EvmStateCommitter,
     FormatConverter, ISet, Recorder, SetHandler, StateDb,
 };
 use crate::orchestrator::scheduler::ID;
+use crate::store;
 use crate::store::SlotStore;
-use crate::store::{self, concurrent, persistent::CacheKey};
+use crate::store::concurrent;
 use alloy_evm::{
     EvmInternals,
     revm::{
@@ -714,13 +715,13 @@ fn pending_changes_read_as_the_applied_set() {
 
     // The committed slots stay as they are; the pending changes are read over them.
     let pending = with_internals(&mut journal, |internals| {
-        delta::load(internals, OWNER, id).unwrap()
+        SetDelta::load(internals, OWNER, id).unwrap()
     });
     let mut read = |key| {
         with_internals(&mut journal, |internals| internals.read(OWNER, key))
             .map_err(|error| store::Error::Database(format!("{error:?}")))
     };
-    let mut merged = |key| delta::read(&pending, key, &mut read).unwrap();
+    let mut merged = |key| pending.read(key, &mut read).unwrap();
     let index = KeyCodec::delta(Property::Cached(Cached::Index), id);
     let position = |element: u64| {
         KeyCodec::element(Property::Cached(Cached::Position), id, U256::from(element))
@@ -749,10 +750,8 @@ fn nested_layers_read_each_levels_changes_over_the_level_below() {
     let mut journal = sequence(set, &[1, 2, 3, 4, 5, 6]);
     assert!(stage(&mut journal, set, 2, false));
     assert!(stage(&mut journal, set, 10, true));
-    let outer = concurrent::Layer::<_, CrdtSlot, CacheKey, CrdtDelta>::new(
-        StateDb::new(journal.inner.state.clone()),
-        1,
-    );
+    let outer =
+        concurrent::Layer::<_, CrdtDelta>::new(StateDb::new(journal.inner.state.clone()), 1);
 
     // Level 2 reads level 1 as committed: it removes 4 and level 1's 10, and adds 11.
     let mut child = StateDb::with_fallback(
@@ -781,7 +780,7 @@ fn nested_layers_read_each_levels_changes_over_the_level_below() {
     );
 
     // Through level 2's layer, a reader sees committed + level 1 + level 2.
-    let inner = concurrent::Layer::<_, CrdtSlot, CacheKey, CrdtDelta>::new(child, 1);
+    let inner = concurrent::Layer::<_, CrdtDelta>::new(child, 1);
     let mut reader = StateDb::with_fallback(
         StateOverlay::new(EvmState::default(), StateOverlay::copy_balance_nonce),
         Some(inner),

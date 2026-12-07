@@ -1,7 +1,7 @@
 #![doc = include_str!("README.md")]
 
+mod adapter;
 mod converter;
-pub mod delta;
 mod key_codec;
 mod merger;
 pub mod property;

@@ -14,8 +14,9 @@ use crate::store::SlotStore;
 /// A caller-owned Set of `U256` elements kept in its owner's storage slots, read and written in the
 /// indexed format. The helpers around it serve it:
 /// - [`KeyCodec`] and [`property`](super::property): where each part of a Set lives in the slots.
-/// - [`delta`](super::delta): a Set's pending changes, loaded from its logs, which the concurrency
-///   layer reads its slots through.
+/// - [`SetDelta::load`](crate::crdt::collections::SetDelta::load) and
+///   [`SetDelta::read`](crate::crdt::collections::SetDelta::read) (`adapter.rs`): a Set's pending
+///   changes, loaded from its logs, which the concurrency layer reads its slots through.
 /// - [`Applier`](super::Applier): merges accepted states' changes into the shared pending changes,
 ///   for the committer.
 /// - [`Converter`](super::Converter): converts between the compact format (a linked list) and the

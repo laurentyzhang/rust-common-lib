@@ -3,7 +3,7 @@
 //! execution format.
 //!
 //! Only MDBX keeps Sets compact; the cache and every layer above hold them expanded. A Set miss
-//! expands through `Expand`. The cache holds only committed values with no pending deltas, the
+//! expands as `CacheVal` loads it. The cache holds only committed values with no pending deltas, the
 //! same data MDBX holds: `PhysicalStoreCacheCommitter` writes it in parallel with MDBX's
 //! committer, from the same accepted batches.
 
@@ -31,27 +31,34 @@ use crate::execution::{CrdtSlot, FormatConverter, scalar, set};
 use crate::store::traits::{Committer, PhysicalStore};
 use crate::store::{SlotStore, concurrent};
 
-/// Converts a missing entry from a fallback's format into a concurrency layer's, as the layer
-/// loads it.
-pub trait LoadConverter<DB, K, V> {
+/// An entry a concurrency layer holds, which loads itself from a fallback's format as the layer
+/// misses it, and says which slots read through it.
+pub trait Loadable<DB>: Sized {
+    /// The keys the layer finds these entries by.
+    type Key;
+
     /// Loads `key` from `fallback` in the layer's format; `None` when the fallback lacks it.
-    fn load(fallback: &DB, key: &K) -> Result<Option<V>, store::Error>;
-}
+    fn load(fallback: &DB, key: &Self::Key) -> Result<Option<Self>, store::Error>;
 
-/// Loads entries as the physical_store holds them, for a physical_store in the cache's own format.
-#[derive(Debug, Default)]
-pub struct Plain;
+    /// The entry slot `index` of `address` reads through; `None` reads the fallback as is.
+    fn key(_address: Address, _index: U256) -> Option<Self::Key> {
+        None
+    }
 
-/// Reads the key from the physical_store unchanged.
-impl<DB: PhysicalStore<K, V>, K, V> LoadConverter<DB, K, V> for Plain {
-    /// Returns the physical_store's value as is.
-    fn load(physical_store: &DB, key: &K) -> Result<Option<V>, store::Error> {
-        physical_store.get(key)
+    /// Reads slot `index` of `address` through `entry`, `read` reading the fallback; by default as
+    /// the fallback holds it.
+    fn read(
+        _entry: &Self,
+        _address: Address,
+        index: U256,
+        mut read: impl FnMut(U256) -> Result<U256, store::Error>,
+    ) -> Result<U256, store::Error> {
+        read(index)
     }
 }
 
 /// A cache split into shards, each a quick_cache, in front of a concurrency layer over an optional
-/// physical store whose entries `C` converts as they load. Readers read the cache without locks;
+/// physical store whose entries `V` converts as they load. Readers read the cache without locks;
 /// a miss goes to the layer, which loads it once for all readers and keeps it until the next
 /// flush merges it into the cache. Only a flush writes the cache, through `&mut`. Its defaults are
 /// the persistent store execution reads: the cache over MDBX, one store to callers.
@@ -60,8 +67,9 @@ pub struct PersistentStore<
     V = CacheVal,
     We = ByWeight,
     L = unsync::DefaultLifecycle<K, V>,
-    C = Expand,
-> {
+> where
+    V: Loadable<Option<Arc<dyn PhysicalStore<K, V>>>, Key = K>,
+{
     /// The quick_caches; a key lives in the shard `index` picks.
     shards: Box<[unsync::Cache<K, V, We, quick_cache::DefaultHashBuilder, L>]>,
     /// Picks a key's shard.
@@ -70,18 +78,18 @@ pub struct PersistentStore<
     lifecycle: L,
     /// The concurrency layer over the physical store, shared with its other owners: what readers
     /// loaded from it since the last flush.
-    loaded: concurrent::Layer<Option<Arc<dyn PhysicalStore<K, V>>>, C, K, V>,
+    loaded: concurrent::Layer<Option<Arc<dyn PhysicalStore<K, V>>>, V>,
     /// Set while a commit reads only what the store holds; misses then load nothing.
     detached: AtomicBool,
 }
 
 /// Construction, reads with loading on a miss, and writes.
-impl<K, V, We, L, C> PersistentStore<K, V, We, L, C>
+impl<K, V, We, L> PersistentStore<K, V, We, L>
 where
     K: Eq + Hash + Clone,
     We: Weighter<K, V>,
     L: Lifecycle<K, V>,
-    C: LoadConverter<Option<Arc<dyn PhysicalStore<K, V>>>, K, V>,
+    V: Loadable<Option<Arc<dyn PhysicalStore<K, V>>>, Key = K>,
 {
     /// Creates a cache holding up to `capacity` in weight, split evenly over `shards` shards, and a
     /// layer of as many shards.
@@ -144,7 +152,7 @@ where
     }
 
     /// Reads `key` with `f` from the cache, without locks; on a miss, from the layer, which loads
-    /// it from the physical store through `C` once for all readers. A key the physical store lacks,
+    /// it from the physical store as `V` once for all readers. A key the physical store lacks,
     /// or any miss while detached, reads as `None` and is not kept.
     pub fn get_with<R>(&self, key: &K, f: impl FnOnce(&V) -> R) -> Result<Option<R>, store::Error> {
         if let Some(value) = self.shards[self.index(key)].get(key) {
@@ -225,8 +233,11 @@ where
     }
 }
 
-/// A `Debug` that needs no bounds on the parameters.
-impl<K, V, We, L, C> Debug for PersistentStore<K, V, We, L, C> {
+/// A `Debug` that needs no bounds beyond the store's own.
+impl<K, V, We, L> Debug for PersistentStore<K, V, We, L>
+where
+    V: Loadable<Option<Arc<dyn PhysicalStore<K, V>>>, Key = K>,
+{
     /// Shows the shard count; the shards and the physical_store have no useful `Debug`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PersistentStore")
@@ -514,11 +525,9 @@ impl DatabaseRef for PersistentStore {
 
 /// Loads the persistent store's entries from MDBX's format: Sets are expanded from the store's
 /// list into the indexed format, any other key read as is.
-#[derive(Debug, Default)]
-pub struct Expand;
+impl<DB: PhysicalStore<CacheKey, CacheVal>> Loadable<DB> for CacheVal {
+    type Key = CacheKey;
 
-/// Expands a Set as the cache loads it.
-impl<DB: PhysicalStore<CacheKey, CacheVal>> LoadConverter<DB, CacheKey, CacheVal> for Expand {
     /// Loads `key`, expanding a Set from its list.
     fn load(physical_store: &DB, key: &CacheKey) -> Result<Option<CacheVal>, store::Error> {
         let CacheKey::Set(owner, set) = *key else {

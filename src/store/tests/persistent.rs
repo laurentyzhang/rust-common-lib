@@ -12,6 +12,16 @@ use std::sync::Arc;
 
 struct MapStore(HashMap<u64, u64>);
 
+/// Loads a `u64` entry as the store holds it.
+impl<DB: PhysicalStore<u64, u64>> Loadable<DB> for u64 {
+    type Key = u64;
+
+    /// Returns the store's value as is.
+    fn load(store: &DB, key: &u64) -> Result<Option<u64>, store::Error> {
+        store.get(key)
+    }
+}
+
 impl PhysicalStore<u64, u64> for MapStore {
     fn get(&self, key: &u64) -> Result<Option<u64>, store::Error> {
         Ok(self.0.get(key).copied())
@@ -21,7 +31,7 @@ impl PhysicalStore<u64, u64> for MapStore {
 #[test]
 fn consuming_and_rebuilding_cached_store_preserves_cache_and_fallback() {
     let mut fallback = Arc::new(MapStore(HashMap::from([(1, 10)])));
-    let store = PersistentStore::<_, _, UnitWeighter, unsync::DefaultLifecycle<_, _>, Plain>::new(
+    let store = PersistentStore::<_, _, UnitWeighter, unsync::DefaultLifecycle<_, _>>::new(
         4,
         64,
         UnitWeighter,
