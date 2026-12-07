@@ -903,7 +903,7 @@ fn sequence_keeps_api_transitions_for_rejected_suffixes() {
         crate::execution::scalar::Property::Value as u8,
         handle,
     );
-    let slots = scalar::Indexer::new(crate::execution::scalar::KeyCodec::derive_key(
+    let slots = scalar::Scalar::new(crate::execution::scalar::KeyCodec::derive_key(
         crate::namespace::Namespace::U256,
         key,
     ));
@@ -1201,7 +1201,7 @@ fn sequences_over_an_earlier_generations_delta_count_only_their_own() {
         scalar::Property::Value as u8,
         Address::with_last_byte(7),
     );
-    let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::U256, key));
+    let slots = scalar::Scalar::new(scalar::KeyCodec::derive_key(Namespace::U256, key));
     let mut account = Account::from(AccountInfo {
         nonce: 1,
         code_hash: code.hash_slow(),

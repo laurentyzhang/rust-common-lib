@@ -1,6 +1,7 @@
 //! Errors from EVM call handling, hook registration, and account decoding.
 
 use crate::common::codec;
+use crate::store;
 use std::{error::Error, fmt};
 
 use alloy_evm::revm::{database_interface::DBErrorMarker, precompile::PrecompileId};
@@ -18,6 +19,13 @@ pub enum CallHookError {
 impl From<codec::Error> for CallHookError {
     /// Reports a slot codec failure as a fatal handler error.
     fn from(error: codec::Error) -> Self {
+        Self::Handler(error.to_string())
+    }
+}
+
+impl From<store::Error> for CallHookError {
+    /// Reports a slot store failure as a fatal handler error.
+    fn from(error: store::Error) -> Self {
         Self::Handler(error.to_string())
     }
 }

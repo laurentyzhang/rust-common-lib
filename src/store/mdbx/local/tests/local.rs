@@ -10,7 +10,10 @@ use std::sync::Arc;
 
 #[test]
 fn mdbx_state_serves_the_cache_with_sets_expanded() {
-    use crate::execution::set::{KeyCodec, Property};
+    use crate::execution::set::{
+        KeyCodec, Property,
+        property::{Cached, Persistent},
+    };
     use alloy_evm::revm::state::{Account, EvmStorageSlot};
 
     let directory = tempfile::tempdir().unwrap();
@@ -31,7 +34,7 @@ fn mdbx_state_serves_the_cache_with_sets_expanded() {
     account.storage.insert(KeyCodec::head(set), slot(10));
     account.storage.insert(KeyCodec::tail(set), slot(20));
     account.storage.insert(
-        KeyCodec::element(Property::Node, set, U256::from(10)),
+        KeyCodec::element(Property::Persistent(Persistent::Node), set, U256::from(10)),
         slot(20),
     );
     let state = EvmState::from_iter([(owner, account)]);
@@ -64,7 +67,7 @@ fn mdbx_state_serves_the_cache_with_sets_expanded() {
         cache.storage_ref(owner, KeyCodec::indexed(set)).unwrap(),
         U256::from(1)
     );
-    let position = KeyCodec::element(Property::Position, set, U256::from(20));
+    let position = KeyCodec::element(Property::Cached(Cached::Position), set, U256::from(20));
     assert_eq!(cache.storage_ref(owner, position).unwrap(), U256::from(2));
 }
 
@@ -104,7 +107,10 @@ fn mdbx_state_replaces_and_deletes_slots() {
 #[test]
 fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
     use crate::execution::evm::state::{StateDb, StateOverlay};
-    use crate::execution::set::{Indexer, KeyCodec, Property};
+    use crate::execution::set::{
+        KeyCodec, Property, Set,
+        property::{Cached, Persistent},
+    };
     use crate::store::committer::PersistentStoreCommitter;
     use crate::store::persistent::PhysicalStoreCacheCommitter;
     use alloy_evm::revm::state::{Account, EvmStorageSlot};
@@ -113,7 +119,13 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
     let mdbx = Arc::new(LocalMdbxStore::open_for_test(directory.path()).unwrap());
     let owner = Address::repeat_byte(0x33);
     let set = [1u8; 6];
-    let node = |element: u64| KeyCodec::element(Property::Node, set, U256::from(element));
+    let node = |element: u64| {
+        KeyCodec::element(
+            Property::Persistent(Persistent::Node),
+            set,
+            U256::from(element),
+        )
+    };
 
     // MDBX starts with SET as the list 10 → 20.
     let mut account = Account::from(AccountInfo {
@@ -150,8 +162,8 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
         );
         let element = U256::from(element);
         match insert {
-            true => Indexer::insert(&mut block_db, owner, set, element),
-            false => Indexer::remove(&mut block_db, owner, set, element),
+            true => Set::insert(&mut block_db, owner, set, element),
+            false => Set::remove(&mut block_db, owner, set, element),
         }
         .unwrap();
         block_db.into_inner()
@@ -220,7 +232,8 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
     for cache in [committer.reader().unwrap(), cold.reader().unwrap()] {
         assert_eq!(cached(&cache, KeyCodec::length(set)), U256::from(4));
         for (at, element) in [(1, 10), (2, 20), (3, 40), (4, 50)] {
-            let position = KeyCodec::element(Property::Position, set, U256::from(element));
+            let position =
+                KeyCodec::element(Property::Cached(Cached::Position), set, U256::from(element));
             assert_eq!(cached(&cache, position), U256::from(at));
         }
     }
@@ -317,7 +330,7 @@ fn committers_fold_scalar_deltas_and_keep_bounds() {
         )
         .unwrap();
     mdbx.write(&prepared).unwrap();
-    let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::U256, U256::from(9)));
+    let slots = scalar::Scalar::new(scalar::KeyCodec::derive_key(Namespace::U256, U256::from(9)));
     let store = Arc::new(<PersistentStore>::new(
         1 << 20,
         64,

@@ -57,14 +57,14 @@ contract U256ParallelPopTest is Parallel {
         container.push(2);
         require(container.length() == 2);
 
-        parallel(abi.encodeWithSignature("pop()"), abi.encodeWithSignature("pop()"));
+        parallel(abi.encodeWithSignature("popLive()"), abi.encodeWithSignature("popLive()"));
 
         // Both pops read the length, so they collide and one is rolled back.
         require(container.length() == 1);
     }
 
-    function pop() public {
-        container.pop();
+    function popLive() public {
+        container.popLive();
     }
 }
 
@@ -118,7 +118,7 @@ contract U256ParallelTest is Parallel {
         assertGet(3, 41);
         assertGet(4, 51);
 
-        require(container.pop() == 51);
+        require(container.popLive() == 51);
         require(container.length() == 4);
 
         parallel(
@@ -126,14 +126,14 @@ contract U256ParallelTest is Parallel {
             abi.encodeWithSignature("get(uint256)", 1)
         );
 
-        pop();
+        popLive();
         require(container.length() == 3);
 
-        pop();
+        popLive();
         require(container.length() == 2);
 
         // One conflict, so only one pop takes effect.
-        parallel(abi.encodeWithSignature("pop()"), abi.encodeWithSignature("pop()"));
+        parallel(abi.encodeWithSignature("popLive()"), abi.encodeWithSignature("popLive()"));
 
         require(container.length() == 1);
     }
@@ -146,8 +146,8 @@ contract U256ParallelTest is Parallel {
         return container.get(idx);
     }
 
-    function pop() public {
-        container.pop();
+    function popLive() public {
+        container.popLive();
     }
 }
 

@@ -351,7 +351,7 @@ impl<R, H> JobResult<R, H> {
                     scalar::KeyCodec::decode(*slot_key)
                     && property == scalar::Property::Value as u8
                 {
-                    let slots = scalar::Indexer::new(*slot_key);
+                    let slots = scalar::Scalar::new(*slot_key);
                     let keys = [
                         slots.min,
                         slots.max,

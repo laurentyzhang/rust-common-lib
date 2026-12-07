@@ -554,7 +554,7 @@ fn a_sharded_committer_applies_crdt_deltas_like_a_plain_one() {
 
 /// A database holding `owner` with a Set stored as the list 10 → 20 → 30.
 fn stored_set(owner: Address, set: [u8; 6]) -> Counting {
-    use crate::execution::slot::set::{KeyCodec, Property};
+    use crate::execution::slot::set::{KeyCodec, Property, property::Persistent};
     let mut account = Account::from(alloy_evm::revm::state::AccountInfo {
         balance: U256::from(1),
         ..Default::default()
@@ -564,11 +564,11 @@ fn stored_set(owner: Address, set: [u8; 6]) -> Counting {
     account.storage.insert(KeyCodec::head(set), slot(10));
     account.storage.insert(KeyCodec::tail(set), slot(30));
     account.storage.insert(
-        KeyCodec::element(Property::Node, set, U256::from(10)),
+        KeyCodec::element(Property::Persistent(Persistent::Node), set, U256::from(10)),
         slot(20),
     );
     account.storage.insert(
-        KeyCodec::element(Property::Node, set, U256::from(20)),
+        KeyCodec::element(Property::Persistent(Persistent::Node), set, U256::from(20)),
         slot(30),
     );
     Counting {
@@ -579,7 +579,7 @@ fn stored_set(owner: Address, set: [u8; 6]) -> Counting {
 
 #[test]
 fn the_cache_converts_a_set_on_its_first_load() {
-    use crate::execution::slot::set::{KeyCodec, Property};
+    use crate::execution::slot::set::{KeyCodec, Property, property::Cached};
     let owner = Address::with_last_byte(1);
     let set = [1u8; 6];
     let db = Arc::new(stored_set(owner, set));
@@ -590,7 +590,7 @@ fn the_cache_converts_a_set_on_its_first_load() {
         state.storage_ref(owner, KeyCodec::indexed(set)).unwrap(),
         U256::from(1)
     );
-    let index = KeyCodec::delta(Property::Index, set);
+    let index = KeyCodec::delta(Property::Cached(Cached::Index), set);
     assert_eq!(
         state.storage_ref(owner, index.key(0).unwrap()).unwrap(),
         U256::from(3 * 32)
@@ -602,7 +602,8 @@ fn the_cache_converts_a_set_on_its_first_load() {
                 .unwrap(),
             U256::from(element)
         );
-        let position = KeyCodec::element(Property::Position, set, U256::from(element));
+        let position =
+            KeyCodec::element(Property::Cached(Cached::Position), set, U256::from(element));
         assert_eq!(
             state.storage_ref(owner, position).unwrap(),
             U256::from(at + 1)

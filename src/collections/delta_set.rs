@@ -17,18 +17,23 @@
 
 use im::HashMap;
 
+/// Elements in stable slots, each found by its key; a removal leaves its slot empty. The key is
+/// the element itself unless `V` says otherwise.
 #[derive(Clone, Default)]
-pub struct DeltaSet<K> {
-    elements: Vec<Option<K>>,
+pub struct DeltaMap<K, V = K> {
+    elements: Vec<Option<V>>,
     keys: im::HashMap<K, u64>,
     committed: im::HashMap<K, u64>,
     sequence: u64,
     first_hole: Option<u64>, // Lowest index left empty by a removal.
 }
 
-impl<K: std::fmt::Debug + std::hash::Hash + Eq> std::fmt::Debug for DeltaSet<K> {
+/// Prints the slots, keys and snapshot.
+impl<K: std::fmt::Debug + std::hash::Hash + Eq, V: std::fmt::Debug> std::fmt::Debug
+    for DeltaMap<K, V>
+{
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DeltaSet")
+        f.debug_struct("DeltaMap")
             .field("elements", &self.elements)
             .field("keys", &self.keys)
             .field("committed", &self.committed)
@@ -38,9 +43,11 @@ impl<K: std::fmt::Debug + std::hash::Hash + Eq> std::fmt::Debug for DeltaSet<K> 
     }
 }
 
-impl<K> PartialEq for DeltaSet<K>
+/// Compares the slots, keys and snapshot.
+impl<K, V> PartialEq for DeltaMap<K, V>
 where
     K: Eq + std::hash::Hash,
+    V: PartialEq,
 {
     fn eq(&self, other: &Self) -> bool {
         self.elements == other.elements
@@ -50,13 +57,14 @@ where
     }
 }
 
-impl<K> DeltaSet<K>
+/// Slot and key access for any key type.
+impl<K, V> DeltaMap<K, V>
 where
     K: Eq + std::hash::Hash,
 {
     /// Creates an empty set with space reserved for at least `reserved` element slots.
     pub fn new(reserved: u64) -> Self {
-        DeltaSet {
+        DeltaMap {
             elements: Vec::with_capacity(
                 usize::try_from(reserved).expect("reserved capacity exceeds usize::MAX"),
             ),
@@ -67,36 +75,9 @@ where
         }
     }
 
-    /// Rebuilds a clean set while preserving empty slots and stable indexes.
-    pub(crate) fn try_from_slots(elements: Vec<Option<K>>) -> Option<Self>
-    where
-        K: Clone,
-    {
-        let sequence = u64::try_from(elements.len()).ok()?;
-        let first_hole = elements.iter().position(Option::is_none).map(|i| i as u64);
-        let mut keys = HashMap::new();
-
-        for (index, key) in elements.iter().enumerate() {
-            if let Some(key) = key {
-                let index = u64::try_from(index).ok()?;
-                if keys.insert(key.clone(), index).is_some() {
-                    return None;
-                }
-            }
-        }
-
-        Some(Self {
-            elements,
-            committed: keys.clone(),
-            keys,
-            sequence,
-            first_hole,
-        })
-    }
-
     /// Returns all allocated slots, including slots left empty by removals.
     #[cfg(test)]
-    pub(crate) fn slots(&self) -> &[Option<K>] {
+    pub(crate) fn slots(&self) -> &[Option<V>] {
         &self.elements
     }
     /// Returns whether the live keys differ from the last committed snapshot.
@@ -105,26 +86,31 @@ where
     // }
 
     /// Iterates over live elements in insertion order, skipping removed slots.
-    pub(crate) fn iter_live(&self) -> impl Iterator<Item = &K> {
+    pub(crate) fn iter_live(&self) -> impl Iterator<Item = &V> {
         self.elements.iter().flatten()
     }
 
-    /// Returns the live element equal to `key`, or `None` if it is absent.
-    pub fn get(&self, key: &K) -> Option<&K> {
+    /// Returns the live element of `key`, or `None` if it is absent.
+    pub fn get(&self, key: &K) -> Option<&V> {
         let ind = usize::try_from(*self.keys.get(key)?).ok()?;
         self.elements.get(ind)?.as_ref()
     }
 
     /// Returns the live element at `ind`, or `None` for a removed or invalid slot.
-    pub fn get_at(&self, ind: u64) -> Option<&K> {
+    pub fn get_at(&self, ind: u64) -> Option<&V> {
         let ind = usize::try_from(ind).ok()?;
         self.elements.get(ind)?.as_ref()
     }
 
-    /// Inserts a new element and returns its stable slot index.
+    /// Returns the slot index of `key`'s live element, or `None` if it is absent.
+    pub fn index_of(&self, key: &K) -> Option<u64> {
+        self.keys.get(key).copied()
+    }
+
+    /// Inserts `value` under `key` and returns its stable slot index.
     ///
-    /// Returns `None` if an equal live element is already present.
-    pub fn insert(&mut self, key: K) -> Option<u64>
+    /// Returns `None` if `key` already has a live element.
+    pub fn insert(&mut self, key: K, value: V) -> Option<u64>
     where
         K: Clone,
     {
@@ -132,36 +118,21 @@ where
             return None;
         }
 
-        self.elements.push(Some(key.clone()));
+        self.elements.push(Some(value));
         self.keys.insert(key, self.sequence);
         self.sequence += 1;
         Some(self.sequence - 1)
     }
 
-    /// Removes `key`, leaving an empty slot, and returns the element and its index.
+    /// Removes `key`'s element, leaving an empty slot, and returns the key and its index.
     pub fn remove(&mut self, key: &K) -> Option<(K, u64)>
     where
-        K: Eq + std::hash::Hash + Clone,
+        K: Clone,
     {
         let ind = usize::try_from(*self.keys.get(key)?).ok()?;
         self.elements[ind].take();
         self.mark_hole(ind as u64);
         self.keys.remove_with_key(key)
-    }
-
-    /// Removes the live element at `ind`, leaving an empty slot.
-    pub fn remove_at(&mut self, ind: u64) -> Option<(K, u64)>
-    where
-        K: Clone,
-    {
-        let element_index = usize::try_from(ind).ok()?;
-        if element_index >= self.elements.len() {
-            return None;
-        }
-
-        let key = self.elements[element_index].take()?;
-        self.mark_hole(ind);
-        self.keys.remove_with_key(&key)
     }
 
     /// Lowers the first-hole marker to `ind` if it is earlier.
@@ -201,22 +172,6 @@ where
         (new_keys, removed_keys)
     }
 
-    /// Applies removals followed by additions to the live set.
-    ///
-    /// Missing removals and duplicate additions are ignored.
-    pub fn apply_delta(&mut self, removed: &[K], added: &[K])
-    where
-        K: Clone,
-    {
-        for k in removed {
-            self.remove(k);
-        }
-
-        for k in added {
-            self.insert(k.clone());
-        }
-    }
-
     /// Records the current live keys as the committed snapshot.
     pub(crate) fn snapshot(&mut self)
     where
@@ -224,13 +179,45 @@ where
     {
         self.committed = self.keys.clone();
     }
+}
+
+/// Operations that find an element's key from the element, for sets keyed by their elements.
+impl<K> DeltaMap<K>
+where
+    K: Eq + std::hash::Hash + Clone,
+{
+    /// Removes the live element at `ind`, leaving an empty slot.
+    pub fn remove_at(&mut self, ind: u64) -> Option<(K, u64)> {
+        let element_index = usize::try_from(ind).ok()?;
+        if element_index >= self.elements.len() {
+            return None;
+        }
+
+        let key = self.elements[element_index].take()?;
+        self.mark_hole(ind);
+        self.keys.remove_with_key(&key)
+    }
+
+    /// Applies removals followed by additions to the live set.
+    ///
+    /// Missing removals and duplicate additions are ignored.
+    pub fn apply_delta(&mut self, removed: &[K], added: &[K]) {
+        for k in removed {
+            self.remove(k);
+        }
+
+        for k in added {
+            self.insert(k.clone(), k.clone());
+        }
+    }
+
     /// Removes empty slots and rebuilds the key-to-index map.
     ///
     /// Returns the number of live elements reindexed after the first removed slot.
     /// Existing indexes at and after that slot are invalidated.
     pub fn compact(&mut self) -> u64
     where
-        K: Clone + std::fmt::Debug,
+        K: std::fmt::Debug,
     {
         let Some(first_index) = self.first_hole.take() else {
             return 0;

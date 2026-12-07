@@ -39,10 +39,11 @@ fn rejects_non_crdt_and_invalid_namespace_keys() {
 fn tells_delta_keys_from_the_others() {
     use crate::execution::{scalar, set};
     use set::Property;
+    use set::property::{Cached, Pending, Persistent};
 
     // A scalar's delta slots are deltas; its value and bounds are not.
     for namespace in [Namespace::U256, Namespace::I256] {
-        let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(namespace, U256::from(9)));
+        let slots = scalar::Scalar::new(scalar::KeyCodec::derive_key(namespace, U256::from(9)));
         assert!(KeyCodec::is_delta(&Key::Storage(
             Address::ZERO,
             slots.pos_delta
@@ -60,15 +61,12 @@ fn tells_delta_keys_from_the_others() {
     let id = [1; 6];
     let element = U256::from(7);
     let pending = [
-        set::KeyCodec::element(Property::Added, id, element),
-        set::KeyCodec::element(Property::Removed, id, element),
-        set::KeyCodec::delta(Property::DeltaAdded, id)
+        set::KeyCodec::element(Property::Pending(Pending::Added), id, element),
+        set::KeyCodec::element(Property::Pending(Pending::Removed), id, element),
+        set::KeyCodec::delta(Property::Pending(Pending::DeltaAdded), id)
             .key(1)
             .unwrap(),
-        set::KeyCodec::delta(Property::PendingRemovals, id)
-            .key(1)
-            .unwrap(),
-        set::KeyCodec::delta(Property::DeltaCancelled, id)
+        set::KeyCodec::delta(Property::Pending(Pending::PendingRemovals), id)
             .key(1)
             .unwrap(),
     ];
@@ -80,9 +78,11 @@ fn tells_delta_keys_from_the_others() {
         set::KeyCodec::head(id),
         set::KeyCodec::tail(id),
         set::KeyCodec::indexed(id),
-        set::KeyCodec::element(Property::Node, id, element),
-        set::KeyCodec::element(Property::Position, id, element),
-        set::KeyCodec::delta(Property::Index, id).key(1).unwrap(),
+        set::KeyCodec::element(Property::Persistent(Persistent::Node), id, element),
+        set::KeyCodec::element(Property::Cached(Cached::Position), id, element),
+        set::KeyCodec::delta(Property::Cached(Cached::Index), id)
+            .key(1)
+            .unwrap(),
     ];
     for key in committed {
         assert!(!KeyCodec::is_delta(&Key::Storage(Address::ZERO, key)));

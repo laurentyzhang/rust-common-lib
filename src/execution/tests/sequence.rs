@@ -41,7 +41,7 @@ fn numeric_checks_count_each_job_delta_once() {
         scalar::Property::Value as u8,
         Address::ZERO,
     );
-    let slots = scalar::Indexer::new(key);
+    let slots = scalar::Scalar::new(key);
     let mut checker = ConflictDetector::new();
 
     // Sequence zero adds 2, then 3; sequence one adds 1. Starting at 1 gives 7.

@@ -63,16 +63,16 @@ fn scalar_key(handle: Address) -> B256 {
     scalar::KeyCodec::encode(Namespace::U256, scalar::Flag::User, 2, handle).into()
 }
 
-fn slots(handle: Address) -> scalar::Indexer {
-    scalar::Indexer::new(scalar::KeyCodec::derive_key(
+fn slots(handle: Address) -> scalar::Scalar {
+    scalar::Scalar::new(scalar::KeyCodec::derive_key(
         Namespace::U256,
         scalar_key(handle).into(),
     ))
 }
 
 /// The slots the U256 handler derives for the caller's `key`.
-fn key_slots(key: B256) -> scalar::Indexer {
-    scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::U256, key.into()))
+fn key_slots(key: B256) -> scalar::Scalar {
+    scalar::Scalar::new(scalar::KeyCodec::derive_key(Namespace::U256, key.into()))
 }
 
 fn invoke_delta(
@@ -110,7 +110,7 @@ fn invoke_delta(
 fn stored_values(
     journal: &mut Journal<EmptyDB>,
     owner: Address,
-    keys: scalar::Indexer,
+    keys: scalar::Scalar,
 ) -> [U256; 5] {
     [
         keys.min,
@@ -190,7 +190,7 @@ fn any_user_key_maps_to_private_slots_per_namespace() {
         assert!(U256Handler.is_valid_slot(unsigned));
         assert!(I256Handler.is_valid_slot(signed));
         assert_eq!(
-            stored_values(&mut journal, owner, scalar::Indexer::new(unsigned)),
+            stored_values(&mut journal, owner, scalar::Scalar::new(unsigned)),
             [
                 U256::ZERO,
                 U256::from(100),
@@ -344,7 +344,7 @@ fn native_scalar_calls_record_each_field_access() {
 fn signed_scalar_calls_record_writes_and_deltas() {
     let owner = Address::repeat_byte(0x11);
     let key = scalar::KeyCodec::encode(Namespace::I256, scalar::Flag::User, 2, Address::ZERO);
-    let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::I256, key));
+    let slots = scalar::Scalar::new(scalar::KeyCodec::derive_key(Namespace::I256, key));
     let mut journal: Journal<EmptyDB> = Journal::new(EmptyDB::default());
     let block = BlockEnv::default();
     let cfg: CfgEnv = CfgEnv::default();
@@ -610,7 +610,7 @@ fn scalar_store_and_load_round_trip() {
             value,
             delta: None,
         };
-        let keys = scalar::Indexer::new(scalar::KeyCodec::derive_key(
+        let keys = scalar::Scalar::new(scalar::KeyCodec::derive_key(
             Namespace::U256,
             scalar_key(handle).into(),
         ));
@@ -1632,7 +1632,7 @@ fn signed_deltas_cross_zero_without_materializing() {
     let owner = Address::repeat_byte(0x11);
     let key: B256 =
         scalar::KeyCodec::encode(Namespace::I256, scalar::Flag::User, 2, Address::ZERO).into();
-    let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::I256, key.into()));
+    let slots = scalar::Scalar::new(scalar::KeyCodec::derive_key(Namespace::I256, key.into()));
     let mut journal = Journal::new(EmptyDB::default());
     assert_eq!(
         invoke_i256(
@@ -1694,7 +1694,7 @@ fn signed_arithmetic_supports_full_width_magnitudes_and_rejects_overflow() {
     let owner = Address::repeat_byte(0x11);
     let key: B256 =
         scalar::KeyCodec::encode(Namespace::I256, scalar::Flag::User, 2, Address::ZERO).into();
-    let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::I256, key.into()));
+    let slots = scalar::Scalar::new(scalar::KeyCodec::derive_key(Namespace::I256, key.into()));
     let mut journal = Journal::new(EmptyDB::default());
     let block = BlockEnv::default();
     let cfg: CfgEnv = CfgEnv::default();
@@ -1837,7 +1837,7 @@ fn signed_evm_output_keeps_signed_numeric_records_and_rolls_back() {
     let owner = Address::repeat_byte(0x11);
     let key: B256 =
         scalar::KeyCodec::encode(Namespace::I256, scalar::Flag::User, 2, Address::ZERO).into();
-    let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::I256, key.into()));
+    let slots = scalar::Scalar::new(scalar::KeyCodec::derive_key(Namespace::I256, key.into()));
     let mut db = InMemoryDB::default();
     for (slot, value) in [
         (slots.min, I256::MIN.into_raw()),

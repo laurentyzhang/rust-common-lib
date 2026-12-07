@@ -31,14 +31,7 @@ impl KeyCodec {
                     || scalar::KeyCodec::decode(slot)
                         .is_some_and(|(_, flag, ..)| flag != scalar::Flag::User)
                     || set::KeyCodec::decode(slot).is_some_and(|(_, property, _)| {
-                        matches!(
-                            property,
-                            set::Property::Added
-                                | set::Property::Removed
-                                | set::Property::DeltaAdded
-                                | set::Property::PendingRemovals
-                                | set::Property::DeltaCancelled
-                        )
+                        matches!(property, set::Property::Pending(_))
                     })
             }
             _ => false,

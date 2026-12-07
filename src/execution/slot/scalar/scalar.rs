@@ -1,29 +1,24 @@
-//! Maps CRDT scalars to account-owned storage slots and encodes their pending deltas.
+//! The scalar: maps a CRDT scalar to its owner's storage slots and encodes its pending deltas.
 
 use crate::crdt::codecs::abi::{self, Codec as _};
 use alloy_primitives::{Address, U256};
 
-use super::KeyCodec;
+use super::{KeyCodec, Property};
 use crate::crdt;
 use crate::crdt::state::DeltaOp;
 use crate::execution::{CallHookError, Recorder, key::Key};
 use crate::store::SlotStore;
 
-/// Scalar field IDs encoded in byte 7 of a slot key.
-#[derive(strum_macros::FromRepr)]
-#[repr(u8)]
-pub enum Property {
-    Min = 0,
-    Max = 1,
-    Value = 2,
-    PosDelta = 3,
-    NegDelta = 4,
-}
-
-/// Holds the five slot keys for one scalar instance, rather than their stored values.
-/// The owner address is supplied separately when accessing storage.
+/// A scalar CRDT kept in its owner's storage slots: holds the five slot keys of one instance,
+/// rather than their stored values; the owner address is supplied separately when accessing
+/// storage. The helpers around it serve it:
+/// - [`KeyCodec`], [`Flag`](super::Flag) and [`Property`]: where each field of a scalar lives in
+///   the slots, and what the scalar holds.
+/// - [`Kind`](super::Kind): the namespaces a scalar can be in.
+/// - [`Applier`](super::Applier) and [`Delta`](super::Delta): merge accepted states' PosDelta and
+///   NegDelta changes for the committer, and fold them into the Value at the persistent store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Indexer {
+pub struct Scalar {
     pub min: U256,
     pub max: U256,
     pub value: U256,
@@ -32,7 +27,7 @@ pub struct Indexer {
 }
 
 // Construct a slot layout and transfer whole scalar states through a backend.
-impl Indexer {
+impl Scalar {
     /// Derives all five field keys while preserving the instance key and prefix.
     /// The caller must validate the input key before calling this constructor.
     pub fn new(key: U256) -> Self {

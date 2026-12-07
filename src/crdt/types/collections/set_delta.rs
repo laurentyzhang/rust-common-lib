@@ -1,16 +1,17 @@
 //! Pending changes of the set CRDT.
 
-use crate::collections::delta_set::DeltaSet;
+use crate::collections::delta_set::DeltaMap;
 use std::collections::BTreeSet;
 use std::hash::Hash;
 
-/// Pending changes to a set: additions in insertion order (cancelled ones leave holes) and removals in sorted order.
+/// Pending changes to a set: additions in insertion order keyed by their element's ID (cancelled
+/// ones leave holes) and removals in sorted order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SetDelta<T>
 where
     T: Eq + Hash,
 {
-    pub(crate) added: DeltaSet<T>,
+    pub(crate) added: DeltaMap<[u8; 16], T>,
     pub(crate) removed: BTreeSet<T>,
 }
 
@@ -21,7 +22,7 @@ where
     /// Creates an empty delta.
     fn default() -> Self {
         Self {
-            added: DeltaSet::new(0),
+            added: DeltaMap::new(0),
             removed: BTreeSet::new(),
         }
     }

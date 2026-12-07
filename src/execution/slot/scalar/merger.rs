@@ -114,24 +114,4 @@ impl Applier {
         }
         Ok(folded)
     }
-
-    /// Returns `owner`'s scalar at `key` with its pending PosDelta and NegDelta applied to its
-    /// Value, as `fold` does: what merged reads see in its place.
-    pub(crate) fn fold_pending<S: SlotStore>(
-        store: &mut S,
-        owner: Address,
-        key: U256,
-    ) -> Result<EvmStorage, store::Error>
-    where
-        S::Error: Debug,
-    {
-        let mut delta = Delta::default();
-        for property in [Property::PosDelta, Property::NegDelta] {
-            let key = KeyCodec::with_property(key, property as u8);
-            delta
-                .slots
-                .insert(key, store.read(owner, key).map_err(database)?);
-        }
-        Self::fold(store, owner, delta)
-    }
 }

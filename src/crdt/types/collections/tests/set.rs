@@ -1,13 +1,20 @@
 use super::{Set, SetDelta};
 use crate::crdt::crdt::Crdt;
+use crate::execution::set::KeyCodec;
+use alloy_primitives::{U256, ruint::UintTryFrom};
 use std::cmp::Ordering;
 use std::hash::Hash;
 
 /// Builds a delta from additions in order and removals.
-fn delta<T: Clone + Eq + Hash + Ord>(added: &[T], removed: &[T]) -> SetDelta<T> {
+fn delta<T: Clone + Eq + Hash + Ord>(added: &[T], removed: &[T]) -> SetDelta<T>
+where
+    U256: UintTryFrom<T>,
+{
     let mut delta = SetDelta::default();
     for element in added {
-        delta.added.insert(element.clone());
+        delta
+            .added
+            .insert(KeyCodec::id(U256::from(element.clone())), element.clone());
     }
     delta.removed = removed.iter().cloned().collect();
     delta
@@ -30,17 +37,6 @@ fn add_delta_does_not_change_value_until_applied() {
 
     assert_eq!(set.value().unwrap().get(&10), None);
     assert_eq!(set.delta.as_ref(), Some(&pending));
-}
-
-#[test]
-fn supports_fixed_length_byte_arrays() {
-    let mut set = Set::<[u8; 32]>::default();
-    let value = [7; 32];
-
-    set.add_delta(&delta(&[value], &[])).unwrap();
-    set.apply_delta();
-
-    assert_eq!(set.value().unwrap().get(&value), Some(&value));
 }
 
 #[test]

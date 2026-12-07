@@ -1,37 +1,37 @@
-use super::DeltaSet;
+use super::DeltaMap;
 
 fn key(value: &str) -> String {
     value.to_owned()
 }
 
-fn values(set: &DeltaSet<String>) -> Vec<String> {
+fn values(set: &DeltaMap<String>) -> Vec<String> {
     let mut values: Vec<_> = set.elements.iter().flatten().cloned().collect();
     values.sort();
     values
 }
 
-fn commit(set: &mut DeltaSet<String>) {
+fn commit(set: &mut DeltaMap<String>) {
     set.committed = set.keys.clone();
 }
 
 #[test]
 fn three_sets_converge_after_add_and_remove_deltas() {
-    let mut a = DeltaSet::new(0);
-    let mut b = DeltaSet::new(0);
-    let mut c = DeltaSet::new(0);
+    let mut a = DeltaMap::new(0);
+    let mut b = DeltaMap::new(0);
+    let mut c = DeltaMap::new(0);
 
     assert!(a.committed.is_empty());
     assert!(b.committed.is_empty());
     assert!(c.committed.is_empty());
 
     for value in ["one", "two", "three"] {
-        a.insert(key(value));
+        a.insert(key(value), key(value));
     }
     for value in ["three", "four", "five"] {
-        b.insert(key(value));
+        b.insert(key(value), key(value));
     }
     for value in ["five", "six", "one"] {
-        c.insert(key(value));
+        c.insert(key(value), key(value));
     }
 
     let (a_added, a_removed) = a.diff();

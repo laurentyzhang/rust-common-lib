@@ -3,6 +3,7 @@
 
 use crate::common::codec;
 use crate::store;
+use std::cmp::Ordering;
 use std::fmt::Debug;
 
 use alloy_evm::revm::DatabaseRef;
@@ -12,6 +13,8 @@ use alloy_primitives::{Address, B256, U256};
 
 use super::{ApplyDelta, FormatConverter, database, scalar, set};
 use crate::crdt;
+use crate::crdt::collections::SetDelta;
+use crate::crdt::state::{CrdtDelta, DeltaOp};
 use crate::execution::StateDb;
 use crate::execution::evm::state::store::OverlayWrite;
 use crate::execution::key::Key;
@@ -22,7 +25,7 @@ use crate::store::{PhysicalStore, SlotStore, concurrent};
 /// CRDT changes of accepted states, per owner and namespace, waiting to be applied once.
 #[derive(Debug, Default)]
 pub struct CrdtSlot {
-    sets: HashMap<Address, set::Delta>,
+    sets: HashMap<Address, Vec<([u8; 6], SetDelta<U256>)>>,
     scalars: HashMap<Address, scalar::Delta>,
 }
 
@@ -57,8 +60,20 @@ impl CrdtSlot {
     }
 
     /// Takes the collected deltas, grouped by owner, and clears them.
-    pub(crate) fn drain(&mut self) -> Vec<(Address, Option<set::Delta>, Option<scalar::Delta>)> {
-        let mut owners = HashMap::<Address, (Option<set::Delta>, Option<scalar::Delta>)>::default();
+    pub(crate) fn drain(
+        &mut self,
+    ) -> Vec<(
+        Address,
+        Option<Vec<([u8; 6], SetDelta<U256>)>>,
+        Option<scalar::Delta>,
+    )> {
+        let mut owners = HashMap::<
+            Address,
+            (
+                Option<Vec<([u8; 6], SetDelta<U256>)>>,
+                Option<scalar::Delta>,
+            ),
+        >::default();
         for (owner, delta) in self.sets.drain() {
             owners.entry(owner).or_default().0 = Some(delta);
         }
@@ -75,7 +90,7 @@ impl CrdtSlot {
     pub(crate) fn apply_owner<S: SlotStore>(
         store: &mut S,
         owner: Address,
-        sets: Option<set::Delta>,
+        sets: Option<Vec<([u8; 6], SetDelta<U256>)>>,
         scalars: Option<scalar::Delta>,
     ) -> Result<(), store::Error>
     where
@@ -96,7 +111,7 @@ impl CrdtSlot {
     pub(crate) fn compact<S: SlotStore>(
         store: &mut S,
         owner: Address,
-        sets: Option<set::Delta>,
+        sets: Option<Vec<([u8; 6], SetDelta<U256>)>>,
         scalars: Option<scalar::Delta>,
     ) -> Result<EvmStorage, store::Error>
     where
@@ -117,7 +132,7 @@ impl CrdtSlot {
     pub(crate) fn reindex<S: SlotStore>(
         store: &mut S,
         owner: Address,
-        sets: Option<set::Delta>,
+        sets: Option<Vec<([u8; 6], SetDelta<U256>)>>,
         scalars: Option<scalar::Delta>,
     ) -> Result<EvmStorage, store::Error>
     where
@@ -167,34 +182,29 @@ impl CrdtSlot {
     }
 }
 
-/// What a merging concurrency layer keeps per CRDT, each kind as its type answers reads.
-#[derive(Debug)]
-pub enum Loaded {
-    /// A scalar's Value with its pending deltas applied.
-    Scalar(U256),
-    /// A Set's pending changes, kept apart from its committed elements.
-    Set(set::Pending),
-}
-
-/// Loads entries for a concurrency layer with their pending changes merged, each by the type that
-/// owns it.
-impl<DB: PhysicalStore<CacheKey, CacheVal>> LoadConverter<DB, CacheKey, Loaded> for CrdtSlot {
-    /// Loads `key`: a Set's pending changes, a scalar's Value with its deltas; nothing for any
-    /// other key.
-    fn load(fallback: &DB, key: &CacheKey) -> Result<Option<Loaded>, store::Error> {
+/// Loads entries for a concurrency layer: each CRDT's pending changes, by the type that owns it.
+impl<DB: PhysicalStore<CacheKey, CacheVal>> LoadConverter<DB, CacheKey, CrdtDelta> for CrdtSlot {
+    /// Loads `key`: a Set's pending changes, a scalar's net pending delta (`None` when its
+    /// PosDelta and NegDelta cancel); nothing for any other key.
+    fn load(fallback: &DB, key: &CacheKey) -> Result<Option<CrdtDelta>, store::Error> {
         let mut reading = Expanding {
             physical_store: fallback,
             slots: HashMap::default(),
         };
         match *key {
             CacheKey::Set(owner, set) => {
-                let pending = set::Pending::load(&mut reading, owner, set)?;
-                Ok(Some(Loaded::Set(pending)))
+                let pending = set::delta::load(&mut reading, owner, set)?;
+                Ok(Some(CrdtDelta::U256Set(pending)))
             }
             CacheKey::Slot(owner, index) => {
-                let mut folded = scalar::Applier::fold_pending(&mut reading, owner, index)?;
-                let value = folded.remove(&index).map(|slot| slot.present_value);
-                Ok(value.map(Loaded::Scalar))
+                let pos = scalar::KeyCodec::with_property(index, scalar::Property::PosDelta as u8);
+                let neg = scalar::KeyCodec::with_property(index, scalar::Property::NegDelta as u8);
+                let (pos, neg) = (reading.read(owner, pos)?, reading.read(owner, neg)?);
+                Ok(Some(match pos.cmp(&neg) {
+                    Ordering::Greater => CrdtDelta::U256(DeltaOp::Add(pos - neg)),
+                    Ordering::Less => CrdtDelta::U256(DeltaOp::Sub(neg - pos)),
+                    Ordering::Equal => CrdtDelta::None,
+                }))
             }
             _ => Ok(None),
         }
@@ -202,9 +212,10 @@ impl<DB: PhysicalStore<CacheKey, CacheVal>> LoadConverter<DB, CacheKey, Loaded> 
 }
 
 /// Reads the fallback as if its CRDTs' pending changes were committed: pending slots read as zero,
-/// a scalar's Value from its merged value, and a Set's slot through its pending changes, each
-/// loaded once by its type, on its first read, and shared by parallel readers.
-impl<DB> DatabaseRef for concurrent::Layer<DB, CrdtSlot, CacheKey, Loaded>
+/// a scalar's Value as its committed Value plus its net pending delta, and a Set's slot through
+/// its pending changes, each loaded once by its type, on its first read, and shared by parallel
+/// readers.
+impl<DB> DatabaseRef for concurrent::Layer<DB, CrdtSlot, CacheKey, CrdtDelta>
 where
     DB: DatabaseRef + PhysicalStore<CacheKey, CacheVal>,
     DB::Error: Debug,
@@ -223,8 +234,8 @@ where
             .map_err(database)
     }
 
-    /// Reads the slot: a pending one as zero, a scalar's Value from its merged value, a Set's slot
-    /// through the Set's pending changes, any other as is.
+    /// Reads the slot: a pending one as zero, a scalar's Value as committed plus its net pending
+    /// delta, a Set's slot through the Set's pending changes, any other as is.
     fn storage_ref(&self, address: Address, index: U256) -> Result<U256, store::Error> {
         let read = |key| self.fallback().storage_ref(address, key).map_err(database);
         if crdt::KeyCodec::is_delta(&Key::Storage(address, index)) {
@@ -241,8 +252,10 @@ where
             _ => return read(index),
         };
         let merged = self.get_with(&key, |value| match value {
-            Loaded::Scalar(value) => Ok(*value),
-            Loaded::Set(pending) => pending.read(index, read),
+            CrdtDelta::U256(DeltaOp::Add(delta)) => Ok(read(index)?.wrapping_add(*delta)),
+            CrdtDelta::U256(DeltaOp::Sub(delta)) => Ok(read(index)?.wrapping_sub(*delta)),
+            CrdtDelta::U256Set(pending) => set::delta::read(pending, index, read),
+            _ => read(index),
         })?;
         merged.unwrap_or_else(|| read(index))
     }

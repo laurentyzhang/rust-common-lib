@@ -272,6 +272,7 @@ mod u256_set {
     use crate::crdt::state::{CrdtDelta, value::CrdtValue};
     use crate::crdt::types::collections::SetDelta;
     use crate::crdt::{self, Crdt, Set};
+    use crate::execution::set::KeyCodec;
     use alloy_primitives::U256;
     use std::borrow::Cow;
 
@@ -279,7 +280,9 @@ mod u256_set {
     fn delta(added: &[u64], removed: &[u64]) -> CrdtDelta {
         let mut delta = SetDelta::default();
         for element in added {
-            delta.added.insert(U256::from(*element));
+            delta
+                .added
+                .insert(KeyCodec::id(U256::from(*element)), U256::from(*element));
         }
         delta.removed = removed.iter().map(|e| U256::from(*e)).collect();
         CrdtDelta::U256Set(delta)

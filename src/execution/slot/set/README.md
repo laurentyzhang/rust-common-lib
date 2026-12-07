@@ -16,12 +16,12 @@ Each sequence records its own additions and removals during execution. Generatio
 ## Contract interface
 
 Each element is a `U256`. A contract uses a 32-byte key to select which set an `ISet` call
-operates on. The interface provides `insert`, `remove`, `contains`, `length` and `at`, which
-reads the element at a position.
+operates on. The interface provides `insert`, `remove`, `contains`, `length`, `countLive` and
+`at`, which reads the element in a slot.
 
-Reinserting a removed element puts it at the end, with one exception. If a sequence removes
-and then reinserts an element that was already in the set when the sequence began,
-reinsertion cancels the removal and the element keeps its original position.
+A removed element keeps its slot until the block's commit: `at` reports the slot as not found
+and `length` counts it; `countLive` doesn't. Reinserting a removed element restores it in its slot; one removed by a
+level above reads as absent there, so the reinsertion is appended and restores it when merged.
 
 ## Compact and indexed formats
 
@@ -46,7 +46,8 @@ Every slot of a set uses the same 32-byte key; the property byte says what the s
 └───────────┴───────────┴─────────────┴────────────────────┴─────────────┘
 prefix   = the Arcology namespace prefix, standard for all crdts.
 set ID   = keccak(set key)[..6], unique set indentifier.
-property = what the slot holds (see each format's table below)
+property = what the slot holds: the high nibble is the group, by how long its slots live
+           (1 persistent, 2 pending, 3 cached)
 hash     = keccak(element)[..16]   per-element slots
 index    = word number             logs; word 0 holds the byte length
 reserved = always 0; a key with a non-zero reserved byte isn't a Set key
@@ -59,12 +60,13 @@ reserved = always 0; a key with a non-zero reserved byte isn't a Set key
 16-byte hash, which can't be turned back into the element, so the value holds the full next
 element; the next key is computed from it.
 
-| # | Property | Key field | Value              |
-|---|----------|-----------|--------------------|
-| 0 | `Length` | zeros     | number of elements |
-| 1 | `Head`   | zeros     | first element      |
-| 2 | `Tail`   | zeros     | last element       |
-| 3 | `Node`   | hash      | element after x    |
+| #    | Property    | Key field | Value                                       |
+|------|-------------|-----------|---------------------------------------------|
+| 0x10 | `Committed` | zeros     | none; stands for all the committed elements |
+| 0x11 | `Length`    | zeros     | number of elements                          |
+| 0x12 | `Head`      | zeros     | first element                               |
+| 0x13 | `Tail`      | zeros     | last element                                |
+| 0x14 | `Node`      | hash      | element after x                             |
 
 Set `{1, 3, 4}`:
 
@@ -102,12 +104,13 @@ Appending `y` takes two writes: `Node[Tail] = y`, then `Tail = y`; on an empty s
 The elements sit in an array, one per slot, with a reverse lookup from element to position.
 Every commit rebuilds it without holes; the cache holds nothing else.
 
-| #  | Property   | Key field | Value                                     |
-|----|------------|-----------|-------------------------------------------|
-| 0  | `Length`   | zeros     | number of live elements                   |
-| 9  | `Index`    | index     | elements in order                         |
-| 10 | `Position` | hash      | position + 1 in `Index`                   |
-| 12 | `Indexed`  | zeros     | 1 once the set is expanded                |
+| #    | Property   | Key field | Value                                     |
+|------|------------|-----------|-------------------------------------------|
+| 0x11 | `Length`   | zeros     | number of live elements                   |
+| 0x30 | `Index`    | index     | elements in order                         |
+| 0x31 | `Position` | hash      | position + 1 in `Index`                   |
+| 0x32 | `Indexed`  | zeros     | 1 once the set is expanded                |
+| 0x33 | `Holes`    | zeros     | removed elements of the levels above; read through the pending changes, never stored |
 
 Set `{1, 3, 4}` right after `expand`:
 
@@ -160,30 +163,30 @@ The same set once a commit removes 3 and adds 5:
 
 ## Changes during a block
 
-A transaction's `insert` and `remove` don't touch the indexed format. `Indexer` records them
-as pending changes on top of it:
+A transaction's `insert` and `remove` don't touch the indexed format. `Set` records them
+as pending changes on top of it. A removed element stays where it is, in the index or in
+`DeltaAdded`, so the additions and the removals may share an element:
 
-| # | Property          | Key field | Value                                       |
-|---|-------------------|-----------|---------------------------------------------|
-| 4 | `Added`           | hash      | position + 1 in `DeltaAdded`                |
-| 5 | `Removed`         | hash      | 1 if x is pending removal                   |
-| 6 | `DeltaAdded`      | index     | added elements, zero when cancelled         |
-| 7 | `PendingRemovals` | index     | removed elements, by index position         |
-| 8 | `DeltaCancelled`  | index     | bitmap of cancelled additions, 256 per word |
+| #    | Property          | Key field | Value                              |
+|------|-------------------|-----------|------------------------------------|
+| 0x20 | `Added`           | hash      | position + 1 in `DeltaAdded`       |
+| 0x21 | `Removed`         | hash      | position + 1 in `PendingRemovals`  |
+| 0x22 | `DeltaAdded`      | index     | added elements, in call order      |
+| 0x23 | `PendingRemovals` | index     | removed elements, indexed or added |
 
-| Call                                 | Pending change                                                             |
-|--------------------------------------|----------------------------------------------------------------------------|
-| insert a new element                 | append to `DeltaAdded`; `Added[x]` = its position + 1                      |
-| remove a pending addition            | zero its `DeltaAdded` word, set its `DeltaCancelled` bit, clear `Added[x]` |
-| remove an element already in the set | add to `PendingRemovals` (by position); `Removed[x] = 1`                   |
-| re-insert a pending removal          | take it out of `PendingRemovals`; clear `Removed[x]`                       |
+| Call                        | Pending change                                                            |
+|-----------------------------|---------------------------------------------------------------------------|
+| insert a new element        | append to `DeltaAdded`; `Added[x]` = its position + 1                     |
+| remove a live element       | append to `PendingRemovals`; `Removed[x]` = its position + 1              |
+| re-insert a removed element | move the last removal into its `PendingRemovals` word; clear `Removed[x]` |
 
 Reads combine the indexed format with the pending changes:
 
-- **member(x):** pending added, or indexed without a pending removal.
-- **at(i):** the index less the pending removals, found by a binary search over their
-  positions, then the uncancelled pending additions.
-- **length:** `Length` + entries in `DeltaAdded` − cancelled entries − entries in `PendingRemovals`.
+- **member(x):** not pending removal, and pending added or indexed.
+- **at(i):** the index, then `DeltaAdded`; a slot whose element is pending removal reads as
+  not found.
+- **length:** `Length` + entries in `DeltaAdded`, the removed ones included.
+- **countLive:** length − `Holes` − entries in `PendingRemovals`.
 
 The pending changes accumulate across the jobs, sequences and generations of one block.
 
@@ -191,16 +194,22 @@ The pending changes accumulate across the jobs, sequences and generations of one
 
 Every store above the persistent store only merges: at each sequence and generation commit,
 `Applier::merge_delta_from` reads each accepted state's own changes over its base from the flags
-it changed, and `Applier::apply` writes them into the shared pending changes. The committed index
-stays as the block found it. Conflict detection guarantees that the states' changes are
-independent, so the merge is a plain union:
+it changed into one `SetDelta` per Set, and `Applier::apply` writes them into the shared pending
+changes as the calls that made them. The committed index stays as the block found it. Conflict
+detection guarantees that the states' changes are independent, so the merge is a plain union:
 
-1. The base's additions stay, less the cancelled ones; the new uncancelled additions follow in
-   (block, generation, sequence, job) order, each element once.
-2. The base's removals stay, less the restored ones; the new removals join, by index position.
+1. A set `Added` flag is an addition, a set `Removed` flag a removal, and a cleared one a
+   restore: it cancels an earlier state's removal of the element, else is kept as an addition.
+   An element a state both added and removed is left out.
+2. The additions are applied first, in (block, generation, sequence, job) order, each element
+   once: one pending removal is restored in its slot, any other is appended.
+3. The removals follow, each element once.
 
-So a later generation that re-inserts a committed element pending removal restores it at its
-original position.
+So a later level that re-inserts an element pending removal restores it in its slot.
+
+Through a level's concurrency layer, the layer reads the levels above as committed: `Length` is
+their span, `Index` their elements in slot order, `Position` 0 for one they removed, and `Holes`
+their removals.
 
 ## Applying at block end
 
@@ -218,7 +227,7 @@ Example, starting from `{1, 3, 4}`:
 
 ```text
  sequence A: remove 3, add 5
- sequence B: add 6, add 7, remove 7      (7 is cancelled within B)
+ sequence B: add 6, add 7, remove 7      (7 is added and removed within B: left out)
 
  pending:  added [5, 6]   removed [3]
 

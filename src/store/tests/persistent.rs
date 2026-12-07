@@ -2,7 +2,10 @@ use crate::store;
 use std::collections::HashMap;
 
 use super::*;
-use crate::execution::set::{Indexer, KeyCodec, Property};
+use crate::execution::set::{
+    KeyCodec, Property, Set,
+    property::{Cached, Persistent},
+};
 use alloy_evm::revm::state::{Account, AccountInfo, EvmStorageSlot};
 use quick_cache::UnitWeighter;
 use std::sync::Arc;
@@ -50,7 +53,7 @@ fn store() -> StateDb {
     account.storage.insert(KeyCodec::head(SET), slot(10));
     account.storage.insert(KeyCodec::tail(SET), slot(20));
     account.storage.insert(
-        KeyCodec::element(Property::Node, SET, U256::from(10)),
+        KeyCodec::element(Property::Persistent(Persistent::Node), SET, U256::from(10)),
         slot(20),
     );
     StateDb::new(EvmState::from_iter([(OWNER, account)]))
@@ -65,8 +68,8 @@ fn batch(cache: &PersistentStore, insert: bool, element: u64) -> EvmState {
     );
     let element = U256::from(element);
     match insert {
-        true => Indexer::insert(&mut block_db, OWNER, SET, element),
-        false => Indexer::remove(&mut block_db, OWNER, SET, element),
+        true => Set::insert(&mut block_db, OWNER, SET, element),
+        false => Set::remove(&mut block_db, OWNER, SET, element),
     }
     .unwrap();
     block_db.into_inner()
@@ -101,8 +104,10 @@ fn the_cache_commits_deltas_into_its_index_without_holes() {
     let read = |committer: &PhysicalStoreCacheCommitter, key: U256| {
         committer.reader().unwrap().storage_ref(OWNER, key).unwrap()
     };
-    let index = KeyCodec::delta(Property::Index, SET);
-    let position = |element: u64| KeyCodec::element(Property::Position, SET, U256::from(element));
+    let index = KeyCodec::delta(Property::Cached(Cached::Index), SET);
+    let position = |element: u64| {
+        KeyCodec::element(Property::Cached(Cached::Position), SET, U256::from(element))
+    };
 
     // Batch 1 removes 10.
     let first = batch(&committer.reader().unwrap(), false, 10);
@@ -122,7 +127,10 @@ fn the_cache_commits_deltas_into_its_index_without_holes() {
             .all(|(property, _)| {
                 matches!(
                     property,
-                    Property::Length | Property::Index | Property::Position | Property::Indexed
+                    Property::Persistent(Persistent::Length)
+                        | Property::Cached(Cached::Index)
+                        | Property::Cached(Cached::Position)
+                        | Property::Cached(Cached::Indexed)
                 )
             })
     );
@@ -196,7 +204,7 @@ fn a_scalar_delta_reads_as_zero_and_is_never_loaded() {
     use crate::execution::scalar;
     use crate::namespace::Namespace;
 
-    let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::U256, U256::from(9)));
+    let slots = scalar::Scalar::new(scalar::KeyCodec::derive_key(Namespace::U256, U256::from(9)));
     // A store that still holds a delta, as one written before deltas stopped reaching it.
     let mut account = Account::from(AccountInfo {
         balance: U256::from(1),

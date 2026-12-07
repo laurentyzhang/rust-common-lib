@@ -16,6 +16,7 @@ interface ISet {
     function remove(bytes32 set, uint256 element) external returns (bool);
     function contains(bytes32 set, uint256 element) external view returns (bool);
     function length(bytes32 set) external view returns (uint256);
+    function countLive(bytes32 set) external view returns (uint256);
     function at(bytes32 set, uint256 index) external view returns (bool, uint256);
 }
 
@@ -91,11 +92,13 @@ contract Set {
         return API.remove(KEY, element);
     }
 
-    /// Removes and returns the last element.
-    function pop() public returns (uint256 element) {
+    /// Removes and returns the last live element; the slots of removed ones are skipped.
+    function popLive() public returns (uint256 element) {
         bool found;
-        (found, element) = API.at(KEY, API.length(KEY) - 1);
-        require(found && API.remove(KEY, element));
+        for (uint256 i = API.length(KEY); !found; i--) {
+            (found, element) = API.at(KEY, i - 1);
+        }
+        require(API.remove(KEY, element));
     }
 
     /// Whether `element` is in the set.
@@ -103,9 +106,9 @@ contract Set {
         return API.contains(KEY, element);
     }
 
-    /// The number of elements.
+    /// The number of live elements.
     function length() public view returns (uint256) {
-        return API.length(KEY);
+        return API.countLive(KEY);
     }
 
     /// The element at `index` in insertion order, and whether there is one.

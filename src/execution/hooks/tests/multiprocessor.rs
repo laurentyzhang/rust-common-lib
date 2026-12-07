@@ -64,7 +64,7 @@ fn word(value: u64) -> Bytes {
 }
 
 /// The key of ORIGIN's U256 `handle`, bounded by 100, and its slots.
-fn counter(handle: u8) -> (B256, scalar::Indexer) {
+fn counter(handle: u8) -> (B256, scalar::Scalar) {
     let key = scalar::KeyCodec::encode(
         Namespace::U256,
         scalar::Flag::User,
@@ -73,7 +73,7 @@ fn counter(handle: u8) -> (B256, scalar::Indexer) {
     );
     (
         key.into(),
-        scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::U256, key)),
+        scalar::Scalar::new(scalar::KeyCodec::derive_key(Namespace::U256, key)),
     )
 }
 

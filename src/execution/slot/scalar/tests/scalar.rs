@@ -1,4 +1,4 @@
-use super::{Applier, Delta, Indexer, Property};
+use super::{Applier, Delta, Property, Scalar};
 use super::{Flag, KeyCodec};
 use crate::crdt::{self, state::DeltaOp};
 use crate::execution::ApplyDelta;
@@ -18,7 +18,7 @@ fn u256_values_and_full_width_deltas_round_trip() {
         Property::Value as u8,
         Address::ZERO,
     );
-    let slots = Indexer::new(key);
+    let slots = Scalar::new(key);
     let mut storage = StateDb::default();
     let mut recorder = Recorder::new(0);
     for (value, delta) in [
@@ -50,7 +50,7 @@ fn i256_values_use_twos_complement_and_unsigned_delta_magnitudes() {
         Property::Value as u8,
         Address::ZERO,
     );
-    let slots = Indexer::new(key);
+    let slots = Scalar::new(key);
     let mut storage = StateDb::default();
     let mut recorder = Recorder::new(0);
     for (value, delta) in [
@@ -85,7 +85,7 @@ fn typed_loads_accept_full_width_values_and_magnitudes() {
         Property::Value as u8,
         Address::ZERO,
     );
-    let slots = Indexer::new(key);
+    let slots = Scalar::new(key);
     let mut storage = StateDb::default();
     let mut recorder = Recorder::new(0);
     slots
@@ -135,7 +135,7 @@ fn split_deltas_round_trip_and_clear_the_opposite_slot() {
         Property::Value as u8,
         Address::ZERO,
     );
-    let slots = Indexer::new(key);
+    let slots = Scalar::new(key);
     let mut storage = StateDb::default();
     let mut recorder = Recorder::new(0);
     for (value, delta, expected) in [
@@ -192,7 +192,7 @@ fn load_combines_magnitudes_without_changing_storage() {
         Property::Value as u8,
         Address::ZERO,
     );
-    let slots = Indexer::new(key);
+    let slots = Scalar::new(key);
     let mut storage = StateDb::default();
     let mut recorder = Recorder::new(0);
     let state = crdt::Scalar::<U256> {
@@ -246,7 +246,7 @@ fn invalid_pending_arithmetic_does_not_write_any_slots() {
             ..Default::default()
         };
         assert!(
-            Indexer::new(key)
+            Scalar::new(key)
                 .store(&mut storage, Address::ZERO, &state, &mut recorder)
                 .is_err()
         );
@@ -258,7 +258,7 @@ fn invalid_pending_arithmetic_does_not_write_any_slots() {
 #[test]
 fn scalar_store_records_writes_without_internal_reads() {
     let owner = Address::repeat_byte(0x11);
-    let slots = Indexer::new(KeyCodec::encode(
+    let slots = Scalar::new(KeyCodec::encode(
         Namespace::U256,
         Flag::User,
         Property::Value as u8,
@@ -303,7 +303,7 @@ fn scalar_store_records_writes_without_internal_reads() {
 #[test]
 fn merged_deltas_apply_like_the_states_in_turn() {
     let owner = Address::ZERO;
-    let slots = Indexer::new(KeyCodec::encode(
+    let slots = Scalar::new(KeyCodec::encode(
         Namespace::U256,
         Flag::User,
         Property::Value as u8,

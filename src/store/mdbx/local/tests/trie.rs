@@ -1,7 +1,7 @@
 use super::*;
 use crate::crdt::{self, state::DeltaOp};
 use crate::execution::evm::state::{StateDb, StateOverlay};
-use crate::execution::set::{self, KeyCodec, Property};
+use crate::execution::set::{self, KeyCodec, Property, property::Persistent};
 use crate::execution::{Recorder, scalar};
 use crate::namespace::Namespace;
 use crate::store::committer::PersistentStoreCommitter;
@@ -80,9 +80,15 @@ fn proofs_of_native_and_crdt_slots_verify_against_the_root() {
             Default::default(),
         )
     };
-    let u256 = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::U256, U256::from(9)));
-    let i256 = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::I256, U256::from(9)));
-    let node = |element: u64| KeyCodec::element(Property::Node, SET, U256::from(element));
+    let u256 = scalar::Scalar::new(scalar::KeyCodec::derive_key(Namespace::U256, U256::from(9)));
+    let i256 = scalar::Scalar::new(scalar::KeyCodec::derive_key(Namespace::I256, U256::from(9)));
+    let node = |element: u64| {
+        KeyCodec::element(
+            Property::Persistent(Persistent::Node),
+            SET,
+            U256::from(element),
+        )
+    };
 
     // Batch 1, native: an account with a balance and nonce, and a contract with code and two slots.
     let mut eoa = Account::from(AccountInfo {
@@ -110,7 +116,7 @@ fn proofs_of_native_and_crdt_slots_verify_against_the_root() {
     // I256 scalar.
     let crdt_init = run(&committer.reader().unwrap(), &|db| {
         for element in [10, 20, 30] {
-            set::Indexer::insert(db, owner, SET, U256::from(element)).unwrap();
+            set::Set::insert(db, owner, SET, U256::from(element)).unwrap();
         }
         let bounds = crdt::Scalar::<U256> {
             min: U256::from(10),
@@ -144,8 +150,8 @@ fn proofs_of_native_and_crdt_slots_verify_against_the_root() {
     native.insert(owner, updated);
     commit(&mut committer, 3, native);
     let crdt_update = run(&committer.reader().unwrap(), &|db| {
-        set::Indexer::remove(db, owner, SET, U256::from(20)).unwrap();
-        set::Indexer::insert(db, owner, SET, U256::from(40)).unwrap();
+        set::Set::remove(db, owner, SET, U256::from(20)).unwrap();
+        set::Set::insert(db, owner, SET, U256::from(40)).unwrap();
         let (mut state, _) = u256.load::<U256, _>(db, owner).unwrap();
         state.delta = Some(DeltaOp::Add(U256::from(5)));
         u256.store(db, owner, &state, &mut Recorder::new(0))
@@ -552,7 +558,7 @@ fn concurrent_adds_to_a_zero_based_scalar_land_within_the_bounds() {
         2,
         Address::with_last_byte(7),
     );
-    let slots = scalar::Indexer::new(scalar::KeyCodec::derive_key(Namespace::U256, key));
+    let slots = scalar::Scalar::new(scalar::KeyCodec::derive_key(Namespace::U256, key));
     let fields = [
         slots.min,
         slots.max,

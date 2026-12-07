@@ -1,17 +1,18 @@
 #![doc = include_str!("README.md")]
 
 mod converter;
-mod indexer;
+pub mod delta;
 mod key_codec;
 mod merger;
-mod pending;
+pub mod property;
+mod set;
 
 #[cfg(test)]
 #[path = "tests/set.rs"]
 mod tests;
 
 pub use converter::Converter;
-pub use indexer::Indexer;
-pub use key_codec::{KeyCodec, Property};
-pub use merger::{Applier, Delta};
-pub use pending::Pending;
+pub use key_codec::KeyCodec;
+pub use merger::Applier;
+pub use property::Property;
+pub use set::Set;

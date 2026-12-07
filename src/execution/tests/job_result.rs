@@ -169,7 +169,7 @@ fn scalar_value_records_carry_the_combined_scalar_and_ordinary_slots_are_strippe
 
     let original = [0, 100, 42, 0, 0];
     let current = [0, 100, 42, 5, 0];
-    let slots = scalar::Indexer::new(scalar::KeyCodec::encode(
+    let slots = scalar::Scalar::new(scalar::KeyCodec::encode(
         Namespace::U256,
         scalar::Flag::User,
         scalar::Property::Value as u8,

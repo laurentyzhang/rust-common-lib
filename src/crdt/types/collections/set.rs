@@ -1,9 +1,11 @@
 //! Commutative set CRDT.
 
 use super::SetDelta;
-use crate::collections::delta_set::DeltaSet;
+use crate::collections::delta_set::DeltaMap;
 use crate::crdt;
 use crate::crdt::crdt::Crdt;
+use crate::execution::set::KeyCodec;
+use alloy_primitives::{U256, ruint::UintTryFrom};
 use std::cmp::Ordering;
 use std::hash::Hash;
 
@@ -12,7 +14,7 @@ pub struct Set<T>
 where
     T: Eq + Hash,
 {
-    pub(crate) entries: DeltaSet<T>,
+    pub(crate) entries: DeltaMap<T>,
     pub(crate) delta: Option<SetDelta<T>>,
 }
 
@@ -22,7 +24,7 @@ where
 {
     fn default() -> Self {
         Self {
-            entries: DeltaSet::new(16),
+            entries: DeltaMap::new(16),
             delta: None,
         }
     }
@@ -67,14 +69,19 @@ where
         }
     }
 
-    /// Returns whether `element` is a member of the committed-plus-pending view.
+    /// Returns whether `element` is a member of the committed-plus-pending view; additions are
+    /// found by the element's ID.
     pub fn contains(&self, element: &T) -> bool
     where
-        T: Ord,
+        T: Ord + Clone,
+        U256: UintTryFrom<T>,
     {
         match &self.delta {
             Some(delta) => {
-                delta.added.get(element).is_some()
+                delta
+                    .added
+                    .get(&KeyCodec::id(U256::from(element.clone())))
+                    .is_some()
                     || (self.entries.get(element).is_some() && !delta.removed.contains(element))
             }
             None => self.entries.get(element).is_some(),
@@ -93,13 +100,14 @@ where
     }
 }
 
-impl<T> Crdt<DeltaSet<T>, SetDelta<T>> for Set<T>
+impl<T> Crdt<DeltaMap<T>, SetDelta<T>> for Set<T>
 where
     T: Clone + std::fmt::Debug + Eq + Hash + Ord,
+    U256: UintTryFrom<T>,
 {
     type Error = crdt::Error;
 
-    fn value(&self) -> Option<&DeltaSet<T>> {
+    fn value(&self) -> Option<&DeltaMap<T>> {
         Some(&self.entries)
     }
 
@@ -111,6 +119,7 @@ where
     /// returning whether anything changed. A call that changes nothing does not create a delta.
     /// Adding a committed entry only cancels its pending removal; only new entries are staged for addition.
     /// Removing a pending addition leaves a hole; only committed entries are staged for removal.
+    /// Additions are keyed by their element's ID.
     fn add_delta(&mut self, delta: &SetDelta<T>) -> Result<bool, crdt::Error> {
         let had_delta = self.delta.is_some();
         let pending = self.delta.get_or_insert_default();
@@ -119,11 +128,17 @@ where
             changed |= if self.entries.get(element).is_some() {
                 pending.removed.remove(element)
             } else {
-                pending.added.insert(element.clone()).is_some()
+                pending
+                    .added
+                    .insert(KeyCodec::id(U256::from(element.clone())), element.clone())
+                    .is_some()
             };
         }
         for element in &delta.removed {
-            changed |= pending.added.remove(element).is_some()
+            changed |= pending
+                .added
+                .remove(&KeyCodec::id(U256::from(element.clone())))
+                .is_some()
                 || (self.entries.get(element).is_some() && pending.removed.insert(element.clone()));
         }
         if !changed && !had_delta {
@@ -145,7 +160,7 @@ where
         self
     }
 
-    fn bounds(&self) -> Option<(&DeltaSet<T>, &DeltaSet<T>)> {
+    fn bounds(&self) -> Option<(&DeltaMap<T>, &DeltaMap<T>)> {
         None
     }
 
