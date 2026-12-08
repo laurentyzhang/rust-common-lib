@@ -13,6 +13,7 @@ use super::{
 };
 use crate::execution::slot::CrdtSlot;
 use crate::execution::workload::ID;
+use crate::store::Foldable;
 
 /// Buffers accepted states and merges them into its target on `commit`.
 #[derive(Debug)]
@@ -122,7 +123,7 @@ pub(crate) fn apply_crdt<DB: DatabaseRef + Sync, Store: OverlayWrite>(
         let stores = crdt
             .drain()
             .into_par_iter()
-            .map(|(owner, sets, scalars)| {
+            .map(|(owner, (sets, scalars))| {
                 let mut store = StateDb::with_fallback(
                     StateOverlay::new(EvmState::default(), StateOverlay::copy_balance_nonce),
                     Some(&base),

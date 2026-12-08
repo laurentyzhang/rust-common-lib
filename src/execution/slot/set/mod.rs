@@ -13,6 +13,6 @@ mod tests;
 
 pub use converter::Converter;
 pub use key_codec::KeyCodec;
-pub use merger::Applier;
+pub use merger::{Applier, Delta};
 pub use property::Property;
 pub use set::Set;

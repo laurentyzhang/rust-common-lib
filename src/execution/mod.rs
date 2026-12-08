@@ -21,6 +21,6 @@ pub use hooks::{
 pub use op::backend;
 pub use op::{ArcologyBlockExecutorFactory, ArcologyEvm, ArcologyEvmFactory, ArcologyTx};
 pub use runner::SyncBlockRunner;
-pub use slot::{ApplyDelta, Codec, CrdtSlot, FormatConverter, scalar, set};
+pub use slot::{Codec, CrdtSlot, DeltaMerger, FormatConverter, scalar, set};
 pub use tracking::{Recorder, RecorderOutput, recorder};
 pub use workload::{Block, HaltReason, JobResult, ParaBlockConfig, ReceiptStatus};

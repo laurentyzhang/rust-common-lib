@@ -11,6 +11,14 @@ pub enum Error {
     Codec(String),
 }
 
+/// Builds errors from the failures of the stores underneath.
+impl Error {
+    /// Reports a store failure as a database error.
+    pub fn database<E: std::fmt::Debug>(error: E) -> Self {
+        Self::Database(format!("{error:?}"))
+    }
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

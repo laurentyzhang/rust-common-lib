@@ -122,14 +122,14 @@ where
     fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, store::Error> {
         self.fallback
             .basic_ref(address)
-            .map_err(|error| store::Error::Database(format!("{error:?}")))
+            .map_err(store::Error::database)
     }
 
     /// Reads the code.
     fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, store::Error> {
         self.fallback
             .code_by_hash_ref(code_hash)
-            .map_err(|error| store::Error::Database(format!("{error:?}")))
+            .map_err(store::Error::database)
     }
 
     /// Reads the slot through the entry `V` maps it to, loaded on its first read; a slot `V` maps
@@ -138,7 +138,7 @@ where
         let read = |key| {
             self.fallback
                 .storage_ref(address, key)
-                .map_err(|error| store::Error::Database(format!("{error:?}")))
+                .map_err(store::Error::database)
         };
         let Some(key) = V::key(address, index) else {
             return read(index);
@@ -151,6 +151,6 @@ where
     fn block_hash_ref(&self, number: u64) -> Result<B256, store::Error> {
         self.fallback
             .block_hash_ref(number)
-            .map_err(|error| store::Error::Database(format!("{error:?}")))
+            .map_err(store::Error::database)
     }
 }

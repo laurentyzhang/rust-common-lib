@@ -1,4 +1,5 @@
 use super::*;
+use crate::execution::CrdtSlot;
 use crate::store::persistent::{ByWeight, PersistentStore};
 use crate::store::traits::Committer;
 use alloy_evm::revm::{
@@ -78,7 +79,7 @@ fn mdbx_state_replaces_and_deletes_slots() {
     let directory = tempfile::tempdir().unwrap();
     let mdbx = Arc::new(LocalMdbxStore::open_for_test(directory.path()).unwrap());
     let owner = Address::repeat_byte(0x22);
-    let mut committer = LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64);
+    let mut committer = LocalMdbxCommitter::<CrdtSlot>::new(mdbx.clone(), 1 << 20, 64);
     let mut batch = 0;
     let mut write = |key: u64, value: u64| {
         let mut account = Account::from(AccountInfo::default());
@@ -153,8 +154,14 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::<CrdtSlot>::new(
+        store,
+    )));
+    committer.register(Box::new(LocalMdbxCommitter::<CrdtSlot>::new(
+        mdbx.clone(),
+        1 << 20,
+        64,
+    )));
     let run = |cache: &PersistentStore, insert: bool, element: u64| {
         let mut block_db = StateDb::with_fallback(
             StateOverlay::new(EvmState::default(), StateOverlay::add_balance_nonce_deltas),
@@ -214,7 +221,7 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
         Default::default(),
         Some(mdbx.clone()),
     ));
-    let mut cold = PhysicalStoreCacheCommitter::new(cold_store);
+    let mut cold = PhysicalStoreCacheCommitter::<CrdtSlot>::new(cold_store);
     let fourth = run(&committer.reader().unwrap(), true, 40);
     let fifth = run(&committer.reader().unwrap(), true, 50);
     for (batch, changes) in [(4, &fourth), (5, &fifth)] {
@@ -270,8 +277,14 @@ fn an_account_created_over_a_funded_address_loads_its_slots_from_mdbx() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::<CrdtSlot>::new(
+        store,
+    )));
+    committer.register(Box::new(LocalMdbxCommitter::<CrdtSlot>::new(
+        mdbx.clone(),
+        1 << 20,
+        64,
+    )));
     assert!(
         committer
             .reader()
@@ -339,8 +352,14 @@ fn committers_fold_scalar_deltas_and_keep_bounds() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::<CrdtSlot>::new(
+        store,
+    )));
+    committer.register(Box::new(LocalMdbxCommitter::<CrdtSlot>::new(
+        mdbx.clone(),
+        1 << 20,
+        64,
+    )));
     let run = |cache: &PersistentStore, f: &dyn Fn(&mut StateDb<&PersistentStore>)| {
         let mut db = StateDb::with_fallback(
             StateOverlay::new(EvmState::default(), StateOverlay::add_balance_nonce_deltas),
@@ -411,8 +430,14 @@ fn committed_state_root_matches_the_reference_root() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::<CrdtSlot>::new(
+        store,
+    )));
+    committer.register(Box::new(LocalMdbxCommitter::<CrdtSlot>::new(
+        mdbx.clone(),
+        1 << 20,
+        64,
+    )));
     let (a, b, c) = (
         Address::repeat_byte(0x61),
         Address::repeat_byte(0x62),
@@ -531,10 +556,10 @@ fn buffered_snapshots_and_discarded_blocks_leave_the_root_unchanged() {
         ])
     };
     // Each run commits block 1, then block 2 after the buffer calls `before` makes.
-    let run = |before: &dyn Fn(&mut LocalMdbxCommitter)| {
+    let run = |before: &dyn Fn(&mut LocalMdbxCommitter<CrdtSlot>)| {
         let directory = tempfile::tempdir().unwrap();
         let mdbx = Arc::new(LocalMdbxStore::open_for_test(directory.path()).unwrap());
-        let mut committer = LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64);
+        let mut committer = LocalMdbxCommitter::<CrdtSlot>::new(mdbx.clone(), 1 << 20, 64);
         committer.buffer(1, base());
         committer.stage(vec![1]).unwrap();
         committer.commit().unwrap();

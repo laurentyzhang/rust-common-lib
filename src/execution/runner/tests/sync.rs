@@ -1,5 +1,5 @@
 use super::*;
-use crate::execution::{ArcologyBlockExecutorFactory, ArcologyTx, CallRouter, StateDb};
+use crate::execution::{ArcologyBlockExecutorFactory, ArcologyTx, CallRouter, CrdtSlot, StateDb};
 use crate::store::committer::PersistentStoreCommitter;
 use crate::store::persistent::{ByWeight, PersistentStore, PhysicalStoreCacheCommitter};
 use crate::store::{LocalMdbxCommitter, LocalMdbxStore};
@@ -92,8 +92,14 @@ fn a_runner_commits_blocks_to_mdbx_and_the_cache_with_their_state_root() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::<CrdtSlot>::new(
+        store,
+    )));
+    committer.register(Box::new(LocalMdbxCommitter::<CrdtSlot>::new(
+        mdbx.clone(),
+        1 << 20,
+        64,
+    )));
     let mut runner = SyncBlockRunner {
         factory: ArcologyBlockExecutorFactory::new(
             OpAlloyReceiptBuilder::default(),
@@ -239,8 +245,14 @@ fn a_runner_starts_from_a_genesis_file() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::<CrdtSlot>::new(
+        store,
+    )));
+    committer.register(Box::new(LocalMdbxCommitter::<CrdtSlot>::new(
+        mdbx.clone(),
+        1 << 20,
+        64,
+    )));
     let mut runner = SyncBlockRunner {
         factory: ArcologyBlockExecutorFactory::new(
             OpAlloyReceiptBuilder::default(),
@@ -354,8 +366,14 @@ fn concurrent_payments_to_a_new_address_both_land() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::<CrdtSlot>::new(
+        store,
+    )));
+    committer.register(Box::new(LocalMdbxCommitter::<CrdtSlot>::new(
+        mdbx.clone(),
+        1 << 20,
+        64,
+    )));
     let mut runner = SyncBlockRunner {
         factory: ArcologyBlockExecutorFactory::new(
             OpAlloyReceiptBuilder::default(),
@@ -456,8 +474,14 @@ fn parallel_calls_share_their_join_work() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::<CrdtSlot>::new(
+        store,
+    )));
+    committer.register(Box::new(LocalMdbxCommitter::<CrdtSlot>::new(
+        mdbx.clone(),
+        1 << 20,
+        64,
+    )));
     let mut runner = SyncBlockRunner {
         factory: ArcologyBlockExecutorFactory::new(
             OpAlloyReceiptBuilder::default(),

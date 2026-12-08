@@ -16,7 +16,9 @@ use crate::store::SlotStore;
 ///   the slots, and what the scalar holds.
 /// - [`Kind`](super::Kind): the namespaces a scalar can be in.
 /// - [`Applier`](super::Applier) and [`Delta`](super::Delta): merge accepted states' PosDelta and
-///   NegDelta changes for the committer, and fold them into the Value at the persistent store.
+///   NegDelta changes, for the committer.
+/// - [`Converter`](super::Converter): folds the PosDelta and NegDelta into the Value at the
+///   persistent store, which keeps only Min, Max and Value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scalar {
     pub min: U256,

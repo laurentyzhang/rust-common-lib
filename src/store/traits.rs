@@ -1,7 +1,12 @@
-use alloy_primitives::{Address, B256, U256};
+use crate::common::codec;
+use std::fmt::Debug;
 use std::sync::Arc;
 
+use alloy_evm::revm::state::{EvmState, EvmStorage};
+use alloy_primitives::{Address, B256, U256};
+
 use super::persistent::PersistentStore;
+use crate::execution::workload::ID;
 
 pub use super::error::Error;
 
@@ -50,4 +55,41 @@ pub trait Committer<K, V> {
     fn reader(&self) -> Option<Arc<PersistentStore>> {
         None
     }
+}
+
+/// Changes a committer folds into its store's committed values before writing them, converted into
+/// the store's format; it writes every other change as is.
+pub trait Foldable: Default {
+    /// One owner's collected changes.
+    type Delta;
+
+    /// Whether slot `key` is one this folds.
+    fn folds(key: U256) -> bool;
+
+    /// Moves the slots this folds out of `incoming` into the collected changes, tagged with `id`;
+    /// returns `incoming` with only the other slots left.
+    fn merge_delta_from(&mut self, id: ID, incoming: EvmState) -> Result<EvmState, codec::Error>;
+
+    /// Takes the collected changes, grouped by owner, and clears them.
+    fn drain(&mut self) -> Vec<(Address, Self::Delta)>;
+
+    /// Folds one owner's changes into its committed values in `store` and returns the changed
+    /// slots in the compact format.
+    fn compact<S: SlotStore>(
+        store: &mut S,
+        owner: Address,
+        delta: Self::Delta,
+    ) -> Result<EvmStorage, Error>
+    where
+        S::Error: Debug;
+
+    /// Folds one owner's changes into its committed values in `store` and returns the changed
+    /// slots in the indexed format.
+    fn reindex<S: SlotStore>(
+        store: &mut S,
+        owner: Address,
+        delta: Self::Delta,
+    ) -> Result<EvmStorage, Error>
+    where
+        S::Error: Debug;
 }

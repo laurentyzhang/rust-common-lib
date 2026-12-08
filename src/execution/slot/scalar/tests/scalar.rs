@@ -1,7 +1,7 @@
 use super::{Applier, Delta, Property, Scalar};
 use super::{Flag, KeyCodec};
 use crate::crdt::{self, state::DeltaOp};
-use crate::execution::ApplyDelta;
+use crate::execution::DeltaMerger;
 use crate::execution::workload::ID;
 use crate::execution::{Recorder, StateDb, key::Key};
 use crate::namespace::Namespace;
@@ -331,17 +331,17 @@ fn merged_deltas_apply_like_the_states_in_turn() {
     let mut in_turn = StateDb::default();
     for state in [&a, &b] {
         let mut delta = Delta::default();
-        Applier::merge_delta_from(&mut delta, ID::default(), state).unwrap();
-        Applier::apply(&mut in_turn, owner, delta).unwrap();
+        Applier::merge_from(&mut delta, ID::default(), state).unwrap();
+        Applier::merge_into(&mut in_turn, owner, delta).unwrap();
     }
 
     // Merged without a store, then applied once: deltas add up, the changed bound is taken.
     let mut delta = Delta::default();
     for state in [&a, &b] {
-        Applier::merge_delta_from(&mut delta, ID::default(), state).unwrap();
+        Applier::merge_from(&mut delta, ID::default(), state).unwrap();
     }
     let mut once = StateDb::default();
-    Applier::apply(&mut once, owner, delta).unwrap();
+    Applier::merge_into(&mut once, owner, delta).unwrap();
     for (key, expected) in [(slots.pos_delta, 7), (slots.neg_delta, 5), (slots.max, 9)] {
         assert_eq!(once.read(owner, key).unwrap(), U256::from(expected));
         assert_eq!(

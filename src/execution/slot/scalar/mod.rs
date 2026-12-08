@@ -1,3 +1,4 @@
+mod converter;
 mod key_codec;
 mod kind;
 mod merger;
@@ -8,6 +9,7 @@ mod scalar;
 #[path = "tests/scalar.rs"]
 mod tests;
 
+pub use converter::Converter;
 pub use key_codec::{Flag, KeyCodec};
 pub use kind::Kind;
 pub use merger::{Applier, Delta};

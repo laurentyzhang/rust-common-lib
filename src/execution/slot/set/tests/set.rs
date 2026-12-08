@@ -1,10 +1,10 @@
 use super::property::{self, Cached, Persistent};
-use super::{Applier, Converter, KeyCodec, Property, Set};
+use super::{Applier, Converter, Delta, KeyCodec, Property, Set};
 use crate::crdt::collections::SetDelta;
 use crate::crdt::state::CrdtDelta;
 use crate::execution::evm::state::StateOverlay;
 use crate::execution::{
-    ApiAddress, ApplyDelta, CallInput, CallOutput, CallRouter, CallScheme, EvmStateCommitter,
+    ApiAddress, CallInput, CallOutput, CallRouter, CallScheme, DeltaMerger, EvmStateCommitter,
     FormatConverter, ISet, Recorder, SetHandler, StateDb,
 };
 use crate::orchestrator::scheduler::ID;
@@ -96,7 +96,11 @@ fn commit(journal: &mut Journal<EmptyDB>, set: B256, elements: &[u64]) {
                 U256::from(pair[1]),
             );
         }
-        Converter::expand(internals, OWNER, KeyCodec::length(id)).unwrap();
+        let expanded =
+            Converter::expand(KeyCodec::length(id), |key| internals.read(OWNER, key)).unwrap();
+        for (key, slot) in expanded {
+            internals.write(OWNER, key, slot.present_value).unwrap();
+        }
     });
 }
 
@@ -419,7 +423,11 @@ fn reload(state: &EvmState) -> Journal<EmptyDB> {
             .map(|(set, ..)| set)
             .collect();
         for set in sets {
-            Converter::expand(internals, OWNER, KeyCodec::length(set)).unwrap();
+            let expanded =
+                Converter::expand(KeyCodec::length(set), |key| internals.read(OWNER, key)).unwrap();
+            for (key, slot) in expanded {
+                internals.write(OWNER, key, slot.present_value).unwrap();
+            }
         }
     });
     // The slots are the base's, as a load through the fallback would read them.
@@ -440,8 +448,8 @@ fn reload(state: &EvmState) -> Journal<EmptyDB> {
 /// Returns `merged` as the store keeps it at block end: OWNER's pending deltas applied to its
 /// committed Sets, kept as the list alone.
 fn compact(merged: EvmState) -> EvmState {
-    let mut delta = Vec::new();
-    Applier::merge_delta_from(&mut delta, ID::default(), &merged[&OWNER].storage).unwrap();
+    let mut delta = Delta::default();
+    Applier::merge_from(&mut delta, ID::default(), &merged[&OWNER].storage).unwrap();
     let list = Converter::compact(&mut StateDb::new(merged.clone()), OWNER, delta).unwrap();
     let mut persisted = merged;
     let storage = &mut persisted.get_mut(&OWNER).unwrap().storage;
@@ -609,18 +617,18 @@ fn merged_deltas_apply_like_the_sequences_in_turn() {
     // Applied one sequence at a time.
     let mut in_turn = StateDb::new(base.clone());
     for (id, state) in states {
-        let mut delta = Vec::new();
-        Applier::merge_delta_from(&mut delta, id, &state[&OWNER].storage).unwrap();
-        Applier::apply(&mut in_turn, OWNER, delta).unwrap();
+        let mut delta = Delta::default();
+        Applier::merge_from(&mut delta, id, &state[&OWNER].storage).unwrap();
+        Applier::merge_into(&mut in_turn, OWNER, delta).unwrap();
     }
 
     // Merged without a store, then applied once.
-    let mut delta = Vec::new();
+    let mut delta = Delta::default();
     for (id, state) in states {
-        Applier::merge_delta_from(&mut delta, id, &state[&OWNER].storage).unwrap();
+        Applier::merge_from(&mut delta, id, &state[&OWNER].storage).unwrap();
     }
     let mut once = StateDb::new(base);
-    Applier::apply(&mut once, OWNER, delta).unwrap();
+    Applier::merge_into(&mut once, OWNER, delta).unwrap();
 
     // The removals log's word order follows the hash order, so the Sets are compared, not the raw
     // slots: the same slots, holes included, and the same live count.
@@ -642,17 +650,22 @@ fn a_restore_cancels_an_earlier_states_removal() {
     let mut second = reload(&first.inner.state);
     assert!(stage(&mut second, set, 2, true));
 
-    let mut delta = Vec::new();
+    let mut delta = Delta::default();
     for (block, state) in [(1, &first.inner.state), (2, &second.inner.state)] {
         let id = ID {
             block,
             ..Default::default()
         };
-        Applier::merge_delta_from(&mut delta, id, &state[&OWNER].storage).unwrap();
+        Applier::merge_from(&mut delta, id, &state[&OWNER].storage).unwrap();
     }
-    assert!(delta.iter().all(|(_, pending)| pending.removed.is_empty()));
+    assert!(
+        delta
+            .sets
+            .iter()
+            .all(|(_, pending)| pending.removed.is_empty())
+    );
     let mut db = StateDb::new(base);
-    Applier::apply(&mut db, OWNER, delta).unwrap();
+    Applier::merge_into(&mut db, OWNER, delta).unwrap();
     assert_eq!(elements(&mut reload(db.inner()), set), vec![1, 2, 3]);
 }
 
@@ -666,8 +679,8 @@ fn the_same_addition_from_two_states_is_indexed_once() {
     assert!(stage(&mut b, set, 4, true));
 
     // Both states add 4; it is kept once and takes one slot.
-    let mut delta = Vec::new();
-    Applier::merge_delta_from(
+    let mut delta = Delta::default();
+    Applier::merge_from(
         &mut delta,
         ID {
             sequence: 2,
@@ -676,7 +689,7 @@ fn the_same_addition_from_two_states_is_indexed_once() {
         &b.inner.state[&OWNER].storage,
     )
     .unwrap();
-    Applier::merge_delta_from(
+    Applier::merge_from(
         &mut delta,
         ID {
             sequence: 1,
@@ -686,7 +699,7 @@ fn the_same_addition_from_two_states_is_indexed_once() {
     )
     .unwrap();
     let mut db = StateDb::new(base);
-    Applier::apply(&mut db, OWNER, delta).unwrap();
+    Applier::merge_into(&mut db, OWNER, delta).unwrap();
     let mut next = reload(db.inner());
     assert_eq!(elements(&mut next, set), vec![1, 2, 3, 4]);
     assert_eq!(length(&mut next, set), U256::from(4));
@@ -715,7 +728,10 @@ fn pending_changes_read_as_the_applied_set() {
 
     // The committed slots stay as they are; the pending changes are read over them.
     let pending = with_internals(&mut journal, |internals| {
-        SetDelta::load(internals, OWNER, id).unwrap()
+        SetDelta::load(id, |key| {
+            internals.read(OWNER, key).map_err(store::Error::database)
+        })
+        .unwrap()
     });
     let mut read = |key| {
         with_internals(&mut journal, |internals| internals.read(OWNER, key))

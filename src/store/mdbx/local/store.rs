@@ -2,6 +2,7 @@
 
 use crate::store;
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use alloy_evm::revm::{DatabaseRef, state::EvmState};
@@ -9,36 +10,36 @@ use alloy_primitives::B256;
 
 use super::db::{LocalMdbxStore, Prepared, encode};
 use super::trie::Revealed;
-use crate::crdt;
-use crate::execution::CrdtSlot;
 use crate::execution::evm::state::store::merge;
 use crate::execution::evm::state::{StateDb, StateOverlay};
 use crate::execution::workload::ID;
-use crate::store::PhysicalStore;
 use crate::store::persistent::{ByWeight, CacheKey, CacheVal, PersistentStore, load};
-use crate::store::traits::Committer;
+use crate::store::traits::{Committer, Foldable, PhysicalStore};
 
 /// Commits a block to MDBX, in parallel with the cache's committer, with the same buffer, commit and
-/// flush; only the formats differ. The CRDT values and trie paths a commit reads are prefetched as
-/// batches are buffered; nothing is written before consensus accepts the block.
+/// flush; only the formats differ: the slots `C` folds go in the compact format. The values `C`
+/// folds and the trie paths a commit reads are prefetched as batches are buffered; nothing is
+/// written before consensus accepts the block.
 #[derive(Debug)]
-pub struct LocalMdbxCommitter {
+pub struct LocalMdbxCommitter<C> {
     buffered: BTreeMap<u64, EvmState>,
     mdbx: Arc<LocalMdbxStore>,
     /// The prefetch buffer's capacity in weight.
     capacity: u64,
     /// The prefetch buffer's shard count.
     shards: usize,
-    /// The block's prefetched CRDT values over MDBX; a value it lacks loads from MDBX.
+    /// The block's prefetched values over MDBX; a value it lacks loads from MDBX.
     prefetched: PersistentStore,
     /// The block's sparse trie, with the paths the buffered batches change revealed.
     revealed: Revealed,
     /// What `commit` prepared for `flush` to write.
     prepared: Option<Prepared>,
+    /// The type folding the changes, held as a type only.
+    fold: PhantomData<C>,
 }
 
 /// Construction over a local MDBX.
-impl LocalMdbxCommitter {
+impl<C> LocalMdbxCommitter<C> {
     /// Commits into `mdbx`, prefetching up to `capacity` in weight per block into `shards` shards.
     pub fn new(mdbx: Arc<LocalMdbxStore>, capacity: u64, shards: usize) -> Self {
         Self {
@@ -55,26 +56,27 @@ impl LocalMdbxCommitter {
             shards,
             revealed: Revealed::new(),
             prepared: None,
+            fold: PhantomData,
         }
     }
 }
 
 /// Buffers, prepares and flushes a block into MDBX, prefetching what the commit reads as batches
 /// are buffered.
-impl Committer<u64, EvmState> for LocalMdbxCommitter {
+impl<C: Foldable> Committer<u64, EvmState> for LocalMdbxCommitter<C> {
     /// Holds a batch's changes; a later call for the same batch replaces them. Prefetches from MDBX
-    /// the values of every CRDT slot they change and reveals the trie paths the commit will update;
-    /// a failed read is left to the commit.
+    /// the values of every slot `C` folds that they change and reveals the trie paths the commit
+    /// will update; a failed read is left to the commit.
     fn buffer(&mut self, batch: u64, changes: EvmState) {
         for (&owner, account) in &changes {
             for &key in account.storage.keys() {
-                if crdt::KeyCodec::decode(key).is_some() {
+                if C::folds(key) {
                     let _ = self.prefetched.storage_ref(owner, key);
                 }
             }
         }
-        // The compact-format slots the CRDT changes write, as far as this batch alone shows them.
-        let mut crdt = CrdtSlot::default();
+        // The compact-format slots the folded changes write, as far as this batch alone shows them.
+        let mut crdt = C::default();
         let mut compacted = Vec::new();
         let id = ID {
             block: batch,
@@ -85,20 +87,18 @@ impl Committer<u64, EvmState> for LocalMdbxCommitter {
                 StateOverlay::new(natives, StateOverlay::copy_balance_nonce),
                 Some(&self.prefetched),
             );
-            for (owner, sets, scalars) in crdt.drain() {
-                if let Ok(slots) = CrdtSlot::compact(&mut db, owner, sets, scalars) {
+            for (owner, delta) in crdt.drain() {
+                if let Ok(slots) = C::compact(&mut db, owner, delta) {
                     compacted.push((owner, slots.into_keys().collect::<Vec<_>>()));
                 }
             }
         }
-        // Every account's path, with its native slots and those CRDT slots.
+        // Every account's path, with its other slots and those folded slots.
         let native = changes.iter().map(|(&owner, account)| {
             let slots = account.storage.keys().copied();
             (
                 owner,
-                slots
-                    .filter(|&key| crdt::KeyCodec::decode(key).is_none())
-                    .collect::<Vec<_>>(),
+                slots.filter(|&key| !C::folds(key)).collect::<Vec<_>>(),
             )
         });
         let _ = self
@@ -112,11 +112,11 @@ impl Committer<u64, EvmState> for LocalMdbxCommitter {
         Ok(())
     }
 
-    /// Merges the buffered batches, applies their CRDT deltas to MDBX's committed values, read from
-    /// the prefetched ones first, encodes the result in the compact format and computes its state
-    /// root and trie nodes in memory; writes nothing. Returns the root.
+    /// Merges the buffered batches, folds the changes `C` folds into MDBX's committed values, read
+    /// from the prefetched ones first, encodes the result in the compact format and computes its
+    /// state root and trie nodes in memory; writes nothing. Returns the root.
     fn commit(&mut self) -> Result<Option<B256>, store::Error> {
-        let mut crdt = CrdtSlot::default();
+        let mut crdt = C::default();
         let mut merged = EvmState::default();
         for (batch, changes) in std::mem::take(&mut self.buffered) {
             let id = ID {
@@ -130,8 +130,8 @@ impl Committer<u64, EvmState> for LocalMdbxCommitter {
             Some(&self.prefetched),
         );
         let mut compacted = Vec::new();
-        for (owner, sets, scalars) in crdt.drain() {
-            compacted.push((owner, CrdtSlot::compact(&mut db, owner, sets, scalars)?));
+        for (owner, delta) in crdt.drain() {
+            compacted.push((owner, C::compact(&mut db, owner, delta)?));
         }
         let mut list = db.into_inner();
         for (owner, slots) in compacted {

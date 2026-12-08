@@ -8,7 +8,6 @@ use alloy_primitives::{Address, U256};
 
 use super::property::{Cached, Pending};
 use super::{KeyCodec, Property};
-use crate::execution::slot::database;
 use crate::store::SlotStore;
 
 /// A caller-owned Set of `U256` elements kept in its owner's storage slots, read and written in the
@@ -17,8 +16,8 @@ use crate::store::SlotStore;
 /// - [`SetDelta::load`](crate::crdt::collections::SetDelta::load) and
 ///   [`SetDelta::read`](crate::crdt::collections::SetDelta::read) (`adapter.rs`): a Set's pending
 ///   changes, loaded from its logs, which the concurrency layer reads its slots through.
-/// - [`Applier`](super::Applier): merges accepted states' changes into the shared pending changes,
-///   for the committer.
+/// - [`Applier`](super::Applier) and [`Delta`](super::Delta): merge accepted states' changes into
+///   the shared pending changes, for the committer.
 /// - [`Converter`](super::Converter): converts between the compact format (a linked list) and the
 ///   indexed format, and applies the pending changes at the persistent store.
 pub struct Set;
@@ -42,34 +41,43 @@ impl Set {
             Property::Pending(Pending::Removed),
         ]
         .map(|property| KeyCodec::element(property, set, element));
-        let at = storage.read(owner, removed).map_err(database)?;
+        let at = storage
+            .read(owner, removed)
+            .map_err(store::Error::database)?;
         if !at.is_zero() {
             let at = u64::try_from(at).map_err(|_| codec::Error::Invalid)?;
             let log = KeyCodec::delta(Property::Pending(Pending::PendingRemovals), set);
-            let len = storage.read(owner, log.key(0)?).map_err(database)?;
+            let len = storage
+                .read(owner, log.key(0)?)
+                .map_err(store::Error::database)?;
             let last = u64::try_from(len / U256::from(32)).map_err(|_| codec::Error::Invalid)?;
             if at != last {
-                let moved = storage.read(owner, log.key(last)?).map_err(database)?;
+                let moved = storage
+                    .read(owner, log.key(last)?)
+                    .map_err(store::Error::database)?;
                 storage
                     .write(owner, log.key(at)?, moved)
-                    .map_err(database)?;
+                    .map_err(store::Error::database)?;
                 let flag = KeyCodec::element(Property::Pending(Pending::Removed), set, moved);
                 storage
                     .write(owner, flag, U256::from(at))
-                    .map_err(database)?;
+                    .map_err(store::Error::database)?;
             }
             storage
                 .write(owner, log.key(last)?, U256::ZERO)
-                .map_err(database)?;
+                .map_err(store::Error::database)?;
             storage
                 .write(owner, log.key(0)?, len - U256::from(32))
-                .map_err(database)?;
+                .map_err(store::Error::database)?;
             storage
                 .write(owner, removed, U256::ZERO)
-                .map_err(database)?;
+                .map_err(store::Error::database)?;
             return Ok(true);
         }
-        if !storage.read(owner, added).map_err(database)?.is_zero()
+        if !storage
+            .read(owner, added)
+            .map_err(store::Error::database)?
+            .is_zero()
             || Self::committed(storage, owner, set, element)?
         {
             return Ok(false);
@@ -77,17 +85,19 @@ impl Set {
 
         // Append to the additions log; the flag records the position.
         let log = KeyCodec::delta(Property::Pending(Pending::DeltaAdded), set);
-        let len = storage.read(owner, log.key(0)?).map_err(database)?;
+        let len = storage
+            .read(owner, log.key(0)?)
+            .map_err(store::Error::database)?;
         let at = u64::try_from(len / U256::from(32)).map_err(|_| codec::Error::Invalid)? + 1;
         storage
             .write(owner, log.key(at)?, element)
-            .map_err(database)?;
+            .map_err(store::Error::database)?;
         storage
             .write(owner, log.key(0)?, len + U256::from(32))
-            .map_err(database)?;
+            .map_err(store::Error::database)?;
         storage
             .write(owner, added, U256::from(at))
-            .map_err(database)?;
+            .map_err(store::Error::database)?;
         Ok(true)
     }
 
@@ -108,18 +118,20 @@ impl Set {
 
         // Append to the removals log; the flag records the position.
         let log = KeyCodec::delta(Property::Pending(Pending::PendingRemovals), set);
-        let len = storage.read(owner, log.key(0)?).map_err(database)?;
+        let len = storage
+            .read(owner, log.key(0)?)
+            .map_err(store::Error::database)?;
         let at = u64::try_from(len / U256::from(32)).map_err(|_| codec::Error::Invalid)? + 1;
         storage
             .write(owner, log.key(at)?, element)
-            .map_err(database)?;
+            .map_err(store::Error::database)?;
         storage
             .write(owner, log.key(0)?, len + U256::from(32))
-            .map_err(database)?;
+            .map_err(store::Error::database)?;
         let removed = KeyCodec::element(Property::Pending(Pending::Removed), set, element);
         storage
             .write(owner, removed, U256::from(at))
-            .map_err(database)?;
+            .map_err(store::Error::database)?;
         Ok(true)
     }
 
@@ -138,8 +150,14 @@ impl Set {
             Property::Pending(Pending::Removed),
         ]
         .map(|property| KeyCodec::element(property, set, element));
-        Ok(storage.read(owner, removed).map_err(database)?.is_zero()
-            && (!storage.read(owner, added).map_err(database)?.is_zero()
+        Ok(storage
+            .read(owner, removed)
+            .map_err(store::Error::database)?
+            .is_zero()
+            && (!storage
+                .read(owner, added)
+                .map_err(store::Error::database)?
+                .is_zero()
                 || Self::committed(storage, owner, set, element)?))
     }
 
@@ -155,7 +173,10 @@ impl Set {
         S::Error: Debug,
     {
         let position = KeyCodec::element(Property::Cached(Cached::Position), set, element);
-        Ok(!storage.read(owner, position).map_err(database)?.is_zero())
+        Ok(!storage
+            .read(owner, position)
+            .map_err(store::Error::database)?
+            .is_zero())
     }
 
     /// Returns the Set's span: Length, then one slot per pending addition. A removed element
@@ -170,9 +191,13 @@ impl Set {
     {
         let committed = storage
             .read(owner, KeyCodec::length(set))
-            .map_err(database)?;
+            .map_err(store::Error::database)?;
         let added = KeyCodec::delta(Property::Pending(Pending::DeltaAdded), set);
-        Ok(committed + storage.read(owner, added.key(0)?).map_err(database)? / U256::from(32))
+        Ok(committed
+            + storage
+                .read(owner, added.key(0)?)
+                .map_err(store::Error::database)?
+                / U256::from(32))
     }
 
     /// Returns the Set's live element count: its span less the removed elements' slots, of the
@@ -188,8 +213,11 @@ impl Set {
         let holes = KeyCodec::encode(set, Property::Cached(Cached::Holes), [0; 16]);
         let removals = KeyCodec::delta(Property::Pending(Pending::PendingRemovals), set);
         Ok(Self::length(storage, owner, set)?
-            - storage.read(owner, holes).map_err(database)?
-            - storage.read(owner, removals.key(0)?).map_err(database)? / U256::from(32))
+            - storage.read(owner, holes).map_err(store::Error::database)?
+            - storage
+                .read(owner, removals.key(0)?)
+                .map_err(store::Error::database)?
+                / U256::from(32))
     }
 
     /// Returns the element in slot `index`, from the index then the pending additions; `None` for
@@ -213,26 +241,31 @@ impl Set {
         .map(|property| KeyCodec::delta(property, set));
         let committed = storage
             .read(owner, KeyCodec::length(set))
-            .map_err(database)?;
+            .map_err(store::Error::database)?;
         let committed = u64::try_from(committed).map_err(|_| codec::Error::Invalid)?;
         let element = if at < committed {
             storage
                 .read(owner, entries.key(at + 1)?)
-                .map_err(database)?
+                .map_err(store::Error::database)?
         } else {
-            let len = storage.read(owner, added.key(0)?).map_err(database)?;
+            let len = storage
+                .read(owner, added.key(0)?)
+                .map_err(store::Error::database)?;
             let len = u64::try_from(len / U256::from(32)).map_err(|_| codec::Error::Invalid)?;
             if at - committed >= len {
                 return Ok(None);
             }
             storage
                 .read(owner, added.key(at - committed + 1)?)
-                .map_err(database)?
+                .map_err(store::Error::database)?
         };
         // A removed element keeps its slot: removed here, or by the levels above, which leave
         // its Position empty.
         let removed = KeyCodec::element(Property::Pending(Pending::Removed), set, element);
-        let live = storage.read(owner, removed).map_err(database)?.is_zero()
+        let live = storage
+            .read(owner, removed)
+            .map_err(store::Error::database)?
+            .is_zero()
             && (at >= committed || Self::committed(storage, owner, set, element)?);
         Ok(live.then_some(element))
     }

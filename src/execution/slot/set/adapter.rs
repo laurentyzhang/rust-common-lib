@@ -2,40 +2,32 @@
 //! reading its slots as if they were applied.
 
 use crate::store;
-use std::fmt::Debug;
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::U256;
 
 use super::property::{self, Cached, Persistent};
 use super::{KeyCodec, Property};
 use crate::crdt::collections::SetDelta;
-use crate::execution::slot::database;
-use crate::store::SlotStore;
 
 /// A Set's pending changes as its slots hold them: loaded from its logs, and read over its
 /// committed slots.
 impl SetDelta<U256> {
-    /// Reads `owner`'s pending changes of `set` from `store`: its two logs, the additions keyed by
+    /// Reads the pending changes of `set` through `read`: its two logs, the additions keyed by
     /// their element's ID; costs a read per pending change, none per committed element.
-    pub fn load<S: SlotStore>(
-        store: &mut S,
-        owner: Address,
+    pub fn load(
         set: [u8; 6],
-    ) -> Result<Self, store::Error>
-    where
-        S::Error: Debug,
-    {
-        let mut reader = |key| store.read(owner, key).map_err(database);
+        mut read: impl FnMut(U256) -> Result<U256, store::Error>,
+    ) -> Result<Self, store::Error> {
         let [added, removed] = [
             property::Pending::DeltaAdded,
             property::Pending::PendingRemovals,
         ]
         .map(|log| KeyCodec::delta(Property::Pending(log), set));
         let mut pending = SetDelta::default();
-        for element in added.decode::<Vec<U256>, _>(&mut reader)? {
+        for element in added.decode::<Vec<U256>, _>(&mut read)? {
             pending.added.insert(KeyCodec::id(element), element);
         }
-        for element in removed.decode::<Vec<U256>, _>(&mut reader)? {
+        for element in removed.decode::<Vec<U256>, _>(&mut read)? {
             pending.removed.insert(element);
         }
         Ok(pending)

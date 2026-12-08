@@ -193,8 +193,8 @@ The pending changes accumulate across the jobs, sequences and generations of one
 ## Merging until block end
 
 Every store above the persistent store only merges: at each sequence and generation commit,
-`Applier::merge_delta_from` reads each accepted state's own changes over its base from the flags
-it changed into one `SetDelta` per Set, and `Applier::apply` writes them into the shared pending
+`Applier::merge_from` reads each accepted state's own changes over its base from the flags
+it changed into one `SetDelta` per Set, and `Applier::merge_into` writes them into the shared pending
 changes as the calls that made them. The committed index stays as the block found it. Conflict
 detection guarantees that the states' changes are independent, so the merge is a plain union:
 

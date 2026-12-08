@@ -3,7 +3,7 @@
 use super::ArcologyPrecompiles;
 use crate::crdt::state::CrdtDelta;
 use crate::execution::{CrdtSlot, RecorderOutput, StateDb, evm::state::StateOverlay, workload::ID};
-use crate::store::concurrent;
+use crate::store::{Foldable, concurrent};
 use alloy_evm::{
     Database, EvmInternals,
     env::BlockEnvironment,
@@ -191,7 +191,7 @@ where
         &context.cfg,
         &context.tx,
     );
-    for (owner, sets, scalars) in crdt.drain() {
+    for (owner, (sets, scalars)) in crdt.drain() {
         CrdtSlot::apply_owner(&mut internals, owner, sets, scalars)
             .map_err(|error| format!("{error:?}"))?;
     }

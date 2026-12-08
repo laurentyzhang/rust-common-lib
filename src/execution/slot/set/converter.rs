@@ -10,9 +10,8 @@ use alloy_primitives::map::{HashMap, HashSet};
 use alloy_primitives::{Address, U256};
 
 use super::property::{Cached, Persistent};
-use super::{KeyCodec, Property};
-use crate::crdt::collections::SetDelta;
-use crate::execution::slot::{FormatConverter, database};
+use super::{Delta, KeyCodec, Property};
+use crate::execution::slot::FormatConverter;
 use crate::store::SlotStore;
 
 /// Converts a Set between the compact format (a linked list) and the indexed format (an array).
@@ -20,39 +19,46 @@ pub struct Converter;
 
 impl FormatConverter for Converter {
     /// One owner's pending changes, one entry per Set.
-    type Delta = Vec<([u8; 6], SetDelta<U256>)>;
+    type Delta = Delta;
 
-    /// Expands the list of the Set `key` belongs to: Index holds the elements in list order,
-    /// Position(x) each one's position + 1, and Length stays.
-    fn expand<S: SlotStore>(storage: &mut S, owner: Address, key: U256) -> Result<(), S::Error>
-    where
-        S::Error: From<codec::Error>,
-    {
+    /// Expands the list of the Set `key` belongs to, read through `read`, and returns its indexed
+    /// slots: Index holds the elements in list order, Position(x) each one's position + 1, and
+    /// Length stays; none once expanded.
+    fn expand<E: From<codec::Error>>(
+        key: U256,
+        mut read: impl FnMut(U256) -> Result<U256, E>,
+    ) -> Result<HashMap<U256, EvmStorageSlot>, E> {
         let (set, ..) = KeyCodec::decode(key).ok_or(codec::Error::Invalid)?;
+        let mut expanded = HashMap::<U256, EvmStorageSlot>::default();
         let indexed = KeyCodec::indexed(set);
-        if !storage.read(owner, indexed)?.is_zero() {
-            return Ok(());
+        if !read(indexed)?.is_zero() {
+            return Ok(expanded);
         }
-        let length = storage.read(owner, KeyCodec::length(set))?;
+        let mut write = |key, value| expanded.entry(key).or_default().present_value = value;
+        let length = read(KeyCodec::length(set))?;
         let len = u64::try_from(length).map_err(|_| codec::Error::Invalid)?;
         // Walk Length elements from Head; an empty Node before the last element reads as 0.
-        let mut current = storage.read(owner, KeyCodec::head(set))?;
+        let mut current = read(KeyCodec::head(set))?;
         let mut elements = Vec::new();
         for at in 0..len {
             if at > 0 {
-                current = storage.read(
-                    owner,
-                    KeyCodec::element(Property::Persistent(Persistent::Node), set, current),
-                )?;
+                current = read(KeyCodec::element(
+                    Property::Persistent(Persistent::Node),
+                    set,
+                    current,
+                ))?;
             }
             let position = KeyCodec::element(Property::Cached(Cached::Position), set, current);
-            storage.write(owner, position, U256::from(at + 1))?;
+            write(position, U256::from(at + 1));
             elements.push(current);
         }
-        KeyCodec::delta(Property::Cached(Cached::Index), set)
-            .encode(&elements, |key, word| storage.write(owner, key, word))?;
-        storage.write(owner, KeyCodec::length(set), length)?;
-        storage.write(owner, indexed, U256::from(1))
+        KeyCodec::delta(Property::Cached(Cached::Index), set).encode(&elements, |key, word| {
+            write(key, word);
+            Ok::<_, E>(())
+        })?;
+        write(KeyCodec::length(set), length);
+        write(indexed, U256::from(1));
+        Ok(expanded)
     }
 
     /// Applies `delta` to each Set's committed elements and returns the changed slots of its list:
@@ -156,13 +162,13 @@ impl Converter {
     fn commit<S: SlotStore>(
         store: &mut S,
         owner: Address,
-        delta: Vec<([u8; 6], SetDelta<U256>)>,
+        delta: Delta,
     ) -> Result<Vec<([u8; 6], Vec<U256>, Vec<U256>)>, store::Error>
     where
         S::Error: Debug,
     {
         let mut committed = Vec::new();
-        for (set, pending) in delta {
+        for (set, pending) in delta.sets {
             let base = Self::elements(store, owner, set)?;
             let mut seen = HashSet::<U256>::default();
             let new = base
@@ -187,7 +193,7 @@ impl Converter {
     where
         S::Error: Debug,
     {
-        let mut read = |key: U256| store.read(owner, key).map_err(database);
+        let mut read = |key: U256| store.read(owner, key).map_err(store::Error::database);
         let len = u64::try_from(read(KeyCodec::length(set))?).map_err(|_| codec::Error::Invalid)?;
         if !read(KeyCodec::indexed(set))?.is_zero() {
             let index = KeyCodec::delta(Property::Cached(Cached::Index), set);

@@ -11,6 +11,7 @@ use crate::store;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::hash::{BuildHasher, Hash};
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -27,9 +28,8 @@ use rayon::prelude::*;
 use crate::execution::evm::state::store::merge;
 use crate::execution::evm::state::{StateDb, StateOverlay, store::OverlayRead};
 use crate::execution::workload::ID;
-use crate::execution::{CrdtSlot, FormatConverter, scalar, set};
-use crate::store::traits::{Committer, PhysicalStore};
-use crate::store::{SlotStore, concurrent};
+use crate::store::concurrent;
+use crate::store::traits::{Committer, Foldable, PhysicalStore};
 
 /// An entry a concurrency layer holds, which loads itself from a fallback's format as the layer
 /// misses it, and says which slots read through it.
@@ -292,17 +292,17 @@ impl Weighter<CacheKey, CacheVal> for ByWeight {
 }
 
 /// Splits execution-format changes into cache entries: accounts, plain slots, code, and the
-/// changed slots of each Set.
+/// changed slots of each Set, a slot going into the Set `CacheVal` maps it to.
 pub(crate) fn entries(changes: EvmState) -> Vec<(CacheKey, CacheVal)> {
     let mut entries = Vec::new();
-    let mut sets: HashMap<(Address, [u8; 6]), HashMap<U256, EvmStorageSlot>> = HashMap::default();
+    let mut sets: HashMap<CacheKey, HashMap<U256, EvmStorageSlot>> = HashMap::default();
     for (address, mut account) in changes {
         for (key, slot) in std::mem::take(&mut account.storage) {
-            match set::KeyCodec::decode(key) {
-                Some((set, ..)) => {
-                    sets.entry((address, set)).or_default().insert(key, slot);
+            match CacheVal::key(address, key) {
+                Some(set @ CacheKey::Set(..)) => {
+                    sets.entry(set).or_default().insert(key, slot);
                 }
-                None => entries.push((CacheKey::Slot(address, key), CacheVal::Slot(slot))),
+                _ => entries.push((CacheKey::Slot(address, key), CacheVal::Slot(slot))),
             }
         }
         let info = &account.info;
@@ -311,8 +311,8 @@ pub(crate) fn entries(changes: EvmState) -> Vec<(CacheKey, CacheVal)> {
         }
         entries.push((CacheKey::Account(address), CacheVal::Account(account)));
     }
-    for ((address, set), slots) in sets {
-        entries.push((CacheKey::Set(address, set), CacheVal::Set(slots)));
+    for (set, slots) in sets {
+        entries.push((set, CacheVal::Set(slots)));
     }
     entries
 }
@@ -343,32 +343,35 @@ impl PersistentStore {
 }
 
 /// Commits a block into the cache in front of MDBX, in parallel with MDBX's committer, with the
-/// same buffer, commit and flush: native values as they are, CRDT values with their deltas applied
-/// and Sets reindexed. Nothing is written before consensus accepts the block. A value the cache
-/// doesn't hold is skipped; it loads from MDBX on its next read. Execution reads the cache through
-/// `reader` between flushes; a flush needs the only handle on it.
+/// same buffer, commit and flush: the slots `C` folds into their committed values in the indexed
+/// format, any other value as it is. Nothing is written before consensus accepts the block. A value
+/// the cache doesn't hold is skipped; it loads from MDBX on its next read. Execution reads the
+/// cache through `reader` between flushes; a flush needs the only handle on it.
 #[derive(Debug)]
-pub struct PhysicalStoreCacheCommitter {
+pub struct PhysicalStoreCacheCommitter<C> {
     buffered: BTreeMap<u64, EvmState>,
     cache: Arc<PersistentStore>,
     /// What `commit` prepared: the entries to write and the accounts to drop.
     prepared: Option<(Vec<(CacheKey, CacheVal)>, Vec<CacheKey>)>,
+    /// The type folding the changes, held as a type only.
+    fold: PhantomData<C>,
 }
 
 /// Construction over a shared cache.
-impl PhysicalStoreCacheCommitter {
+impl<C> PhysicalStoreCacheCommitter<C> {
     /// Commits into `cache`.
     pub fn new(cache: Arc<PersistentStore>) -> Self {
         Self {
             buffered: BTreeMap::new(),
             cache,
             prepared: None,
+            fold: PhantomData,
         }
     }
 }
 
 /// Buffers, prepares and flushes a block into the cache.
-impl Committer<u64, EvmState> for PhysicalStoreCacheCommitter {
+impl<C: Foldable> Committer<u64, EvmState> for PhysicalStoreCacheCommitter<C> {
     /// Holds a batch's changes; a later call for the same batch replaces them.
     fn buffer(&mut self, batch: u64, changes: EvmState) {
         self.buffered.insert(batch, changes);
@@ -379,12 +382,12 @@ impl Committer<u64, EvmState> for PhysicalStoreCacheCommitter {
         Ok(())
     }
 
-    /// Merges the buffered batches and applies their CRDT deltas to the values the cache holds,
-    /// keeping the entries to write; writes nothing. An account the batches created, destroyed or
-    /// left empty is to be dropped, so it loads again from MDBX without the batches' status, as
-    /// MDBX deletes an empty one. The cache keeps no trie, so it returns no root.
+    /// Merges the buffered batches and folds the changes `C` folds into the values the cache
+    /// holds, keeping the entries to write; writes nothing. An account the batches created,
+    /// destroyed or left empty is to be dropped, so it loads again from MDBX without the batches'
+    /// status, as MDBX deletes an empty one. The cache keeps no trie, so it returns no root.
     fn commit(&mut self) -> Result<Option<B256>, store::Error> {
-        let mut crdt = CrdtSlot::default();
+        let mut crdt = C::default();
         let mut merged = EvmState::default();
         for (batch, changes) in std::mem::take(&mut self.buffered) {
             let id = ID {
@@ -402,9 +405,7 @@ impl Committer<u64, EvmState> for PhysicalStoreCacheCommitter {
         let reindexed = crdt
             .drain()
             .into_iter()
-            .map(|(owner, sets, scalars)| {
-                Ok((owner, CrdtSlot::reindex(&mut db, owner, sets, scalars)?))
-            })
+            .map(|(owner, delta)| Ok((owner, C::reindex(&mut db, owner, delta)?)))
             .collect::<Result<Vec<_>, store::Error>>();
         let mut merged = db.into_inner();
         self.cache.detached.store(false, Ordering::Relaxed);
@@ -478,13 +479,13 @@ impl DatabaseRef for PersistentStore {
         Ok(code.unwrap_or_default())
     }
 
-    /// Reads the slot: a removed account's slots read as zero, a created one's from what the store
-    /// holds only. A Set's slot reads from the whole Set. A scalar's delta reads as zero without being
-    /// loaded or kept, as the persistent store holds no deltas.
+    /// Reads the slot through the entry `CacheVal` maps it to: a removed account's slots read as
+    /// zero, a created one's from what the store holds only. A slot it maps to none reads as zero
+    /// without being loaded or kept, as the persistent store holds nothing for it.
     fn storage_ref(&self, address: Address, index: U256) -> Result<U256, store::Error> {
-        if scalar::KeyCodec::is_delta(index) {
+        let Some(key) = CacheVal::key(address, index) else {
             return Ok(U256::ZERO);
-        }
+        };
         let status = self.get_with(&CacheKey::Account(address), |value| match value {
             CacheVal::Account(account) => (
                 account.is_selfdestructed()
@@ -497,20 +498,13 @@ impl DatabaseRef for PersistentStore {
         if removed {
             return Ok(U256::ZERO);
         }
-        let key = match set::KeyCodec::decode(index) {
-            Some((set, ..)) => CacheKey::Set(address, set),
-            None => CacheKey::Slot(address, index),
-        };
-        let read = |value: &CacheVal| match value {
-            CacheVal::Set(slots) => slots.get(&index).map(|slot| slot.present_value),
-            CacheVal::Slot(slot) => Some(slot.present_value),
-            _ => None,
-        };
+        // The slot as the entry holds it; one it lacks reads as zero.
+        let read = |entry: &CacheVal| CacheVal::read(entry, address, index, |_| Ok(U256::ZERO));
         let value = match created {
-            true => self.held_with(&key, read).flatten(),
-            false => self.get_with(&key, read)?.flatten(),
+            true => self.held_with(&key, read),
+            false => self.get_with(&key, read)?,
         };
-        Ok(value.unwrap_or_default())
+        value.unwrap_or(Ok(U256::ZERO))
     }
 
     /// Reads the block hash.
@@ -520,57 +514,6 @@ impl DatabaseRef for PersistentStore {
             _ => B256::ZERO,
         })?;
         Ok(hash.unwrap_or_default())
-    }
-}
-
-/// Loads the persistent store's entries from MDBX's format: Sets are expanded from the store's
-/// list into the indexed format, any other key read as is.
-impl<DB: PhysicalStore<CacheKey, CacheVal>> Loadable<DB> for CacheVal {
-    type Key = CacheKey;
-
-    /// Loads `key`, expanding a Set from its list.
-    fn load(physical_store: &DB, key: &CacheKey) -> Result<Option<CacheVal>, store::Error> {
-        let CacheKey::Set(owner, set) = *key else {
-            return physical_store.get(key);
-        };
-        let mut expanding = Expanding {
-            physical_store,
-            slots: HashMap::default(),
-        };
-        set::Converter::expand(&mut expanding, owner, set::KeyCodec::length(set))?;
-        Ok(Some(CacheVal::Set(expanding.slots)))
-    }
-}
-
-/// Expands one Set from the store's list into a map, which keeps only the converted slots.
-pub(crate) struct Expanding<'a> {
-    /// The store the list is read from.
-    pub(crate) physical_store: &'a dyn PhysicalStore<CacheKey, CacheVal>,
-    /// The Set's slots, which become its cache entry.
-    pub(crate) slots: HashMap<U256, EvmStorageSlot>,
-}
-
-/// The slot access `Converter::expand` runs on.
-impl SlotStore for Expanding<'_> {
-    type Error = store::Error;
-
-    /// Reads the slot from the map, or as a plain slot from the store.
-    fn read(&mut self, owner: Address, key: U256) -> Result<U256, store::Error> {
-        if let Some(slot) = self.slots.get(&key) {
-            return Ok(slot.present_value);
-        }
-        Ok(
-            match self.physical_store.get(&CacheKey::Slot(owner, key))? {
-                Some(CacheVal::Slot(slot)) => slot.present_value,
-                _ => U256::ZERO,
-            },
-        )
-    }
-
-    /// Writes the converted slot into the map.
-    fn write(&mut self, _owner: Address, key: U256, value: U256) -> Result<(), store::Error> {
-        self.slots.entry(key).or_default().present_value = value;
-        Ok(())
     }
 }
 
@@ -587,7 +530,8 @@ where
     }
 }
 
-/// Loads a plain key from `db`. A store holds no Set entries: the cache expands Sets itself.
+/// Loads a plain key from `db`. A store holds no Set entries: `CacheVal` expands Sets as it loads
+/// them.
 pub(crate) fn load<DB: DatabaseRef>(
     db: &DB,
     key: &CacheKey,
@@ -595,23 +539,26 @@ pub(crate) fn load<DB: DatabaseRef>(
 where
     DB::Error: Debug,
 {
-    let error = |error: DB::Error| store::Error::Database(format!("{error:?}"));
     Ok(match *key {
         CacheKey::Account(address) => db
             .basic_ref(address)
-            .map_err(error)?
+            .map_err(store::Error::database)?
             .map(|info| CacheVal::Account(Account::from(info))),
         CacheKey::Slot(address, key) => {
-            let value = db.storage_ref(address, key).map_err(error)?;
+            let value = db
+                .storage_ref(address, key)
+                .map_err(store::Error::database)?;
             Some(CacheVal::Slot(EvmStorageSlot::new(
                 value,
                 TransactionId::ZERO,
             )))
         }
         CacheKey::Set(..) => None,
-        CacheKey::Code(hash) => Some(CacheVal::Code(db.code_by_hash_ref(hash).map_err(error)?)),
+        CacheKey::Code(hash) => Some(CacheVal::Code(
+            db.code_by_hash_ref(hash).map_err(store::Error::database)?,
+        )),
         CacheKey::BlockHash(number) => Some(CacheVal::BlockHash(
-            db.block_hash_ref(number).map_err(error)?,
+            db.block_hash_ref(number).map_err(store::Error::database)?,
         )),
     })
 }

@@ -2,6 +2,7 @@ use crate::store;
 use std::collections::HashMap;
 
 use super::*;
+use crate::execution::CrdtSlot;
 use crate::execution::set::{
     KeyCodec, Property, Set,
     property::{Cached, Persistent},
@@ -104,14 +105,15 @@ fn cached_set(cache: &PersistentStore) -> Vec<(Property, U256)> {
 #[test]
 fn the_cache_commits_deltas_into_its_index_without_holes() {
     let store = store();
-    let mut committer = PhysicalStoreCacheCommitter::new(Arc::new(<PersistentStore>::new(
-        1 << 20,
-        64,
-        ByWeight,
-        Default::default(),
-        Some(Arc::new(store)),
-    )));
-    let read = |committer: &PhysicalStoreCacheCommitter, key: U256| {
+    let mut committer =
+        PhysicalStoreCacheCommitter::<CrdtSlot>::new(Arc::new(<PersistentStore>::new(
+            1 << 20,
+            64,
+            ByWeight,
+            Default::default(),
+            Some(Arc::new(store)),
+        )));
+    let read = |committer: &PhysicalStoreCacheCommitter<CrdtSlot>, key: U256| {
         committer.reader().unwrap().storage_ref(OWNER, key).unwrap()
     };
     let index = KeyCodec::delta(Property::Cached(Cached::Index), SET);
@@ -251,13 +253,14 @@ fn a_scalar_delta_reads_as_zero_and_is_never_loaded() {
 
 #[test]
 fn a_flush_merges_what_readers_loaded_into_the_cache() {
-    let mut committer = PhysicalStoreCacheCommitter::new(Arc::new(<PersistentStore>::new(
-        1 << 20,
-        1,
-        ByWeight,
-        Default::default(),
-        Some(Arc::new(store())),
-    )));
+    let mut committer =
+        PhysicalStoreCacheCommitter::<CrdtSlot>::new(Arc::new(<PersistentStore>::new(
+            1 << 20,
+            1,
+            ByWeight,
+            Default::default(),
+            Some(Arc::new(store())),
+        )));
     let key = CacheKey::Set(OWNER, SET);
 
     // A read loads SET into the layer, not the cache.
@@ -279,13 +282,14 @@ fn a_flush_merges_what_readers_loaded_into_the_cache() {
 
 #[test]
 fn a_flush_fails_while_a_reader_holds_the_cache() {
-    let mut committer = PhysicalStoreCacheCommitter::new(Arc::new(<PersistentStore>::new(
-        1 << 20,
-        1,
-        ByWeight,
-        Default::default(),
-        Some(Arc::new(store())),
-    )));
+    let mut committer =
+        PhysicalStoreCacheCommitter::<CrdtSlot>::new(Arc::new(<PersistentStore>::new(
+            1 << 20,
+            1,
+            ByWeight,
+            Default::default(),
+            Some(Arc::new(store())),
+        )));
     let reader = committer.reader().unwrap();
 
     committer.commit().unwrap();

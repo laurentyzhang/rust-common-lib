@@ -14,4 +14,4 @@ pub use mdbx::local::db::LocalMdbxStore;
 #[cfg(feature = "mdbx")]
 pub use mdbx::local::store::LocalMdbxCommitter;
 pub use persistent::PhysicalStoreCacheCommitter;
-pub use traits::{PhysicalStore, SlotStore};
+pub use traits::{Foldable, PhysicalStore, SlotStore};

@@ -1,5 +1,6 @@
 use super::*;
 use crate::crdt::{self, state::DeltaOp};
+use crate::execution::CrdtSlot;
 use crate::execution::evm::state::{StateDb, StateOverlay};
 use crate::execution::set::{self, KeyCodec, Property, property::Persistent};
 use crate::execution::{Recorder, scalar};
@@ -52,8 +53,14 @@ fn proofs_of_native_and_crdt_slots_verify_against_the_root() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::<CrdtSlot>::new(
+        store,
+    )));
+    committer.register(Box::new(LocalMdbxCommitter::<CrdtSlot>::new(
+        mdbx.clone(),
+        1 << 20,
+        64,
+    )));
     let commit = |committer: &mut PersistentStoreCommitter, batch: u64, changes: EvmState| {
         committer.buffer(batch, changes);
         committer.stage(vec![batch]).unwrap();
@@ -331,8 +338,14 @@ fn proofs_verify_across_two_blocks_that_rewrite_slots() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::<CrdtSlot>::new(
+        store,
+    )));
+    committer.register(Box::new(LocalMdbxCommitter::<CrdtSlot>::new(
+        mdbx.clone(),
+        1 << 20,
+        64,
+    )));
     let mut runner = SyncBlockRunner {
         factory: ArcologyBlockExecutorFactory::new(
             OpAlloyReceiptBuilder::default(),
@@ -487,8 +500,14 @@ fn concurrent_adds_to_a_zero_based_scalar_land_within_the_bounds() {
         Some(mdbx.clone()),
     ));
     let mut committer = PersistentStoreCommitter::default();
-    committer.register(Box::new(PhysicalStoreCacheCommitter::new(store)));
-    committer.register(Box::new(LocalMdbxCommitter::new(mdbx.clone(), 1 << 20, 64)));
+    committer.register(Box::new(PhysicalStoreCacheCommitter::<CrdtSlot>::new(
+        store,
+    )));
+    committer.register(Box::new(LocalMdbxCommitter::<CrdtSlot>::new(
+        mdbx.clone(),
+        1 << 20,
+        64,
+    )));
     let api = ApiAddress::U256.address();
     let mut router = CallRouter::new();
     router.register(api, U256Handler).unwrap();
