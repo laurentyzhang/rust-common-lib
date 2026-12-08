@@ -20,7 +20,7 @@ use im::HashMap;
 /// Elements in stable slots, each found by its key; a removal leaves its slot empty. The key is
 /// the element itself unless `V` says otherwise.
 #[derive(Clone, Default)]
-pub struct DeltaMap<K, V = K> {
+pub struct StableIndexMap<K, V = K> {
     elements: Vec<Option<V>>,
     keys: im::HashMap<K, u64>,
     committed: im::HashMap<K, u64>,
@@ -30,10 +30,10 @@ pub struct DeltaMap<K, V = K> {
 
 /// Prints the slots, keys and snapshot.
 impl<K: std::fmt::Debug + std::hash::Hash + Eq, V: std::fmt::Debug> std::fmt::Debug
-    for DeltaMap<K, V>
+    for StableIndexMap<K, V>
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DeltaMap")
+        f.debug_struct("StableIndexMap")
             .field("elements", &self.elements)
             .field("keys", &self.keys)
             .field("committed", &self.committed)
@@ -44,7 +44,7 @@ impl<K: std::fmt::Debug + std::hash::Hash + Eq, V: std::fmt::Debug> std::fmt::De
 }
 
 /// Compares the slots, keys and snapshot.
-impl<K, V> PartialEq for DeltaMap<K, V>
+impl<K, V> PartialEq for StableIndexMap<K, V>
 where
     K: Eq + std::hash::Hash,
     V: PartialEq,
@@ -58,13 +58,13 @@ where
 }
 
 /// Slot and key access for any key type.
-impl<K, V> DeltaMap<K, V>
+impl<K, V> StableIndexMap<K, V>
 where
     K: Eq + std::hash::Hash,
 {
     /// Creates an empty set with space reserved for at least `reserved` element slots.
     pub fn new(reserved: u64) -> Self {
-        DeltaMap {
+        StableIndexMap {
             elements: Vec::with_capacity(
                 usize::try_from(reserved).expect("reserved capacity exceeds usize::MAX"),
             ),
@@ -182,7 +182,7 @@ where
 }
 
 /// Operations that find an element's key from the element, for sets keyed by their elements.
-impl<K> DeltaMap<K>
+impl<K> StableIndexMap<K>
 where
     K: Eq + std::hash::Hash + Clone,
 {
@@ -242,9 +242,9 @@ where
 }
 
 #[cfg(test)]
-#[path = "tests/delta_set.rs"]
+#[path = "tests/stable_index_map.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "tests/delta_set_convergence.rs"]
+#[path = "tests/stable_index_map_convergence.rs"]
 mod convergence_tests;

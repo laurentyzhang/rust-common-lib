@@ -1,8 +1,8 @@
-use super::ShardMap;
+use super::LocklessShardMap;
 
 #[test]
 fn apply_batch_updates_values_in_shards() {
-    let mut map = ShardMap::<u64, u64>::new(4);
+    let mut map = LocklessShardMap::<u64, u64>::new(4);
     let updates = vec![(1, 10), (2, 20), (1, 11), (3, 30), (4, 40), (5, 50)];
 
     map.apply_batch(updates);

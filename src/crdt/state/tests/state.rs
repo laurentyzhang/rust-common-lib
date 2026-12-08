@@ -308,14 +308,14 @@ mod u256_set {
         value.apply_delta();
         assert!(!value.has_delta());
         assert_eq!(value.delta(), CrdtDelta::None);
-        assert_eq!(set(&value).get_at(0), Some(&U256::from(1)));
-        assert_eq!(set(&value).get_at(1), Some(&U256::from(2)));
+        assert_eq!(set(&value).get_at(0).unwrap(), Some(U256::from(1)));
+        assert_eq!(set(&value).get_at(1).unwrap(), Some(U256::from(2)));
 
         // Removing a committed element compacts the set at commit.
         assert_eq!(value.add_delta(&delta(&[], &[1])), Ok(true));
         value.apply_delta();
-        assert!(!set(&value).contains(&U256::from(1)));
-        assert_eq!(set(&value).get_at(0), Some(&U256::from(2)));
+        assert!(!set(&value).contains(&U256::from(1)).unwrap());
+        assert_eq!(set(&value).get_at(0).unwrap(), Some(U256::from(2)));
         assert_eq!(set(&value).value().unwrap().span(), 1);
     }
 

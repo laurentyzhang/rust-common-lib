@@ -4,22 +4,22 @@ use std::{
     hash::{BuildHasher, Hash, Hasher},
 };
 
-pub struct ShardMap<K, V, S = RandomState> {
+pub struct LocklessShardMap<K, V, S = RandomState> {
     maps: Vec<HashMap<K, V, S>>,
 }
 
-impl<K: Hash + Eq, V, S: BuildHasher + Default> ShardMap<K, V, S> {
+impl<K: Hash + Eq, V, S: BuildHasher + Default> LocklessShardMap<K, V, S> {
     pub fn new(num_shards: usize) -> Self {
         assert!(
             num_shards.is_power_of_two() && num_shards <= 256,
-            "ShardMap shard count must be a non-zero power of two no greater than 256"
+            "LocklessShardMap shard count must be a non-zero power of two no greater than 256"
         );
 
         let mut maps = Vec::with_capacity(num_shards);
         for _ in 0..num_shards {
             maps.push(HashMap::with_hasher(S::default()));
         }
-        ShardMap { maps }
+        LocklessShardMap { maps }
     }
 
     pub fn num_shards(&self) -> usize {
@@ -148,7 +148,7 @@ impl Hasher for SumHasher {
     }
 }
 
-// Tests for the ShardMap implementation.
+// Tests for the LocklessShardMap implementation.
 #[cfg(test)]
-#[path = "tests/shard_map.rs"]
+#[path = "tests/lockless_shard_map.rs"]
 mod tests;

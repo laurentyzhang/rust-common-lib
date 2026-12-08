@@ -159,19 +159,19 @@ fn get_at_reads_committed_then_pending_with_holes() {
     set.add_delta(&delta(&[3, 4], &[1])).unwrap();
     set.add_delta(&delta(&[], &[3])).unwrap();
 
-    assert_eq!(set.span(), 4);
-    assert_eq!(set.len(), 2);
-    assert_eq!(set.get_at(0), None); // Pending removal.
-    assert_eq!(set.get_at(1), Some(&2));
-    assert_eq!(set.get_at(2), None); // Cancelled addition.
-    assert_eq!(set.get_at(3), Some(&4));
-    assert_eq!(set.get_at(4), None);
+    assert_eq!(set.span().unwrap(), 4);
+    assert_eq!(set.len().unwrap(), 2);
+    assert_eq!(set.get_at(0).unwrap(), None); // Pending removal.
+    assert_eq!(set.get_at(1).unwrap(), Some(2));
+    assert_eq!(set.get_at(2).unwrap(), None); // Cancelled addition.
+    assert_eq!(set.get_at(3).unwrap(), Some(4));
+    assert_eq!(set.get_at(4).unwrap(), None);
 
-    assert!(!set.contains(&1)); // Pending removal.
-    assert!(set.contains(&2));
-    assert!(!set.contains(&3)); // Cancelled addition.
-    assert!(set.contains(&4));
-    assert!(!set.contains(&5));
+    assert!(!set.contains(&1).unwrap()); // Pending removal.
+    assert!(set.contains(&2).unwrap());
+    assert!(!set.contains(&3).unwrap()); // Cancelled addition.
+    assert!(set.contains(&4).unwrap());
+    assert!(!set.contains(&5).unwrap());
 }
 
 #[test]

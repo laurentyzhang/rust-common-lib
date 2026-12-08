@@ -1,4 +1,4 @@
-use super::DeltaMap;
+use super::StableIndexMap;
 
 fn key(value: &str) -> String {
     value.to_owned()
@@ -6,7 +6,7 @@ fn key(value: &str) -> String {
 
 #[test]
 fn insert_and_get_by_key_and_index() {
-    let mut set = DeltaMap::new(4);
+    let mut set = StableIndexMap::new(4);
 
     assert_eq!(set.insert(key("alpha"), key("alpha")), Some(0));
     assert_eq!(set.insert(key("beta"), key("beta")), Some(1));
@@ -18,7 +18,7 @@ fn insert_and_get_by_key_and_index() {
 
 #[test]
 fn duplicate_insert_is_rejected() {
-    let mut set = DeltaMap::new(0);
+    let mut set = StableIndexMap::new(0);
 
     assert_eq!(set.insert(key("alpha"), key("alpha")), Some(0));
     assert_eq!(set.insert(key("alpha"), key("alpha")), None);
@@ -27,7 +27,7 @@ fn duplicate_insert_is_rejected() {
 
 #[test]
 fn remove_by_key_and_index_clears_elements() {
-    let mut set = DeltaMap::new(0);
+    let mut set = StableIndexMap::new(0);
     set.insert(key("alpha"), key("alpha"));
     set.insert(key("beta"), key("beta"));
 
@@ -42,7 +42,7 @@ fn remove_by_key_and_index_clears_elements() {
 
 #[test]
 fn diff_reports_added_and_removed_keys() {
-    let mut set = DeltaMap::new(0);
+    let mut set = StableIndexMap::new(0);
     set.insert(key("alpha"), key("alpha"));
     set.insert(key("beta"), key("beta"));
     set.committed = set.keys.clone();
@@ -60,7 +60,7 @@ fn diff_reports_added_and_removed_keys() {
 
 #[test]
 fn apply_delta_keeps_elements_and_keys_consistent() {
-    let mut set = DeltaMap::new(0);
+    let mut set = StableIndexMap::new(0);
     set.insert(key("alpha"), key("alpha"));
     set.insert(key("beta"), key("beta"));
 
@@ -73,7 +73,7 @@ fn apply_delta_keeps_elements_and_keys_consistent() {
 
 #[test]
 fn compact_removes_holes_and_reindexes_remaining_keys() {
-    let mut set = DeltaMap::new(0);
+    let mut set = StableIndexMap::new(0);
     set.insert(key("alpha"), key("alpha"));
     set.insert(key("beta"), key("beta"));
     set.insert(key("gamma"), key("gamma"));

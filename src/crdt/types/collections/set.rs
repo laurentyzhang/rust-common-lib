@@ -1,7 +1,7 @@
 //! Commutative set CRDT.
 
-use super::SetDelta;
-use crate::collections::delta_set::DeltaMap;
+use super::{IndexedSource, SetDelta};
+use crate::collections::stable_index_map::StableIndexMap;
 use crate::crdt;
 use crate::crdt::crdt::Crdt;
 use crate::execution::set::KeyCodec;
@@ -9,12 +9,13 @@ use alloy_primitives::{U256, ruint::UintTryFrom};
 use std::cmp::Ordering;
 use std::hash::Hash;
 
+/// A set's committed elements, read from `S`, plus its pending changes.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Set<T>
+pub struct Set<T, S = StableIndexMap<T>>
 where
     T: Eq + Hash,
 {
-    pub(crate) entries: DeltaMap<T>,
+    pub(crate) entries: S,
     pub(crate) delta: Option<SetDelta<T>>,
 }
 
@@ -24,7 +25,7 @@ where
 {
     fn default() -> Self {
         Self {
-            entries: DeltaMap::new(16),
+            entries: StableIndexMap::new(16),
             delta: None,
         }
     }
@@ -37,55 +38,63 @@ where
     pub fn new() -> Result<Self, crdt::Error> {
         Ok(Self::default())
     }
+}
 
+/// Reads of the committed-plus-pending view over any committed source.
+impl<T, S> Set<T, S>
+where
+    T: Eq + Hash,
+    S: IndexedSource<T>,
+{
     /// Returns the live element count, including pending additions and removals.
-    pub fn len(&self) -> u64 {
-        let committed = self.entries.len();
-        match &self.delta {
+    pub fn len(&self) -> Result<u64, S::Error> {
+        let committed = self.entries.len()?;
+        Ok(match &self.delta {
             Some(delta) => committed + delta.added.len() - delta.removed.len() as u64,
             None => committed,
-        }
+        })
     }
 
     /// Returns the index span of the committed-plus-pending view, including holes.
-    pub fn span(&self) -> u64 {
-        self.entries.span() + self.delta.as_ref().map_or(0, |delta| delta.added.span())
+    pub fn span(&self) -> Result<u64, S::Error> {
+        Ok(self.entries.len()? + self.delta.as_ref().map_or(0, |delta| delta.added.span()))
     }
 
     /// Reads index `i` in the committed-plus-pending view: committed entries first, then pending
     /// additions. Removed entries and cancelled additions read as holes (`None`).
-    pub fn get_at(&self, i: u64) -> Option<&T>
+    pub fn get_at(&self, i: u64) -> Result<Option<T>, S::Error>
     where
-        T: Ord,
+        T: Ord + Clone,
     {
-        let span = self.entries.span();
-        match &self.delta {
-            Some(delta) if i < span => self
+        let committed = self.entries.len()?;
+        Ok(match &self.delta {
+            Some(delta) if i < committed => self
                 .entries
-                .get_at(i)
-                .filter(|element| !delta.removed.contains(*element)),
-            Some(delta) => delta.added.get_at(i - span),
-            None => self.entries.get_at(i),
-        }
+                .at(i)?
+                .filter(|element| !delta.removed.contains(element)),
+            Some(delta) => delta.added.get_at(i - committed).cloned(),
+            None => self.entries.at(i)?,
+        })
     }
 
     /// Returns whether `element` is a member of the committed-plus-pending view; additions are
     /// found by the element's ID.
-    pub fn contains(&self, element: &T) -> bool
+    pub fn contains(&self, element: &T) -> Result<bool, S::Error>
     where
         T: Ord + Clone,
         U256: UintTryFrom<T>,
     {
-        match &self.delta {
+        Ok(match &self.delta {
             Some(delta) => {
                 delta
                     .added
                     .get(&KeyCodec::id(U256::from(element.clone())))
                     .is_some()
-                    || (self.entries.get(element).is_some() && !delta.removed.contains(element))
+                    || (self.entries.position(element)?.is_some()
+                        && !delta.removed.contains(element))
             }
-            None => self.entries.get(element).is_some(),
-        }
+            None => self.entries.position(element)?.is_some(),
+        })
     }
 
     /// Orders sets by their pending change count; sets without a delta come last.
@@ -100,14 +109,14 @@ where
     }
 }
 
-impl<T> Crdt<DeltaMap<T>, SetDelta<T>> for Set<T>
+impl<T> Crdt<StableIndexMap<T>, SetDelta<T>> for Set<T>
 where
     T: Clone + std::fmt::Debug + Eq + Hash + Ord,
     U256: UintTryFrom<T>,
 {
     type Error = crdt::Error;
 
-    fn value(&self) -> Option<&DeltaMap<T>> {
+    fn value(&self) -> Option<&StableIndexMap<T>> {
         Some(&self.entries)
     }
 
@@ -160,7 +169,7 @@ where
         self
     }
 
-    fn bounds(&self) -> Option<(&DeltaMap<T>, &DeltaMap<T>)> {
+    fn bounds(&self) -> Option<(&StableIndexMap<T>, &StableIndexMap<T>)> {
         None
     }
 

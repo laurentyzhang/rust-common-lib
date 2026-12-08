@@ -1,24 +1,24 @@
-use super::DeltaMap;
+use super::StableIndexMap;
 
 fn key(value: &str) -> String {
     value.to_owned()
 }
 
-fn values(set: &DeltaMap<String>) -> Vec<String> {
+fn values(set: &StableIndexMap<String>) -> Vec<String> {
     let mut values: Vec<_> = set.elements.iter().flatten().cloned().collect();
     values.sort();
     values
 }
 
-fn commit(set: &mut DeltaMap<String>) {
+fn commit(set: &mut StableIndexMap<String>) {
     set.committed = set.keys.clone();
 }
 
 #[test]
 fn three_sets_converge_after_add_and_remove_deltas() {
-    let mut a = DeltaMap::new(0);
-    let mut b = DeltaMap::new(0);
-    let mut c = DeltaMap::new(0);
+    let mut a = StableIndexMap::new(0);
+    let mut b = StableIndexMap::new(0);
+    let mut c = StableIndexMap::new(0);
 
     assert!(a.committed.is_empty());
     assert!(b.committed.is_empty());

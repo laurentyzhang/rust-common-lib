@@ -112,7 +112,7 @@ impl<'a> CrdtValue<'a> {
         }
     }
 
-    pub fn as_u64_set(&self) -> Option<&crate::collections::delta_set::DeltaMap<u64>> {
+    pub fn as_u64_set(&self) -> Option<&crate::collections::stable_index_map::StableIndexMap<u64>> {
         match self {
             Self::U64Set(value) => value.value(),
             _ => None,

@@ -1,6 +1,6 @@
 //! Pending changes of the set CRDT.
 
-use crate::collections::delta_set::DeltaMap;
+use crate::collections::stable_index_map::StableIndexMap;
 use std::collections::HashSet;
 use std::hash::Hash;
 
@@ -11,7 +11,7 @@ pub struct SetDelta<T>
 where
     T: Eq + Hash,
 {
-    pub(crate) added: DeltaMap<[u8; 16], T>,
+    pub(crate) added: StableIndexMap<[u8; 16], T>,
     pub(crate) removed: HashSet<T>,
 }
 
@@ -22,7 +22,7 @@ where
     /// Creates an empty delta.
     fn default() -> Self {
         Self {
-            added: DeltaMap::new(0),
+            added: StableIndexMap::new(0),
             removed: HashSet::new(),
         }
     }
