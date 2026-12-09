@@ -47,7 +47,7 @@ where
     S: IndexedSource<T>,
 {
     /// Returns the live element count, including pending additions and removals.
-    pub fn len(&self) -> Result<u64, S::Error> {
+    pub fn len(&mut self) -> Result<u64, S::Error> {
         let committed = self.entries.len()?;
         Ok(match &self.delta {
             Some(delta) => committed + delta.added.len() - delta.removed.len() as u64,
@@ -56,13 +56,13 @@ where
     }
 
     /// Returns the index span of the committed-plus-pending view, including holes.
-    pub fn span(&self) -> Result<u64, S::Error> {
+    pub fn span(&mut self) -> Result<u64, S::Error> {
         Ok(self.entries.len()? + self.delta.as_ref().map_or(0, |delta| delta.added.span()))
     }
 
     /// Reads index `i` in the committed-plus-pending view: committed entries first, then pending
     /// additions. Removed entries and cancelled additions read as holes (`None`).
-    pub fn get_at(&self, i: u64) -> Result<Option<T>, S::Error>
+    pub fn get_at(&mut self, i: u64) -> Result<Option<T>, S::Error>
     where
         T: Ord + Clone,
     {
@@ -79,7 +79,7 @@ where
 
     /// Returns whether `element` is a member of the committed-plus-pending view; additions are
     /// found by the element's ID.
-    pub fn contains(&self, element: &T) -> Result<bool, S::Error>
+    pub fn contains(&mut self, element: &T) -> Result<bool, S::Error>
     where
         T: Ord + Clone,
         U256: UintTryFrom<T>,
@@ -164,7 +164,6 @@ where
             self.entries.apply_delta(&removed, &added);
             // Drop holes at commit so committed indexes are always contiguous.
             self.entries.compact();
-            self.entries.snapshot();
         }
         self
     }

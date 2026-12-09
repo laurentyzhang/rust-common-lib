@@ -36,6 +36,21 @@ pub trait SlotStore {
     fn write(&mut self, owner: Address, key: U256, value: U256) -> Result<(), Self::Error>;
 }
 
+/// A borrowed store serves as one, so a type can hold `&mut T` without a lifetime of its own.
+impl<T: SlotStore> SlotStore for &mut T {
+    type Error = T::Error;
+
+    /// Reads through the borrowed store.
+    fn read(&mut self, owner: Address, key: U256) -> Result<U256, Self::Error> {
+        (**self).read(owner, key)
+    }
+
+    /// Writes through the borrowed store.
+    fn write(&mut self, owner: Address, key: U256, value: U256) -> Result<(), Self::Error> {
+        (**self).write(owner, key, value)
+    }
+}
+
 /// Takes a block's changes into a persistent store: `buffer` the candidates, `stage` (a
 /// placeholder), `commit` to prepare them and get the state root for consensus, then `flush` with
 /// consensus's answer. Nothing is written before `flush(true)`.

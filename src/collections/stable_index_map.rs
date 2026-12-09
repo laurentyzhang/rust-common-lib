@@ -23,12 +23,11 @@ use im::HashMap;
 pub struct StableIndexMap<K, V = K> {
     elements: Vec<Option<V>>,
     keys: im::HashMap<K, u64>,
-    committed: im::HashMap<K, u64>,
     sequence: u64,
     first_hole: Option<u64>, // Lowest index left empty by a removal.
 }
 
-/// Prints the slots, keys and snapshot.
+/// Prints the slots and keys.
 impl<K: std::fmt::Debug + std::hash::Hash + Eq, V: std::fmt::Debug> std::fmt::Debug
     for StableIndexMap<K, V>
 {
@@ -36,14 +35,13 @@ impl<K: std::fmt::Debug + std::hash::Hash + Eq, V: std::fmt::Debug> std::fmt::De
         f.debug_struct("StableIndexMap")
             .field("elements", &self.elements)
             .field("keys", &self.keys)
-            .field("committed", &self.committed)
             .field("sequence", &self.sequence)
             .field("first_hole", &self.first_hole)
             .finish()
     }
 }
 
-/// Compares the slots, keys and snapshot.
+/// Compares the slots and keys.
 impl<K, V> PartialEq for StableIndexMap<K, V>
 where
     K: Eq + std::hash::Hash,
@@ -52,7 +50,6 @@ where
     fn eq(&self, other: &Self) -> bool {
         self.elements == other.elements
             && self.keys == other.keys
-            && self.committed == other.committed
             && self.sequence == other.sequence
     }
 }
@@ -69,7 +66,6 @@ where
                 usize::try_from(reserved).expect("reserved capacity exceeds usize::MAX"),
             ),
             keys: HashMap::new(),
-            committed: HashMap::new(),
             sequence: 0,
             first_hole: None,
         }
@@ -80,10 +76,6 @@ where
     pub(crate) fn slots(&self) -> &[Option<V>] {
         &self.elements
     }
-    /// Returns whether the live keys differ from the last committed snapshot.
-    // fn is_dirty(&self) -> bool {
-    //     self.keys != self.committed
-    // }
 
     /// Iterates over live elements in insertion order, skipping removed slots.
     pub(crate) fn iter_live(&self) -> impl Iterator<Item = &V> {
@@ -148,36 +140,6 @@ where
     /// Returns the number of live elements, excluding holes left by removals.
     pub fn len(&self) -> u64 {
         u64::try_from(self.keys.len()).expect("key count exceeds u64::MAX")
-    }
-
-    /// Returns `(added, removed)` keys relative to the committed snapshot.
-    ///
-    /// The order of keys in either vector is unspecified.
-    pub fn diff(&self) -> (Vec<K>, Vec<K>)
-    where
-        K: Clone,
-    {
-        let added = self
-            .keys
-            .clone()
-            .relative_complement(self.committed.clone());
-
-        let removed = self
-            .committed
-            .clone()
-            .relative_complement(self.keys.clone());
-
-        let new_keys: Vec<K> = added.into_iter().map(|(key, _)| key).collect();
-        let removed_keys: Vec<K> = removed.into_iter().map(|(key, _)| key).collect();
-        (new_keys, removed_keys)
-    }
-
-    /// Records the current live keys as the committed snapshot.
-    pub(crate) fn snapshot(&mut self)
-    where
-        K: Clone,
-    {
-        self.committed = self.keys.clone();
     }
 }
 
@@ -244,7 +206,3 @@ where
 #[cfg(test)]
 #[path = "tests/stable_index_map.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "tests/stable_index_map_convergence.rs"]
-mod convergence_tests;

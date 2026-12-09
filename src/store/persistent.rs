@@ -78,7 +78,7 @@ pub struct PersistentStore<
     lifecycle: L,
     /// The concurrency layer over the physical store, shared with its other owners: what readers
     /// loaded from it since the last flush.
-    loaded: concurrent::Layer<Option<Arc<dyn PhysicalStore<K, V>>>, V>,
+    loaded: concurrent::LazyOverlay<Option<Arc<dyn PhysicalStore<K, V>>>, V>,
     /// Set while a commit reads only what the store holds; misses then load nothing.
     detached: AtomicBool,
 }
@@ -119,7 +119,7 @@ where
                 .collect(),
             hasher: DefaultHashBuilder::default(),
             lifecycle,
-            loaded: concurrent::Layer::new(physical_store, shards),
+            loaded: concurrent::LazyOverlay::new(physical_store, shards),
             detached: AtomicBool::new(false),
         }
     }

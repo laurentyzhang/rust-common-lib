@@ -162,7 +162,7 @@ where
     // waits and shared by all jobs through a concurrency layer, which gives them every CRDT's
     // pending changes as committed values. Each job copies only what it touches.
     let state = Arc::new(std::mem::take(&mut context.journaled_state.inner.state));
-    let view = self::parent(concurrent::Layer::<_, CrdtDelta>::new(
+    let view = self::parent(concurrent::LazyOverlay::<_, CrdtDelta>::new(
         StateDb::with_fallback(
             StateOverlay::new(state.clone(), StateOverlay::copy_balance_nonce),
             Some(parent),

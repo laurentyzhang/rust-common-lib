@@ -288,10 +288,10 @@ mod u256_set {
         CrdtDelta::U256Set(delta)
     }
 
-    /// Returns the set inside a U256-set value.
-    fn set<'a>(value: &'a CrdtValue<'_>) -> &'a Set<U256> {
+    /// Returns a copy of the set inside a U256-set value.
+    fn set(value: &CrdtValue<'_>) -> Set<U256> {
         match value {
-            CrdtValue::U256Set(set) => set,
+            CrdtValue::U256Set(set) => set.as_ref().clone(),
             _ => panic!("not a U256 set"),
         }
     }

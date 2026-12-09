@@ -41,24 +41,6 @@ fn remove_by_key_and_index_clears_elements() {
 }
 
 #[test]
-fn diff_reports_added_and_removed_keys() {
-    let mut set = StableIndexMap::new(0);
-    set.insert(key("alpha"), key("alpha"));
-    set.insert(key("beta"), key("beta"));
-    set.committed = set.keys.clone();
-
-    set.remove(&key("alpha"));
-    set.insert(key("gamma"), key("gamma"));
-
-    let (mut added, mut removed) = set.diff();
-    added.sort();
-    removed.sort();
-
-    assert_eq!(added, vec![key("gamma")]);
-    assert_eq!(removed, vec![key("alpha")]);
-}
-
-#[test]
 fn apply_delta_keeps_elements_and_keys_consistent() {
     let mut set = StableIndexMap::new(0);
     set.insert(key("alpha"), key("alpha"));

@@ -37,8 +37,10 @@ pub enum Cached {
     Index = 0x30,    // Elements in order, one per word.
     Position = 0x31, // Position + 1 of an element in Index.
     Indexed = 0x32,  // Marks the set as expanded.
-    Holes = 0x33,    // Removed elements of the levels above that keep their slots; read through
-                     // the pending changes, never stored.
+    // Removed elements of the levels above that keep their slots; read through the pending
+    // changes, never stored.
+    Holes = 0x33,
+    FirstRemoved = 0x34, // Lowest removed index + 1 of a TwoWayHashMap; 0 for none.
 }
 
 /// Converting a property to and from its key byte.

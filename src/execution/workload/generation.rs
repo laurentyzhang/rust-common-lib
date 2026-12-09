@@ -115,7 +115,7 @@ impl<Tx> Generation<Tx> {
 
         // Shared through a merging concurrency layer by the sequences and their multiprocessor
         // readers until they all end.
-        let state = Arc::new(concurrent::Layer::<_, CrdtDelta>::new(
+        let state = Arc::new(concurrent::LazyOverlay::<_, CrdtDelta>::new(
             state,
             self.sequences.len().max(1),
         ));
@@ -347,7 +347,7 @@ impl<Tx> Generation<Tx> {
     where
         Fallback: DatabaseRef + Send + Sync + std::fmt::Debug + 'static,
     {
-        let state = concurrent::Layer::<_, CrdtDelta>::new(state, 1);
+        let state = concurrent::LazyOverlay::<_, CrdtDelta>::new(state, 1);
         for (results, committed) in sequences {
             if !JobSequence::<Tx>::is_all_accepted(results) {
                 *committed = JobSequence::<Tx>::rebuild_sequence_state(results, &state)?;

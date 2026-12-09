@@ -767,7 +767,7 @@ fn nested_layers_read_each_levels_changes_over_the_level_below() {
     assert!(stage(&mut journal, set, 2, false));
     assert!(stage(&mut journal, set, 10, true));
     let outer =
-        concurrent::Layer::<_, CrdtDelta>::new(StateDb::new(journal.inner.state.clone()), 1);
+        concurrent::LazyOverlay::<_, CrdtDelta>::new(StateDb::new(journal.inner.state.clone()), 1);
 
     // Level 2 reads level 1 as committed: it removes 4 and level 1's 10, and adds 11.
     let mut child = StateDb::with_fallback(
@@ -796,7 +796,7 @@ fn nested_layers_read_each_levels_changes_over_the_level_below() {
     );
 
     // Through level 2's layer, a reader sees committed + level 1 + level 2.
-    let inner = concurrent::Layer::<_, CrdtDelta>::new(child, 1);
+    let inner = concurrent::LazyOverlay::<_, CrdtDelta>::new(child, 1);
     let mut reader = StateDb::with_fallback(
         StateOverlay::new(EvmState::default(), StateOverlay::copy_balance_nonce),
         Some(inner),

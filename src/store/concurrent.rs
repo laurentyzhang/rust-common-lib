@@ -15,7 +15,7 @@ use crate::store::persistent::Loadable;
 /// A layer over `fallback` holding entries of `V`, each loaded from it as `V` loads itself, split
 /// into shards, each a map behind its own lock: a hit takes its shard's read lock, a miss its write
 /// lock, so only one reader loads a key.
-pub struct Layer<DB, V: Loadable<DB>> {
+pub struct LazyOverlay<DB, V: Loadable<DB>> {
     /// Where misses load from.
     fallback: DB,
     /// The maps; a key lives in the shard its hash picks.
@@ -25,7 +25,7 @@ pub struct Layer<DB, V: Loadable<DB>> {
 }
 
 /// Construction, reads that load on a miss, and draining.
-impl<DB, V: Loadable<DB>> Layer<DB, V>
+impl<DB, V: Loadable<DB>> LazyOverlay<DB, V>
 where
     V::Key: Eq + Hash + Clone,
 {
@@ -98,10 +98,10 @@ where
 }
 
 /// A `Debug` that needs no bounds beyond the layer's own.
-impl<DB, V: Loadable<DB>> Debug for Layer<DB, V> {
+impl<DB, V: Loadable<DB>> Debug for LazyOverlay<DB, V> {
     /// Shows the shard count; the fallback and the entries have no useful `Debug`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Layer")
+        f.debug_struct("LazyOverlay")
             .field("shards", &self.shards.len())
             .finish_non_exhaustive()
     }
@@ -109,7 +109,7 @@ impl<DB, V: Loadable<DB>> Debug for Layer<DB, V> {
 
 /// Reads the fallback through the entries the layer holds, whatever they are: a slot `V` maps to
 /// an entry reads through it, anything else as the fallback holds it.
-impl<DB, V> DatabaseRef for Layer<DB, V>
+impl<DB, V> DatabaseRef for LazyOverlay<DB, V>
 where
     DB: DatabaseRef,
     DB::Error: Debug,
