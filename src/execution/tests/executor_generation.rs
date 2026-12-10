@@ -1272,8 +1272,26 @@ fn sequences_over_an_earlier_generations_delta_count_only_their_own() {
             .iter()
             .all(|raw| raw.verdict.decision == CommitDecision::Accepted)
     );
+    // The pending delta nets to +100 - 80.
+    let present = |key| {
+        committed[&contract]
+            .storage
+            .get(&key)
+            .map_or(U256::ZERO, |slot| slot.present_value())
+    };
+    let scalar = scalar::Scalar::decode::<U256>(
+        [
+            slots.min,
+            slots.max,
+            slots.value,
+            slots.pos_delta,
+            slots.neg_delta,
+        ]
+        .map(present),
+    )
+    .unwrap();
     assert_eq!(
-        committed[&contract].storage[&slots.neg_delta].present_value(),
-        U256::from(80)
+        scalar.delta,
+        Some(crate::crdt::state::DeltaOp::Add(U256::from(20)))
     );
 }

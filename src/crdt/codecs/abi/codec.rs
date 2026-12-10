@@ -29,3 +29,13 @@ impl Codec for I256 {
         Some(I256::from_raw(word))
     }
 }
+
+impl Codec for u64 {
+    fn to_word(self) -> U256 {
+        U256::from(self)
+    }
+
+    fn from_word(word: U256) -> Option<Self> {
+        u64::try_from(word).ok()
+    }
+}

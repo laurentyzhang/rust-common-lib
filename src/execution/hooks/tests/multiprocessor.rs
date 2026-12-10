@@ -425,9 +425,27 @@ fn jobs_over_a_pending_delta_count_only_their_own() {
             .iter()
             .all(|(success, _)| *success)
     );
+    // The pending delta nets to +100 - 80.
+    let present = |key| {
+        executed.state[&ORIGIN]
+            .storage
+            .get(&key)
+            .map_or(U256::ZERO, |slot| slot.present_value())
+    };
+    let scalar = crate::execution::scalar::Scalar::decode::<U256>(
+        [
+            slots.min,
+            slots.max,
+            slots.value,
+            slots.pos_delta,
+            slots.neg_delta,
+        ]
+        .map(present),
+    )
+    .unwrap();
     assert_eq!(
-        executed.state[&ORIGIN].storage[&slots.neg_delta].present_value(),
-        U256::from(80)
+        scalar.delta,
+        Some(crate::crdt::state::DeltaOp::Add(U256::from(20)))
     );
 }
 

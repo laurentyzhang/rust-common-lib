@@ -43,10 +43,10 @@ fn add_delta_does_not_change_value_until_applied() {
 fn apply_delta_adds_and_removes_entries() {
     let mut set = Set::default();
     set.add_delta(&delta(&[10, 20], &[])).unwrap();
-    set.apply_delta();
+    set.apply_delta().unwrap();
 
     set.add_delta(&delta(&[30], &[10])).unwrap();
-    set.apply_delta();
+    set.apply_delta().unwrap();
 
     let entries = set.value().unwrap();
     assert_eq!(entries.get(&10), None);
@@ -62,12 +62,13 @@ fn add_delta_accumulates_unique_entries() {
     set.add_delta(&delta(&[20, 30], &[30, 40])).unwrap();
 
     // Additions keep first-insertion order; duplicates are merged.
-    // Removing pending 30 leaves a hole; uncommitted 30 and 40 are not staged for removal.
+    // Removing pending 30 stages it for removal and it keeps its slot; absent 30 and 40 are not
+    // staged.
     let pending = set.delta.as_ref().unwrap();
-    assert_eq!(pending.added.slots(), &[Some(10), Some(20), None]);
-    assert!(pending.removed.is_empty());
+    assert_eq!(pending.added.slots(), &[Some(10), Some(20), Some(30)]);
+    assert_eq!(pending.removed, [30].into());
 
-    set.apply_delta();
+    set.apply_delta().unwrap();
     let entries = set.value().unwrap();
     assert_eq!(entries.get(&10), Some(&10));
     assert_eq!(entries.get(&20), Some(&20));
@@ -103,7 +104,7 @@ fn compare_uses_operation_count_and_places_none_last() {
 fn committed(elements: &[u64]) -> Set<u64> {
     let mut set = Set::default();
     set.add_delta(&delta(elements, &[])).unwrap();
-    set.apply_delta();
+    set.apply_delta().unwrap();
     set
 }
 
@@ -131,20 +132,25 @@ fn removing_pending_addition_leaves_hole_and_absent_removal_is_noop() {
     assert!(set.add_delta(&delta(&[], &[5])).unwrap());
     assert!(!set.add_delta(&delta(&[], &[6])).unwrap());
 
+    // The removed addition keeps its slot, staged for removal, and reads as a hole.
     let pending = set.delta.as_ref().unwrap();
-    assert_eq!(pending.added.slots(), &[None]);
-    assert!(pending.removed.is_empty());
+    assert_eq!(pending.added.slots(), &[Some(5)]);
+    assert_eq!(pending.removed, [5].into());
+    assert_eq!(set.get_at(0).unwrap(), None);
 
-    // Re-adding a cancelled element appends it at a new position.
+    // Re-adding it only cancels its removal, restoring it in its slot.
     assert!(set.add_delta(&delta(&[5], &[])).unwrap());
-    assert_eq!(set.delta.as_ref().unwrap().added.slots(), &[None, Some(5)]);
+    let pending = set.delta.as_ref().unwrap();
+    assert_eq!(pending.added.slots(), &[Some(5)]);
+    assert!(pending.removed.is_empty());
+    assert_eq!(set.get_at(0).unwrap(), Some(5));
 }
 
 #[test]
 fn apply_delta_compacts_committed_entries() {
     let mut set = committed(&[1, 2, 3]);
     set.add_delta(&delta(&[4], &[2])).unwrap();
-    set.apply_delta();
+    set.apply_delta().unwrap();
 
     let entries = set.value().unwrap();
     assert_eq!(entries.span(), 3);
@@ -178,7 +184,7 @@ fn get_at_reads_committed_then_pending_with_holes() {
 fn equal_base_ignores_pending_changes() {
     let mut committed = Set::<u64>::default();
     committed.add_delta(&delta(&[1, 2], &[])).unwrap();
-    committed.apply_delta();
+    committed.apply_delta().unwrap();
     let mut adding = committed.clone();
     adding.add_delta(&delta(&[3], &[])).unwrap();
     let mut removing = committed.clone();
@@ -194,18 +200,18 @@ fn equal_base_ignores_pending_changes() {
 fn equal_base_compares_the_committed_entries() {
     let mut committed = Set::<u64>::default();
     committed.add_delta(&delta(&[1], &[])).unwrap();
-    committed.apply_delta();
+    committed.apply_delta().unwrap();
     let mut pending = Set::<u64>::default();
     pending.add_delta(&delta(&[1], &[])).unwrap();
 
     // The same element, committed on one side and only pending on the other.
     assert!(!committed.equal_base(&pending));
-    pending.apply_delta();
+    pending.apply_delta().unwrap();
     assert!(committed.equal_base(&pending));
 
     let mut other = Set::<u64>::default();
     other.add_delta(&delta(&[2], &[])).unwrap();
-    other.apply_delta();
+    other.apply_delta().unwrap();
     assert!(!committed.equal_base(&other));
 }
 
@@ -213,9 +219,9 @@ fn equal_base_compares_the_committed_entries() {
 fn equal_base_holds_for_sets_emptied_by_removals() {
     let mut emptied = Set::<u64>::default();
     emptied.add_delta(&delta(&[1], &[])).unwrap();
-    emptied.apply_delta();
+    emptied.apply_delta().unwrap();
     emptied.add_delta(&delta(&[], &[1])).unwrap();
-    emptied.apply_delta();
+    emptied.apply_delta().unwrap();
 
     assert!(emptied.equal_base(&Set::default()));
 }

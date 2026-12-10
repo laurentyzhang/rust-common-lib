@@ -1,12 +1,13 @@
 use crate::crdt;
+use crate::crdt::codecs::abi::{self, Codec as _};
 use crate::crdt::state::NumericError;
+use crate::execution::scalar;
+use crate::namespace::Namespace;
 use crate::store::key::Key;
 use crate::{
     crdt::{
         Crdt, Scalar,
-        state::{
-            CrdtDelta, CrdtValue, DeltaOp, Status, Tracked, status::Tag, value::ValueSnapshots,
-        },
+        state::{DeltaOp, Status, Tracked, op::Operations, status::Tag, value::ValueSnapshots},
     },
     execution::output::ExecutionOutput,
     orchestrator::{
@@ -34,19 +35,115 @@ fn pairs<K>(verdicts: &[CommitVerdict<K>]) -> BTreeSet<(ID, ID)> {
         .collect()
 }
 
-pub(super) fn transition(
+/// The Value key of the user scalar `instance` in `namespace`.
+fn scalar_key(namespace: Namespace, instance: u8) -> Key {
+    Key::Storage(
+        Address::ZERO,
+        scalar::KeyCodec::encode(
+            namespace,
+            scalar::Flag::User,
+            scalar::Property::Value as u8,
+            Address::repeat_byte(instance),
+        ),
+    )
+}
+
+/// The Max key of the scalar whose Value key is `key`.
+fn max_key(key: &Key) -> Key {
+    let Key::Storage(owner, slot) = *key else {
+        unreachable!("a scalar key is a storage key")
+    };
+    Key::Storage(owner, scalar::Scalar::new(slot).max)
+}
+
+/// The records job `global` leaves on the scalar at `key`, as a job result exports them: the five
+/// slots end holding `scalar`'s bounds, value and delta, and start holding its bounds and value
+/// without the delta, or zero when `created`. `read` also reads the scalar.
+fn scalar_job<T: abi::Codec>(
     global: u64,
-    key: u64,
-    data: Tracked<CrdtValue<'static>, CrdtValue<'static>>,
-) -> ExecutionOutput<Key, Tracked<Status, Status>> {
-    let snapshots = crate::crdt::state::status::reduce_to_statuses(&data.value);
-    ExecutionOutput {
-        id: job_id(global),
-        key: Key::Block(key),
-        gas_used: 0,
-        accumulated_gas: 0,
-        data: data.clone_with_states(snapshots),
+    key: &Key,
+    scalar: &Scalar<T>,
+    created: bool,
+    read: bool,
+) -> Vec<Record>
+where
+    T::Magnitude: abi::Codec,
+{
+    let Key::Storage(owner, slot) = *key else {
+        unreachable!("a scalar key is a storage key")
+    };
+    let slots = scalar::Scalar::new(slot);
+    let (pos, neg) = match scalar.delta {
+        Some(DeltaOp::Add(magnitude)) => (magnitude.to_word(), U256::ZERO),
+        Some(DeltaOp::Sub(magnitude)) => (U256::ZERO, magnitude.to_word()),
+        None => (U256::ZERO, U256::ZERO),
+    };
+    let after = [
+        scalar.min.to_word(),
+        scalar.max.to_word(),
+        scalar.value.to_word(),
+        pos,
+        neg,
+    ];
+    let before = if created {
+        [U256::ZERO; 5]
+    } else {
+        [after[0], after[1], after[2], U256::ZERO, U256::ZERO]
+    };
+    let changed = before != after;
+    let status = |word: U256| {
+        if word.is_zero() {
+            Status::Tag(Tag::Missing)
+        } else {
+            Status::Value(word)
+        }
+    };
+    [
+        slots.min,
+        slots.max,
+        slots.value,
+        slots.pos_delta,
+        slots.neg_delta,
+    ]
+    .into_iter()
+    .zip(before.into_iter().zip(after))
+    .map(|(slot, (before, after))| {
+        let mut operations = Operations::default();
+        if slot == slots.value {
+            if changed {
+                operations.deltas = 1.into();
+            }
+            if read {
+                operations.reads = 1.into();
+            }
+        } else if before != after {
+            operations.deltas = 1.into();
+        }
+        ExecutionOutput {
+            id: job_id(global),
+            key: Key::Storage(owner, slot),
+            gas_used: 0,
+            accumulated_gas: 0,
+            data: Tracked {
+                value: ValueSnapshots {
+                    original: status(before),
+                    current: status(after),
+                },
+                operations,
+            },
+        }
+    })
+    .collect()
+}
+
+/// Gives every record of a job the same ID coordinates and gas.
+fn with_id(mut records: Vec<Record>, sequence: u64, job: u64, gas_used: u64) -> Vec<Record> {
+    for record in &mut records {
+        record.id.sequence = sequence;
+        record.id.job = job;
+        record.gas_used = gas_used;
     }
+    records
 }
 
 fn record(
@@ -56,10 +153,9 @@ fn record(
     key: u64,
     gas_used: u64,
 ) -> ExecutionOutput<Key, Tracked<Status, Status>> {
-    let mut data = Tracked::new_owned_existing(CrdtValue::from(Scalar::<U256>::default()));
-    assert!(data.get().is_some());
-    data.add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(1))))
-        .unwrap();
+    let mut operations = Operations::default();
+    operations.reads = 1.into();
+    operations.deltas = 1.into();
     ExecutionOutput {
         id: ID {
             block: 0,
@@ -71,10 +167,13 @@ fn record(
         key: Key::Block(key),
         gas_used,
         accumulated_gas: 0,
-        data: data.clone_with_states(ValueSnapshots {
-            original: Status::Tag(Tag::Stripped),
-            current: Status::Tag(Tag::Stripped),
-        }),
+        data: Tracked {
+            value: ValueSnapshots {
+                original: Status::Tag(Tag::Stripped),
+                current: Status::Tag(Tag::Stripped),
+            },
+            operations,
+        },
     }
 }
 
@@ -155,30 +254,22 @@ fn reports_every_conflicting_pair() {
 
 #[test]
 fn checks_numeric_bounds_across_multiple_imports() {
-    let mut records = Vec::new();
+    let key = scalar_key(Namespace::U256, 7);
+    let mut jobs = Vec::new();
     for (index, (delta, gas)) in [(1, 1), (6, 1), (7, 20), (8, 10)].into_iter().enumerate() {
         let id = index as u64 + 1;
-        let scalar = Scalar::<U256>::new(U256::ZERO, U256::from(10)).unwrap();
-        let mut data = Tracked::new_owned_existing(CrdtValue::from(scalar));
-        data.add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(delta))))
-            .unwrap();
-        records.push(ExecutionOutput {
-            id: ID {
-                sequence: index as u64,
-                ..ID::new(0, id)
-            },
-            key: Key::Block(7),
-            gas_used: gas,
-            accumulated_gas: 0,
-            data: data.clone_with_states(ValueSnapshots {
-                original: Status::Tag(Tag::Stripped),
-                current: Status::Value(data.current().clone().into_owned()),
-            }),
-        });
+        let mut scalar = Scalar::<U256>::new(U256::ZERO, U256::from(10)).unwrap();
+        scalar.add_delta(&DeltaOp::Add(U256::from(delta))).unwrap();
+        jobs.push(with_id(
+            scalar_job(id, &key, &scalar, false, false),
+            index as u64,
+            0,
+            gas,
+        ));
     }
     let mut checker = ConflictDetector::new();
-    for record in records {
-        checker.import(vec![record]);
+    for job in jobs {
+        checker.import(job);
     }
     let result = checker.check();
     assert_eq!(
@@ -291,34 +382,44 @@ fn numeric_checks_use_job_differences_and_independent_directions() {
                         }
                         std::cmp::Ordering::Equal => None,
                     };
-                    let scalar = if signed {
-                        CrdtValue::from(Scalar::<I256> {
+                    let job_records = if signed {
+                        let scalar = Scalar::<I256> {
                             value: I256::unchecked_from(base),
                             delta,
                             min: I256::ZERO,
                             max: I256::unchecked_from(upper),
-                        })
+                        };
+                        scalar_job(
+                            global,
+                            &scalar_key(Namespace::I256, 7),
+                            &scalar,
+                            false,
+                            false,
+                        )
                     } else {
-                        CrdtValue::from(Scalar::<U256> {
+                        let scalar = Scalar::<U256> {
                             value: U256::from(base as u64),
                             delta,
                             min: U256::ZERO,
                             max: U256::from(upper as u64),
-                        })
+                        };
+                        scalar_job(
+                            global,
+                            &scalar_key(Namespace::U256, 7),
+                            &scalar,
+                            false,
+                            false,
+                        )
                     };
-                    let mut record = transition(global, 7, Tracked::new_owned_existing(scalar));
-                    record.id.sequence = sequence;
-                    record.id.job = job;
-                    record.gas_used = 100 - global;
-                    records.push(record);
+                    records.push(with_id(job_records, sequence, job, 100 - global));
                 }
 
                 if reverse {
                     records.reverse();
                 }
                 let mut checker = ConflictDetector::new();
-                for record in records {
-                    checker.import(vec![record]);
+                for job in records {
+                    checker.import(job);
                 }
                 let result = checker.check();
                 assert_eq!(result.len(), jobs.len(), "{name}, signed {signed}");
@@ -412,28 +513,38 @@ fn detection_order_ignores_accumulated_gas() {
 
 type Record = ExecutionOutput<Key, Tracked<Status, Status>>;
 
-fn combined_records() -> Vec<Record> {
-    let unsigned = CrdtValue::from(Scalar::<U256>::default());
-    let signed = CrdtValue::from(
-        Scalar::<I256>::new(I256::unchecked_from(-5), I256::unchecked_from(5)).unwrap(),
-    );
-    let mut deleter = Tracked::new_owned_existing(unsigned.clone());
-    deleter.remove().unwrap();
-    let mut reader = Tracked::new_owned_existing(unsigned);
-    assert!(reader.get().is_some());
-    let mut first_delta = Tracked::new_owned_existing(signed.clone());
-    first_delta
-        .add_delta(CrdtDelta::I256(DeltaOp::Add(U256::from(3))))
-        .unwrap();
-    let mut second_delta = Tracked::new_owned_existing(signed);
-    second_delta
-        .add_delta(CrdtDelta::I256(DeltaOp::Add(U256::from(4))))
-        .unwrap();
+/// The signed scalar the combined records add to.
+fn combined_key() -> Key {
+    scalar_key(Namespace::I256, 20)
+}
+
+/// Each job's records: a read and a removal of key 10, and two additions to a signed scalar
+/// bounded by `[-5, 5]` whose sum breaks its upper bound.
+fn combined_records() -> Vec<Vec<Record>> {
+    let access = |global: u64, current: Tag, reads: u32, removes: u32| {
+        let mut operations = Operations::default();
+        operations.reads = reads.into();
+        operations.removes = removes.into();
+        ExecutionOutput {
+            id: job_id(global),
+            key: Key::Block(10),
+            gas_used: 0,
+            accumulated_gas: 0,
+            data: Tracked {
+                value: ValueSnapshots {
+                    original: Status::Tag(Tag::Stripped),
+                    current: Status::Tag(current),
+                },
+                operations,
+            },
+        }
+    };
+    let signed = Scalar::<I256>::new(I256::unchecked_from(-5), I256::unchecked_from(5)).unwrap();
     vec![
-        transition(30, 10, reader),
-        transition(20, 20, second_delta),
-        transition(11, 10, deleter),
-        transition(5, 20, first_delta),
+        vec![access(30, Tag::Stripped, 1, 0)],
+        adding(&combined_key(), &signed, delta(4), 20, false, false),
+        vec![access(11, Tag::Deleted, 0, 1)],
+        adding(&combined_key(), &signed, delta(3), 5, false, false),
     ]
 }
 
@@ -445,8 +556,8 @@ fn combines_access_and_numeric_rejections_sorted_by_transaction_id() {
             records.reverse();
         }
         let mut detector = ConflictDetector::new();
-        for record in records {
-            detector.import(vec![record]);
+        for job in records {
+            detector.import(job);
         }
         let result = detector.check();
         assert_eq!(
@@ -471,12 +582,10 @@ fn combines_access_and_numeric_rejections_sorted_by_transaction_id() {
             [(
                 _,
                 Reason::NumericError(
-                    Key::Block(20),
+                    key,
                     crdt::Error::I256(NumericError::UpperBound(_))
-                        | crdt::Error::U256(NumericError::UpperBound(_))
-                        | crdt::Error::U64(NumericError::UpperBound(_))
                 )
-            )]
+            )] if *key == combined_key()
         ));
         assert_eq!(result[3].decision, CommitDecision::Rejected);
         let CommitVerdict { conflicts, .. } = &result[3];
@@ -500,7 +609,7 @@ fn combines_access_and_numeric_rejections_sorted_by_transaction_id() {
 
 #[test]
 fn verdict_helpers_preserve_full_job_ids() {
-    let mut records = combined_records();
+    let mut records: Vec<_> = combined_records().into_iter().flatten().collect();
     for record in &mut records {
         record.id.block = 42;
         record.id.generation = 7;
@@ -526,21 +635,11 @@ fn verdict_helpers_preserve_full_job_ids() {
 
 #[test]
 fn preserves_access_and_numeric_reasons_for_the_same_job() {
-    let value = CrdtValue::from(
-        Scalar::<I256>::new(I256::unchecked_from(-5), I256::unchecked_from(5)).unwrap(),
-    );
-    let mut first = Tracked::new_owned_existing(value.clone());
-    first
-        .add_delta(CrdtDelta::I256(DeltaOp::Add(U256::from(3))))
-        .unwrap();
-    let mut second = Tracked::new_owned_existing(value);
-    assert!(second.get().is_some());
-    second
-        .add_delta(CrdtDelta::I256(DeltaOp::Add(U256::from(4))))
-        .unwrap();
+    let key = scalar_key(Namespace::I256, 7);
+    let value = Scalar::<I256>::new(I256::unchecked_from(-5), I256::unchecked_from(5)).unwrap();
     let mut detector = ConflictDetector::new();
-    detector.import(vec![transition(2, 7, second)]);
-    detector.import(vec![transition(1, 7, first)]);
+    detector.import(adding(&key, &value, delta(4), 2, false, true));
+    detector.import(adding(&key, &value, delta(3), 1, false, false));
     let result = detector.check();
     assert_eq!(
         accepted_ids(&result)
@@ -562,51 +661,68 @@ fn preserves_access_and_numeric_reasons_for_the_same_job() {
     assert_eq!(conflicts.len(), 2);
     assert!(conflicts.iter().any(|(_, reason)| matches!(
         reason,
-        Reason::AccessConflict(Key::Block(7), AccessConflict::ReadConflict(_))
+        Reason::AccessConflict(conflicting, AccessConflict::ReadConflict(_)) if *conflicting == key
     )));
     assert!(conflicts.iter().any(|(_, reason)| matches!(
         reason,
-        Reason::NumericError(
-            Key::Block(7),
-            crdt::Error::I256(NumericError::UpperBound(_))
-                | crdt::Error::U256(NumericError::UpperBound(_))
-                | crdt::Error::U64(NumericError::UpperBound(_))
-        )
+        Reason::NumericError(conflicting, crdt::Error::I256(NumericError::UpperBound(_)))
+            if *conflicting == key
     )));
 }
 
 #[test]
 fn single_sequence_is_accepted_without_checks_and_consumes_the_batch() {
-    for (value, first_delta, second_delta) in [
+    let signed = scalar_key(Namespace::I256, 7);
+    let unsigned = scalar_key(Namespace::U256, 7);
+    for (first, second) in [
         (
-            CrdtValue::from(Scalar::<I256>::default()),
-            CrdtDelta::I256(DeltaOp::Add(U256::MAX >> 1)),
-            CrdtDelta::I256(DeltaOp::Add(U256::from(1))),
+            adding(
+                &signed,
+                &Scalar::<I256>::default(),
+                DeltaOp::Add(U256::MAX >> 1),
+                9,
+                false,
+                false,
+            ),
+            adding(
+                &signed,
+                &Scalar::<I256>::default(),
+                delta(1),
+                3,
+                false,
+                false,
+            ),
         ),
         (
-            CrdtValue::from(Scalar::<U256>::default()),
-            CrdtDelta::U256(DeltaOp::Add(U256::MAX)),
-            CrdtDelta::U256(DeltaOp::Add(U256::from(1))),
+            adding(
+                &unsigned,
+                &Scalar::<U256>::default(),
+                DeltaOp::Add(U256::MAX),
+                9,
+                false,
+                false,
+            ),
+            adding(
+                &unsigned,
+                &Scalar::<U256>::default(),
+                delta(1),
+                3,
+                false,
+                false,
+            ),
         ),
     ] {
-        let mut first = Tracked::new_owned_existing(value.clone());
-        first.add_delta(first_delta).unwrap();
-        let mut second = Tracked::new_owned_existing(value);
-        second.add_delta(second_delta).unwrap();
-        let mut first = transition(9, 7, first);
-        first.id.sequence = 0;
-        let mut second = transition(3, 7, second);
-        second.id.sequence = 0;
-        second.id.job = 1;
-        let ids = vec![second.id, first.id];
+        let first = with_id(first, 0, 0, 0);
+        let second = with_id(second, 0, 1, 0);
+        let ids = vec![second[0].id, first[0].id];
         let mut detector = ConflictDetector::new();
-        detector.import(vec![first, second]);
+        detector.import(first.into_iter().chain(second).collect());
         let verdicts = detector.check();
         assert_eq!(accepted_ids(&verdicts), ids);
         assert!(verdicts.iter().all(|verdict| verdict.conflicts.is_empty()));
         assert!(detector.check().is_empty());
 
-        detector.import(combined_records());
+        detector.import(combined_records().into_iter().flatten().collect());
         let verdicts = detector.check();
         assert_eq!(
             rejected_ids(&verdicts)
@@ -624,7 +740,7 @@ fn consumes_both_stages_and_accepts_a_fresh_batch() {
     let mut detector = ConflictDetector::new();
     assert!(detector.check().is_empty());
     for _ in 0..2 {
-        detector.import(combined_records());
+        detector.import(combined_records().into_iter().flatten().collect());
         let result = detector.check();
         assert_eq!(
             rejected_ids(&result)
@@ -638,27 +754,29 @@ fn consumes_both_stages_and_accepts_a_fresh_batch() {
 }
 #[test]
 fn numeric_reads_remain_visible_to_access_detection() {
-    for (value, delta) in [
-        (
-            CrdtValue::from(Scalar::<I256>::default()),
-            CrdtDelta::I256(DeltaOp::Add(U256::from(1))),
-        ),
-        (
-            CrdtValue::from(Scalar::<U256>::default()),
-            CrdtDelta::U256(DeltaOp::Add(U256::from(1))),
-        ),
-        (
-            CrdtValue::from(Scalar::<U256>::default()),
-            CrdtDelta::U256(DeltaOp::Add(U256::from(1))),
-        ),
+    /// A read of a scalar of `namespace` (job 1) and an addition to it (job 2).
+    fn reader_and_writer<T: abi::Codec>(
+        namespace: Namespace,
+        delta: DeltaOp<T::Magnitude>,
+    ) -> (Key, Vec<Record>, Vec<Record>)
+    where
+        T::Magnitude: abi::Codec,
+    {
+        let key = scalar_key(namespace, 7);
+        let value = Scalar::<T>::default();
+        let reader = scalar_job(1, &key, &value, false, true);
+        let writer = adding(&key, &value, delta, 2, false, false);
+        (key, reader, writer)
+    }
+
+    for (key, reader, writer) in [
+        reader_and_writer::<I256>(Namespace::I256, delta(1)),
+        reader_and_writer::<U256>(Namespace::U256, delta(1)),
+        reader_and_writer::<u64>(Namespace::U64, DeltaOp::Add(1)),
     ] {
-        let mut reader = Tracked::new_owned_existing(value.clone());
-        assert!(reader.get().is_some());
-        let mut writer = Tracked::new_owned_existing(value);
-        writer.add_delta(delta).unwrap();
         let mut detector = ConflictDetector::new();
-        detector.import(vec![transition(2, 7, writer)]);
-        detector.import(vec![transition(1, 7, reader)]);
+        detector.import(writer);
+        detector.import(reader);
         let result = detector.check();
         assert_eq!(
             rejected_ids(&result)
@@ -681,66 +799,78 @@ fn numeric_reads_remain_visible_to_access_detection() {
             conflicts.as_slice(),
             [(
                 _,
-                Reason::AccessConflict(Key::Block(7), AccessConflict::ReadConflict(_))
-            )]
+                Reason::AccessConflict(conflicting, AccessConflict::ReadConflict(_))
+            )] if *conflicting == key
         ));
     }
 }
 
 #[test]
 fn numeric_overflow_and_underflow_reach_the_checker_for_every_numeric_type() {
-    let mut u64_base = Scalar::<U256>::default();
-    u64_base.add_delta(&DeltaOp::Add(U256::from(10))).unwrap();
-    u64_base.apply_delta();
-    let mut u256_base = Scalar::<U256>::default();
-    u256_base.add_delta(&DeltaOp::Add(U256::from(10))).unwrap();
-    u256_base.apply_delta();
+    /// Two additions to a scalar of `namespace` holding `value`: jobs 1 and 2.
+    fn pair<T: abi::Codec>(
+        namespace: Namespace,
+        value: T,
+        first: DeltaOp<T::Magnitude>,
+        second: DeltaOp<T::Magnitude>,
+    ) -> (Key, Vec<Record>, Vec<Record>)
+    where
+        T::Magnitude: abi::Codec,
+    {
+        let key = scalar_key(namespace, 7);
+        let value = Scalar::<T> {
+            value,
+            ..Default::default()
+        };
+        let first = adding(&key, &value, first, 1, false, false);
+        let second = adding(&key, &value, second, 2, false, false);
+        (key, first, second)
+    }
 
-    for (value, first_delta, second_delta, underflow) in [
+    for ((key, first, second), underflow) in [
         (
-            CrdtValue::from(Scalar::<I256>::default()),
-            CrdtDelta::I256(DeltaOp::Add(U256::from(1))),
-            CrdtDelta::I256(DeltaOp::Add(U256::MAX >> 1)),
+            pair::<I256>(
+                Namespace::I256,
+                I256::ZERO,
+                delta(1),
+                DeltaOp::Add(U256::MAX >> 1),
+            ),
             false,
         ),
         (
-            CrdtValue::from(Scalar::<I256>::default()),
-            CrdtDelta::I256(DeltaOp::Sub((U256::from(1) << 255) - U256::from(1))),
-            CrdtDelta::I256(DeltaOp::Sub(U256::from(2))),
+            pair::<I256>(
+                Namespace::I256,
+                I256::ZERO,
+                DeltaOp::Sub((U256::from(1) << 255) - U256::from(1)),
+                delta(-2),
+            ),
             true,
         ),
         (
-            CrdtValue::from(Scalar::<U256>::default()),
-            CrdtDelta::U256(DeltaOp::Add(U256::from(1))),
-            CrdtDelta::U256(DeltaOp::Add(U256::MAX)),
+            pair::<U256>(
+                Namespace::U256,
+                U256::ZERO,
+                delta(1),
+                DeltaOp::Add(U256::MAX),
+            ),
             false,
         ),
         (
-            CrdtValue::from(u64_base),
-            CrdtDelta::U256(DeltaOp::Sub(U256::from(6))),
-            CrdtDelta::U256(DeltaOp::Sub(U256::from(5))),
+            pair::<U256>(Namespace::U256, U256::from(10), delta(-6), delta(-5)),
             true,
         ),
         (
-            CrdtValue::from(Scalar::<U256>::default()),
-            CrdtDelta::U256(DeltaOp::Add(U256::from(1))),
-            CrdtDelta::U256(DeltaOp::Add(U256::MAX)),
+            pair::<u64>(Namespace::U64, 0, DeltaOp::Add(1), DeltaOp::Add(u64::MAX)),
             false,
         ),
         (
-            CrdtValue::from(u256_base),
-            CrdtDelta::U256(DeltaOp::Sub(U256::from(6))),
-            CrdtDelta::U256(DeltaOp::Sub(U256::from(5))),
+            pair::<u64>(Namespace::U64, 10, DeltaOp::Sub(6), DeltaOp::Sub(5)),
             true,
         ),
     ] {
-        let mut first = Tracked::new_owned_existing(value.clone());
-        first.add_delta(first_delta).unwrap();
-        let mut second = Tracked::new_owned_existing(value);
-        second.add_delta(second_delta).unwrap();
         let mut detector = ConflictDetector::new();
-        detector.import(vec![transition(2, 7, second)]);
-        detector.import(vec![transition(1, 7, first)]);
+        detector.import(second);
+        detector.import(first);
         let result = detector.check();
         assert_eq!(
             rejected_ids(&result)
@@ -753,23 +883,23 @@ fn numeric_overflow_and_underflow_reach_the_checker_for_every_numeric_type() {
         let CommitVerdict { conflicts, .. } = &result[1];
         if underflow {
             assert!(matches!(
-                conflicts[0].1,
+                &conflicts[0].1,
                 Reason::NumericError(
-                    Key::Block(7),
+                    conflicting,
                     crdt::Error::I256(NumericError::Underflow(_))
                         | crdt::Error::U256(NumericError::Underflow(_))
                         | crdt::Error::U64(NumericError::Underflow(_))
-                )
+                ) if *conflicting == key
             ));
         } else {
             assert!(matches!(
-                conflicts[0].1,
+                &conflicts[0].1,
                 Reason::NumericError(
-                    Key::Block(7),
+                    conflicting,
                     crdt::Error::I256(NumericError::Overflow(_))
                         | crdt::Error::U256(NumericError::Overflow(_))
                         | crdt::Error::U64(NumericError::Overflow(_))
-                )
+                ) if *conflicting == key
             ));
         }
     }
@@ -981,26 +1111,50 @@ fn has_creation_conflict(verdicts: &[CommitVerdict<Key>], key: &Key) -> bool {
 /// whatever the deltas.
 #[test]
 fn concurrent_deltas_to_a_new_scalar_do_not_conflict() {
-    for (value, first_delta, second_delta) in [
+    let unsigned = scalar_key(Namespace::U256, 7);
+    let signed = scalar_key(Namespace::I256, 7);
+    for (first, second) in [
         (
-            CrdtValue::from(Scalar::<U256>::default()),
-            CrdtDelta::U256(DeltaOp::Add(U256::from(3))),
-            CrdtDelta::U256(DeltaOp::Add(U256::from(5))),
+            adding(
+                &unsigned,
+                &Scalar::<U256>::default(),
+                delta(3),
+                1,
+                true,
+                false,
+            ),
+            adding(
+                &unsigned,
+                &Scalar::<U256>::default(),
+                delta(5),
+                2,
+                true,
+                false,
+            ),
         ),
         (
-            CrdtValue::from(Scalar::<I256>::default()),
-            CrdtDelta::I256(DeltaOp::Add(U256::from(3))),
-            CrdtDelta::I256(DeltaOp::Sub(U256::from(5))),
+            adding(
+                &signed,
+                &Scalar::<I256>::default(),
+                delta(3),
+                1,
+                true,
+                false,
+            ),
+            adding(
+                &signed,
+                &Scalar::<I256>::default(),
+                delta(-5),
+                2,
+                true,
+                false,
+            ),
         ),
     ] {
-        let mut first = Tracked::new_owned(value.clone());
-        first.add_delta(first_delta).unwrap();
-        let mut second = Tracked::new_owned(value);
-        second.add_delta(second_delta).unwrap();
-        let (first, second) = (transition(1, 7, first), transition(2, 7, second));
-        assert!(first.data.is_newly_created() && second.data.is_newly_created());
+        assert!(first.iter().any(|record| record.data.is_newly_created()));
+        assert!(second.iter().any(|record| record.data.is_newly_created()));
 
-        let verdicts = verdicts_of(vec![first, second]);
+        let verdicts = verdicts_of(first.into_iter().chain(second).collect());
 
         assert!(rejected_ids(&verdicts).is_empty());
         assert!(verdicts.iter().all(|verdict| verdict.conflicts.is_empty()));
@@ -1011,39 +1165,43 @@ fn concurrent_deltas_to_a_new_scalar_do_not_conflict() {
 /// rejected even though both only add deltas.
 #[test]
 fn new_scalars_with_different_bounds_conflict() {
+    let key = scalar_key(Namespace::U256, 7);
     let created = |max: u64, id: u64| {
         let scalar = Scalar::<U256>::new(U256::ZERO, U256::from(max)).unwrap();
-        let mut record = Tracked::new_owned(CrdtValue::from(scalar));
-        record
-            .add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(3))))
-            .unwrap();
-        transition(id, 7, record)
+        adding(&key, &scalar, delta(3), id, true, false)
     };
 
-    let verdicts = verdicts_of(vec![created(100, 1), created(200, 2)]);
+    let verdicts = verdicts_of(
+        [created(100, 1), created(200, 2)]
+            .into_iter()
+            .flatten()
+            .collect(),
+    );
 
     assert_eq!(rejected_ids(&verdicts).len(), 1);
-    assert!(has_creation_conflict(&verdicts, &Key::Block(7)));
+    assert!(has_creation_conflict(&verdicts, &max_key(&key)));
 }
 
 /// Two sequences create the same scalar with different values and add the same delta: the bases
 /// disagree, so one is rejected.
 #[test]
 fn new_scalars_with_different_values_conflict() {
+    let key = scalar_key(Namespace::U256, 7);
     let created = |value: u64, id: u64| {
         let scalar =
             Scalar::<U256>::with_delta(U256::from(value), DeltaOp::Add(U256::ZERO)).unwrap();
-        let mut record = Tracked::new_owned(CrdtValue::from(scalar));
-        record
-            .add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(1))))
-            .unwrap();
-        transition(id, 7, record)
+        adding(&key, &scalar, delta(1), id, true, false)
     };
 
-    let verdicts = verdicts_of(vec![created(3, 1), created(5, 2)]);
+    let verdicts = verdicts_of(
+        [created(3, 1), created(5, 2)]
+            .into_iter()
+            .flatten()
+            .collect(),
+    );
 
     assert_eq!(rejected_ids(&verdicts).len(), 1);
-    assert!(has_creation_conflict(&verdicts, &Key::Block(7)));
+    assert!(has_creation_conflict(&verdicts, &key));
 }
 
 /// Two sequences create the same delta key with different values: a delta key's values don't
@@ -1051,16 +1209,23 @@ fn new_scalars_with_different_values_conflict() {
 #[test]
 fn new_delta_key_values_do_not_conflict() {
     let balance = Key::balance(Address::repeat_byte(1));
+    // A new account's balance, as a job result exports it.
     let created = |value: u64, id: u64| {
-        let scalar =
-            Scalar::<U256>::with_delta(U256::from(value), DeltaOp::Add(U256::ZERO)).unwrap();
-        let mut record = Tracked::new_owned(CrdtValue::from(scalar));
-        record
-            .add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(1))))
-            .unwrap();
-        let mut record = transition(id, 0, record);
-        record.key = balance.clone();
-        record
+        let mut operations = Operations::default();
+        operations.deltas = 1.into();
+        ExecutionOutput {
+            id: job_id(id),
+            key: balance.clone(),
+            gas_used: 0,
+            accumulated_gas: 0,
+            data: Tracked {
+                value: ValueSnapshots {
+                    original: Status::Tag(Tag::Missing),
+                    current: Status::Value(U256::from(value)),
+                },
+                operations,
+            },
+        }
     };
 
     let verdicts = verdicts_of(vec![created(3, 1), created(5, 2)]);
@@ -1072,18 +1237,12 @@ fn new_delta_key_values_do_not_conflict() {
 /// A read of a scalar another sequence creates still conflicts, even when the bases agree.
 #[test]
 fn reading_a_concurrently_created_scalar_conflicts() {
-    let value = CrdtValue::from(Scalar::<U256>::default());
-    let mut reader = Tracked::new_owned(value.clone());
-    assert!(reader.get().is_some());
-    reader
-        .add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(3))))
-        .unwrap();
-    let mut adder = Tracked::new_owned(value);
-    adder
-        .add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(5))))
-        .unwrap();
+    let key = scalar_key(Namespace::U256, 7);
+    let value = Scalar::<U256>::default();
+    let reader = adding(&key, &value, delta(3), 1, true, true);
+    let adder = adding(&key, &value, delta(5), 2, true, false);
 
-    let verdicts = verdicts_of(vec![transition(1, 7, reader), transition(2, 7, adder)]);
+    let verdicts = verdicts_of([reader, adder].into_iter().flatten().collect());
 
     assert_eq!(rejected_ids(&verdicts).len(), 1);
 }
@@ -1121,25 +1280,22 @@ fn reading_a_slot_another_sequence_overwrites_conflicts() {
     }
 }
 
-/// A record of sequence `id` adding `delta` to the scalar `value` at key 7; `created` makes the
+/// The records of sequence `id` adding `delta` to the scalar `value` at `key`; `created` makes the
 /// scalar new in this batch, otherwise it already exists. `read` also reads it.
-fn adding(
-    value: &CrdtValue<'static>,
-    delta: CrdtDelta,
+fn adding<T: abi::Codec>(
+    key: &Key,
+    value: &Scalar<T>,
+    delta: DeltaOp<T::Magnitude>,
     id: u64,
     created: bool,
     read: bool,
-) -> Record {
-    let mut record = if created {
-        Tracked::new_owned(value.clone())
-    } else {
-        Tracked::new_owned_existing(value.clone())
-    };
-    if read {
-        assert!(record.get().is_some());
-    }
-    record.add_delta(delta).unwrap();
-    transition(id, 7, record)
+) -> Vec<Record>
+where
+    T::Magnitude: abi::Codec,
+{
+    let mut value = value.clone();
+    value.add_delta(&delta).unwrap();
+    scalar_job(id, key, &value, created, read)
 }
 
 /// The rejected globals, whether any access conflict was reported, and each verdict's numeric
@@ -1167,29 +1323,51 @@ fn outcome(verdicts: &[CommitVerdict<Key>]) -> (Vec<u64>, bool, Vec<&crdt::Error
     (rejected, access, numeric)
 }
 
-/// `U256` deltas to a scalar bounded by `[0, 10]`.
-fn unsigned_add(amount: u64) -> CrdtDelta {
-    CrdtDelta::U256(DeltaOp::Add(U256::from(amount)))
-}
-
-/// `I256` deltas to a scalar bounded by `[-5, 5]`; a negative `amount` subtracts.
-fn signed_add(amount: i64) -> CrdtDelta {
+/// A delta of `amount` to a `U256` or `I256` scalar; a negative `amount` subtracts.
+fn delta(amount: i64) -> DeltaOp<U256> {
     let magnitude = U256::from(amount.unsigned_abs());
-    CrdtDelta::I256(if amount < 0 {
+    if amount < 0 {
         DeltaOp::Sub(magnitude)
     } else {
         DeltaOp::Add(magnitude)
-    })
+    }
+}
+
+/// The records of one sequence each adding its amount to a scalar at key 7: a `U256` one bounded
+/// by `[0, 10]`, or with `signed` an `I256` one bounded by `[-5, 5]`.
+fn additions(signed: bool, amounts: &[i64], created: bool) -> Vec<Record> {
+    let records = amounts.iter().enumerate().map(|(index, amount)| {
+        let id = index as u64 + 1;
+        if signed {
+            let value =
+                Scalar::<I256>::new(I256::unchecked_from(-5), I256::unchecked_from(5)).unwrap();
+            adding(
+                &scalar_key(Namespace::I256, 7),
+                &value,
+                delta(*amount),
+                id,
+                created,
+                false,
+            )
+        } else {
+            let value = Scalar::<U256>::new(U256::ZERO, U256::from(10)).unwrap();
+            adding(
+                &scalar_key(Namespace::U256, 7),
+                &value,
+                delta(*amount),
+                id,
+                created,
+                false,
+            )
+        }
+    });
+    records.flatten().collect()
 }
 
 /// Accesses that commute but whose sum reaches or breaks the bounds, for a new and an existing
 /// scalar: only the bounds decide, and the first sequence to break them is the one rejected.
 #[test]
 fn commuting_deltas_are_rejected_only_by_the_bounds() {
-    let unsigned = CrdtValue::from(Scalar::<U256>::new(U256::ZERO, U256::from(10)).unwrap());
-    let signed = CrdtValue::from(
-        Scalar::<I256>::new(I256::unchecked_from(-5), I256::unchecked_from(5)).unwrap(),
-    );
     let upper = |error: &crdt::Error| {
         matches!(
             error,
@@ -1199,67 +1377,46 @@ fn commuting_deltas_are_rejected_only_by_the_bounds() {
     };
     let lower =
         |error: &crdt::Error| matches!(error, crdt::Error::I256(NumericError::LowerBound(_)));
-    // (name, value, deltas by sequence, rejected sequences, upper errors, lower errors)
-    let cases: [(
-        &str,
-        &CrdtValue<'static>,
-        Vec<CrdtDelta>,
-        Vec<u64>,
-        usize,
-        usize,
-    ); 7] = [
+    // (name, signed, amounts by sequence, rejected sequences, upper errors, lower errors)
+    let cases: [(&str, bool, &[i64], Vec<u64>, usize, usize); 7] = [
         (
             "sum exactly at the upper bound",
-            &unsigned,
-            vec![unsigned_add(5), unsigned_add(5)],
+            false,
+            &[5, 5],
             vec![],
             0,
             0,
         ),
-        (
-            "sum above the upper bound",
-            &unsigned,
-            vec![unsigned_add(6), unsigned_add(6)],
-            vec![2],
-            1,
-            0,
-        ),
+        ("sum above the upper bound", false, &[6, 6], vec![2], 1, 0),
         (
             "third delta breaks the upper bound",
-            &unsigned,
-            vec![unsigned_add(4), unsigned_add(4), unsigned_add(4)],
+            false,
+            &[4, 4, 4],
             vec![3],
             1,
             0,
         ),
         (
             "sum exactly at the lower bound",
-            &signed,
-            vec![signed_add(-2), signed_add(-3)],
+            true,
+            &[-2, -3],
             vec![],
             0,
             0,
         ),
-        (
-            "sum below the lower bound",
-            &signed,
-            vec![signed_add(-3), signed_add(-3)],
-            vec![2],
-            0,
-            1,
-        ),
+        ("sum below the lower bound", true, &[-3, -3], vec![2], 0, 1),
         (
             "opposite deltas each within a bound",
-            &signed,
-            vec![signed_add(5), signed_add(-5)],
+            true,
+            &[5, -5],
             vec![],
             0,
             0,
         ),
         (
             "both bounds broken",
-            &signed,
-            vec![signed_add(3), signed_add(3), signed_add(-3), signed_add(-3)],
+            true,
+            &[3, 3, -3, -3],
             vec![2, 4],
             1,
             1,
@@ -1267,16 +1424,8 @@ fn commuting_deltas_are_rejected_only_by_the_bounds() {
     ];
 
     for created in [true, false] {
-        for (name, value, deltas, rejected, uppers, lowers) in &cases {
-            let records = deltas
-                .iter()
-                .enumerate()
-                .map(|(index, delta)| {
-                    adding(value, delta.clone(), index as u64 + 1, created, false)
-                })
-                .collect();
-
-            let verdicts = verdicts_of(records);
+        for (name, signed, amounts, rejected, uppers, lowers) in &cases {
+            let verdicts = verdicts_of(additions(*signed, amounts, created));
             let (actual, access, numeric) = outcome(&verdicts);
 
             assert_eq!(&actual, rejected, "{name}, created {created}");
@@ -1301,46 +1450,54 @@ fn commuting_deltas_are_rejected_only_by_the_bounds() {
 #[test]
 fn deltas_to_an_uninitialized_scalar_are_checked_only_on_the_side_they_move() {
     // Below its minimum: additions initialize it.
-    let unsigned = CrdtValue::from(Scalar::<U256> {
+    let unsigned = Scalar::<U256> {
         min: U256::from(50),
         max: U256::from(80),
         ..Default::default()
-    });
+    };
     // Above its maximum: subtractions initialize it.
-    let signed = CrdtValue::from(Scalar::<I256> {
+    let signed = Scalar::<I256> {
         min: I256::unchecked_from(-10),
         max: I256::unchecked_from(-5),
         ..Default::default()
-    });
-    // (name, value, deltas by sequence, rejected sequences)
-    let cases: [(&str, &CrdtValue<'static>, Vec<CrdtDelta>, Vec<u64>); 4] = [
-        ("one addition", &unsigned, vec![unsigned_add(70)], vec![]),
-        (
-            "additions past the maximum",
-            &unsigned,
-            vec![unsigned_add(70), unsigned_add(70)],
-            vec![2],
-        ),
-        ("one subtraction", &signed, vec![signed_add(-7)], vec![]),
-        (
-            "subtractions past the minimum",
-            &signed,
-            vec![signed_add(-7), signed_add(-7)],
-            vec![2],
-        ),
+    };
+    // Each sequence adds its amount to the scalar at key 7.
+    let records = |amounts: &[i64], created: bool| -> Vec<Record> {
+        let records = amounts.iter().enumerate().map(|(index, amount)| {
+            let id = index as u64 + 1;
+            if *amount < 0 {
+                adding(
+                    &scalar_key(Namespace::I256, 7),
+                    &signed,
+                    delta(*amount),
+                    id,
+                    created,
+                    false,
+                )
+            } else {
+                adding(
+                    &scalar_key(Namespace::U256, 7),
+                    &unsigned,
+                    delta(*amount),
+                    id,
+                    created,
+                    false,
+                )
+            }
+        });
+        records.flatten().collect()
+    };
+    // (name, amounts by sequence, rejected sequences)
+    let cases: [(&str, &[i64], Vec<u64>); 4] = [
+        ("one addition", &[70], vec![]),
+        ("additions past the maximum", &[70, 70], vec![2]),
+        ("one subtraction", &[-7], vec![]),
+        ("subtractions past the minimum", &[-7, -7], vec![2]),
     ];
 
     for created in [true, false] {
-        for (name, value, deltas, rejected) in &cases {
-            let records = deltas
-                .iter()
-                .enumerate()
-                .map(|(index, delta)| {
-                    adding(value, delta.clone(), index as u64 + 1, created, false)
-                })
-                .collect();
-
-            let (actual, access, _) = outcome(&verdicts_of(records));
+        for (name, amounts, rejected) in &cases {
+            let (actual, access, _) = outcome(&verdicts_of(records(amounts, created)));
 
             assert_eq!(&actual, rejected, "{name}, created {created}");
             assert!(!access, "{name}, created {created}: the deltas commute");
@@ -1352,12 +1509,18 @@ fn deltas_to_an_uninitialized_scalar_are_checked_only_on_the_side_they_move() {
 /// reported, for a new and an existing scalar.
 #[test]
 fn a_read_conflict_within_the_bounds_rejects_one_side() {
-    let value = CrdtValue::from(Scalar::<U256>::new(U256::ZERO, U256::from(10)).unwrap());
+    let key = scalar_key(Namespace::U256, 7);
+    let value = Scalar::<U256>::new(U256::ZERO, U256::from(10)).unwrap();
     for created in [true, false] {
-        let verdicts = verdicts_of(vec![
-            adding(&value, unsigned_add(2), 1, created, true),
-            adding(&value, unsigned_add(3), 2, created, false),
-        ]);
+        let verdicts = verdicts_of(
+            [
+                adding(&key, &value, delta(2), 1, created, true),
+                adding(&key, &value, delta(3), 2, created, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        );
         let (rejected, access, numeric) = outcome(&verdicts);
 
         assert_eq!(rejected.len(), 1, "created {created}");
@@ -1370,13 +1533,19 @@ fn a_read_conflict_within_the_bounds_rejects_one_side() {
 /// settles both, for a new and an existing scalar, whichever side reads.
 #[test]
 fn a_read_conflict_and_a_broken_bound_reject_one_side() {
-    let value = CrdtValue::from(Scalar::<U256>::new(U256::ZERO, U256::from(10)).unwrap());
+    let key = scalar_key(Namespace::U256, 7);
+    let value = Scalar::<U256>::new(U256::ZERO, U256::from(10)).unwrap();
     for created in [true, false] {
         for reader in [1, 2] {
-            let verdicts = verdicts_of(vec![
-                adding(&value, unsigned_add(6), 1, created, reader == 1),
-                adding(&value, unsigned_add(6), 2, created, reader == 2),
-            ]);
+            let verdicts = verdicts_of(
+                [
+                    adding(&key, &value, delta(6), 1, created, reader == 1),
+                    adding(&key, &value, delta(6), 2, created, reader == 2),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+            );
             let (rejected, access, numeric) = outcome(&verdicts);
 
             assert_eq!(rejected, vec![2], "created {created}, reader {reader}");
@@ -1390,16 +1559,22 @@ fn a_read_conflict_and_a_broken_bound_reject_one_side() {
 /// conflict and the numeric error both land on the later sequence, which alone is rejected.
 #[test]
 fn a_creation_conflict_and_a_broken_bound_reject_one_side() {
+    let key = scalar_key(Namespace::U256, 7);
     let created = |max: u64, id: u64| {
-        let value = CrdtValue::from(Scalar::<U256>::new(U256::ZERO, U256::from(max)).unwrap());
-        adding(&value, unsigned_add(6), id, true, false)
+        let value = Scalar::<U256>::new(U256::ZERO, U256::from(max)).unwrap();
+        adding(&key, &value, delta(6), id, true, false)
     };
 
-    let verdicts = verdicts_of(vec![created(10, 1), created(20, 2)]);
+    let verdicts = verdicts_of(
+        [created(10, 1), created(20, 2)]
+            .into_iter()
+            .flatten()
+            .collect(),
+    );
     let (rejected, access, numeric) = outcome(&verdicts);
 
     assert_eq!(rejected, vec![2]);
-    assert!(access && has_creation_conflict(&verdicts, &Key::Block(7)));
+    assert!(access && has_creation_conflict(&verdicts, &max_key(&key)));
     assert_eq!(numeric.len(), 1);
 }
 

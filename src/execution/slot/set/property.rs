@@ -24,10 +24,19 @@ pub enum Persistent {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, strum_macros::FromRepr)]
 #[repr(u8)]
 pub enum Pending {
-    Added = 0x20,           // Position + 1 of an added element in DeltaAdded.
-    Removed = 0x21,         // Position + 1 of a removed element in PendingRemovals.
-    DeltaAdded = 0x22,      // Additions log, one element per word; a removed one keeps its word.
+    Added = 0x20,   // Position + 1 of an added element in DeltaAdded.
+    Removed = 0x21, // Position + 1 of a removed element in PendingRemovals.
+    // Additions log, one element per word; a removed one keeps its word.
+    DeltaAdded = 0x22,
     PendingRemovals = 0x23, // Removals of indexed or added elements, one per word.
+    // DeltaAdded's words: next index (holes included), removed count, lowest removed index + 1.
+    AddedLength = 0x24,
+    AddedHoles = 0x25,
+    AddedFirstRemoved = 0x26,
+    // PendingRemovals' words, the same three.
+    RemovedLength = 0x27,
+    RemovedHoles = 0x28,
+    RemovedFirstRemoved = 0x29,
 }
 
 /// Indexed format: an array, kept in the cache; never reaches MDBX.

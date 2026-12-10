@@ -9,7 +9,7 @@ pub mod value;
 pub use error::{Error, NumericError};
 pub use status::Status;
 pub use tracked::Tracked;
-pub use value::{CrdtDelta, CrdtValue, DeltaOp};
+pub use value::DeltaOp;
 
 #[cfg(test)]
 #[path = "tests/state.rs"]

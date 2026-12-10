@@ -20,8 +20,8 @@ operates on. The interface provides `insert`, `remove`, `contains`, `length`, `c
 `at`, which reads the element in a slot.
 
 A removed element keeps its slot until the block's commit: `at` reports the slot as not found
-and `length` counts it; `countLive` doesn't. Reinserting a removed element restores it in its slot; one removed by a
-level above reads as absent there, so the reinsertion is appended and restores it when merged.
+and `length` counts it; `countLive` doesn't. Reinserting a removed element, committed or added in
+the block, restores it in its slot.
 
 ## Compact and indexed formats
 
@@ -49,7 +49,7 @@ set ID   = keccak(set key)[..6], unique set indentifier.
 property = what the slot holds: the high nibble is the group, by how long its slots live
            (1 persistent, 2 pending, 3 cached)
 hash     = keccak(element)[..16]   per-element slots
-index    = word number             logs; word 0 holds the byte length
+index    = slot number + 1         a map's index; the committed index's word 0 holds its byte length
 reserved = always 0; a key with a non-zero reserved byte isn't a Set key
 ```
 
@@ -110,7 +110,8 @@ Every commit rebuilds it without holes; the cache holds nothing else.
 | 0x30 | `Index`    | index     | elements in order                         |
 | 0x31 | `Position` | hash      | position + 1 in `Index`                   |
 | 0x32 | `Indexed`  | zeros     | 1 once the set is expanded                |
-| 0x33 | `Holes`    | zeros     | removed elements of the levels above; read through the pending changes, never stored |
+| 0x33 | `Holes`    | zeros     | removed slots; 0 once rebuilt             |
+| 0x34 | `FirstRemoved` | zeros | lowest removed index + 1; 0 for none      |
 
 Set `{1, 3, 4}` right after `expand`:
 
@@ -163,59 +164,67 @@ The same set once a commit removes 3 and adds 5:
 
 ## Changes during a block
 
-A transaction's `insert` and `remove` don't touch the indexed format. `Set` records them
-as pending changes on top of it. A removed element stays where it is, in the index or in
-`DeltaAdded`, so the additions and the removals may share an element:
+A transaction's `insert` and `remove` don't touch the indexed format. The storage-backed `Set`
+(`Set::over`) writes them straight into two pending maps in the owner's slots, each laid out like
+the index: `ADDED` holds the additions, `REMOVED` the elements pending removal, committed or added.
+A removed element keeps its slot; reinserting it only takes it out of `REMOVED`, which leaves a
+hole there. `ADDED` never loses an entry during a block.
 
-| #    | Property          | Key field | Value                              |
-|------|-------------------|-----------|------------------------------------|
-| 0x20 | `Added`           | hash      | position + 1 in `DeltaAdded`       |
-| 0x21 | `Removed`         | hash      | position + 1 in `PendingRemovals`  |
-| 0x22 | `DeltaAdded`      | index     | added elements, in call order      |
-| 0x23 | `PendingRemovals` | index     | removed elements, indexed or added |
+| #    | Property              | Key field | Value                                  |
+|------|-----------------------|-----------|----------------------------------------|
+| 0x20 | `Added`               | hash      | position + 1 in `DeltaAdded`           |
+| 0x21 | `Removed`             | hash      | position + 1 in `PendingRemovals`      |
+| 0x22 | `DeltaAdded`          | index     | added elements, in call order          |
+| 0x23 | `PendingRemovals`     | index     | removed elements, committed or added   |
+| 0x24 | `AddedLength`         | zeros     | `DeltaAdded`'s span, holes included    |
+| 0x25 | `AddedHoles`          | zeros     | `DeltaAdded`'s holes; stays 0          |
+| 0x26 | `AddedFirstRemoved`   | zeros     | `DeltaAdded`'s lowest hole + 1; stays 0 |
+| 0x27 | `RemovedLength`       | zeros     | `PendingRemovals`' span, holes included |
+| 0x28 | `RemovedHoles`        | zeros     | `PendingRemovals`' holes               |
+| 0x29 | `RemovedFirstRemoved` | zeros     | `PendingRemovals`' lowest hole + 1     |
 
-| Call                        | Pending change                                                            |
-|-----------------------------|---------------------------------------------------------------------------|
-| insert a new element        | append to `DeltaAdded`; `Added[x]` = its position + 1                     |
-| remove a live element       | append to `PendingRemovals`; `Removed[x]` = its position + 1              |
-| re-insert a removed element | move the last removal into its `PendingRemovals` word; clear `Removed[x]` |
+| Call                                          | Pending change                                  |
+|-----------------------------------------------|-------------------------------------------------|
+| insert a new element                          | append to `ADDED`                               |
+| insert an element pending removal             | remove it from `REMOVED`; it is back in its slot |
+| remove a committed element or a pending addition | append to `REMOVED`                          |
 
-Reads combine the indexed format with the pending changes:
+Reads combine the indexed format with the pending maps:
 
-- **member(x):** not pending removal, and pending added or indexed.
-- **at(i):** the index, then `DeltaAdded`; a slot whose element is pending removal reads as
-  not found.
-- **length:** `Length` + entries in `DeltaAdded`, the removed ones included.
-- **countLive:** length − `Holes` − entries in `PendingRemovals`.
+- **member(x):** in `ADDED` or committed, and not in `REMOVED`.
+- **at(i):** the index, then `ADDED`'s slots; a slot whose element is in `REMOVED` reads as not
+  found.
+- **length:** `Length` + `AddedLength`.
+- **countLive:** `Length` + live entries in `ADDED` − live entries in `REMOVED`.
 
-The pending changes accumulate across the jobs, sequences and generations of one block.
+The pending maps accumulate across the jobs, sequences and generations of one block, and start
+each block empty.
 
 ## Merging until block end
 
 Every store above the persistent store only merges: at each sequence and generation commit,
-`Applier::merge_from` reads each accepted state's own changes over its base from the flags
-it changed into one `SetDelta` per Set, and `Applier::merge_into` writes them into the shared pending
-changes as the calls that made them. The committed index stays as the block found it. Conflict
+`Applier::merge_from` reads each accepted state's own changes from its pending maps' original and
+present slots, and `Applier::merge_into` applies them to the shared pending maps through the
+storage-backed `Set`'s `add_delta`. The committed index stays as the block found it. Conflict
 detection guarantees that the states' changes are independent, so the merge is a plain union:
 
-1. A set `Added` flag is an addition, a set `Removed` flag a removal, and a cleared one a
-   restore: it cancels an earlier state's removal of the element, else is kept as an addition.
-   An element a state both added and removed is left out.
-2. The additions are applied first, in (block, generation, sequence, job) order, each element
-   once: one pending removal is restored in its slot, any other is appended.
-3. The removals follow, each element once.
+1. The live entries past a map's original length are new: additions in `ADDED`, removals in
+   `REMOVED`. An element a state both added and removed is both, as in the state.
+2. A `Removed` position going from set to empty cancels the base's pending removal in that slot,
+   so it becomes an addition, which restores the element. `ADDED` never loses an entry, so it
+   has no cancels.
+3. The additions keep (block, generation, sequence, job) order; `add_delta` keeps each element
+   once.
 
-So a later level that re-inserts an element pending removal restores it in its slot.
-
-Through a level's concurrency layer, the layer reads the levels above as committed: `Length` is
-their span, `Index` their elements in slot order, `Position` 0 for one they removed, and `Holes`
-their removals.
+A level reads the levels above as stored: their pending maps are its base, so its diff holds
+only its own changes.
 
 ## Applying at block end
 
 The persistent store applies the merged pending changes once, through its two committers, which
-get the same accepted batches. Each takes a Set's committed elements, drops the removals, and
-appends the additions in batch order, each element once:
+get the same accepted batches; the pending maps never reach it. Each takes a Set's committed
+elements, appends the additions in batch order, and drops the removals from both, each element
+kept once:
 
 - **The cache** (`Converter::reindex`) rewrites `Index` and `Position` from the first position
   that changed, with no holes, and keeps no pending changes. A Set it doesn't hold is skipped and
@@ -227,9 +236,9 @@ Example, starting from `{1, 3, 4}`:
 
 ```text
  sequence A: remove 3, add 5
- sequence B: add 6, add 7, remove 7      (7 is added and removed within B: left out)
+ sequence B: add 6, add 7, remove 7      (7 stays in ADDED and is pending removal)
 
- pending:  added [5, 6]   removed [3]
+ pending:  added [5, 6, 7]   removed [3, 7]
 
             #0    #1    #2    #3
  Index    ┌─────┬─────┬─────┬─────┐

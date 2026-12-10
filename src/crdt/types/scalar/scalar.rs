@@ -144,12 +144,13 @@ impl<T: Type> Crdt<T, DeltaOp<T::Magnitude>> for Scalar<T> {
         Ok(self.delta != previous)
     }
 
-    fn apply_delta(&mut self) -> &Self {
+    /// Applies the validated pending delta to the value.
+    fn apply_delta(&mut self) -> Result<&Self, Self::Error> {
         if let Some(operation) = self.delta.take() {
             self.value = T::checked_apply(self.value, &operation)
                 .expect("a validated scalar delta must remain applicable");
         }
-        self
+        Ok(self)
     }
 
     fn bounds(&self) -> Option<(&T, &T)> {

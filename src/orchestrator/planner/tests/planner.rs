@@ -7,11 +7,8 @@ use crate::orchestrator::resolver::ConflictDetector;
 use crate::orchestrator::scheduler;
 use crate::orchestrator::scheduler::Job;
 use crate::{
-    crdt::{
-        Scalar,
-        state::{CrdtDelta, CrdtValue, DeltaOp, Status, Tracked, status::reduce_to_statuses},
-    },
-    execution::{EvmStateCommitter, StateDb, output::ExecutionOutput},
+    crdt::state::{Status, Tracked, op::Operations, status::Tag, value::ValueSnapshots},
+    execution::{EvmStateCommitter, StateDb, output::ExecutionOutput, scalar},
     namespace::Namespace,
     orchestrator::{
         meta::{CalleeId, Meta, MetaFieldId as Property},
@@ -115,13 +112,14 @@ fn job(id: u64, contract: Address, selector: u32) -> Job<()> {
 }
 
 fn record(id: u64, key: u64, remove: bool) -> ExecutionOutput<Key, Tracked<Status, Status>> {
-    let mut tracked = Tracked::new_owned_existing(CrdtValue::from(Scalar::<U256>::default()));
-    if remove {
-        tracked.remove().unwrap();
+    let mut operations = Operations::default();
+    let current = if remove {
+        operations.removes = 1.into();
+        Tag::Deleted
     } else {
-        assert!(tracked.get().is_some());
-    }
-    let snapshots = reduce_to_statuses(&tracked.value);
+        operations.reads = 1.into();
+        Tag::Stripped
+    };
     ExecutionOutput {
         id: ID {
             sequence: id,
@@ -130,7 +128,13 @@ fn record(id: u64, key: u64, remove: bool) -> ExecutionOutput<Key, Tracked<Statu
         key: Key::Block(key),
         gas_used: 0,
         accumulated_gas: 0,
-        data: tracked.clone_with_states(snapshots),
+        data: Tracked {
+            value: ValueSnapshots {
+                original: Status::Tag(Tag::Stripped),
+                current: Status::Tag(current),
+            },
+            operations,
+        },
     }
 }
 
@@ -605,24 +609,52 @@ fn shared_reads_do_not_create_contract_metadata() {
 #[test]
 fn numeric_conflicts_report_contributing_transactions() {
     let mut detector = ConflictDetector::new();
+    let slots = scalar::Scalar::new(scalar::KeyCodec::encode(
+        Namespace::U256,
+        scalar::Flag::User,
+        scalar::Property::Value as u8,
+        Address::repeat_byte(7),
+    ));
+    // Each job adds 2 to a scalar bounded by [0, 5]: its Value, Max and PosDelta slots.
     let records = (1..=3)
-        .map(|id| {
-            let value = Scalar::<U256>::new(U256::ZERO, U256::from(5)).unwrap();
-            let mut tracked = Tracked::new_owned_existing(CrdtValue::from(value));
-            tracked
-                .add_delta(CrdtDelta::U256(DeltaOp::Add(U256::from(2))))
-                .unwrap();
-            let snapshots = reduce_to_statuses(&tracked.value);
-            ExecutionOutput {
-                id: ID {
-                    sequence: id,
-                    ..ID::new(0, id)
-                },
-                key: Key::Block(7),
-                gas_used: 0,
-                accumulated_gas: 0,
-                data: tracked.clone_with_states(snapshots),
-            }
+        .flat_map(|id| {
+            [
+                (
+                    slots.value,
+                    Status::Tag(Tag::Missing),
+                    Status::Tag(Tag::Missing),
+                    1,
+                ),
+                (
+                    slots.max,
+                    Status::Value(U256::from(5)),
+                    Status::Value(U256::from(5)),
+                    0,
+                ),
+                (
+                    slots.pos_delta,
+                    Status::Tag(Tag::Missing),
+                    Status::Value(U256::from(2)),
+                    1,
+                ),
+            ]
+            .map(|(slot, original, current, deltas)| {
+                let mut operations = Operations::default();
+                operations.deltas = deltas.into();
+                ExecutionOutput {
+                    id: ID {
+                        sequence: id,
+                        ..ID::new(0, id)
+                    },
+                    key: Key::Storage(Address::ZERO, slot),
+                    gas_used: 0,
+                    accumulated_gas: 0,
+                    data: Tracked {
+                        value: ValueSnapshots { original, current },
+                        operations,
+                    },
+                }
+            })
         })
         .collect();
     detector.import(records);

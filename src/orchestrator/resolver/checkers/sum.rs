@@ -111,7 +111,11 @@ impl<K, T: Type> Sum<K, T> {
             if rejected {
                 continue;
             }
-            let value = scalar.clone().apply_delta().value;
+            let value = scalar
+                .clone()
+                .apply_delta()
+                .expect("a scalar delta always applies")
+                .value;
             if value == previous_value {
                 continue;
             }

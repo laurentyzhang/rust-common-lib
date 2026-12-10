@@ -1,15 +1,14 @@
 use super::{Checker, CommitDecision, CommitVerdict, Diagnostic, Reason, selection};
-use crate::crdt::state::{
-    Tracked,
-    status::Status,
-    value::{CrdtValue, ValueSnapshots},
-};
+use crate::crdt;
+use crate::crdt::codecs::abi;
+use crate::crdt::state::{Tracked, status::Status, value::ValueSnapshots};
 use crate::execution::output::ExecutionOutput;
+use crate::execution::scalar;
 use crate::orchestrator::resolver::checkers;
 use crate::orchestrator::scheduler::{ID, ScheduleKey};
 use crate::store::key::Key;
 use alloy_primitives::{I256, U256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Coordinates gas-limit, access, and numeric checks and combines their results.
 pub struct ConflictDetector {
@@ -54,6 +53,44 @@ impl ConflictDetector {
         }
         sequences
     }
+
+    /// Rebuilds `job`'s scalar from its slots' (original, current) words in Min, Max, Value,
+    /// PosDelta, NegDelta order: the value it started from, and its own change as the delta. An
+    /// account's balance or nonce takes the type's bounds.
+    fn rebuild<T>(
+        job: &ExecutionOutput<Key, Tracked<Status, Status>>,
+        [min, max, value, pos, neg]: [(U256, U256); 5],
+        flag: scalar::Flag,
+    ) -> Option<ExecutionOutput<Key, Tracked<Status, crdt::Scalar<T>>>>
+    where
+        T: abi::Codec,
+    {
+        // The value with the pending deltas before (or after) the job folded in.
+        let folded = |pos, neg| {
+            let scalar = scalar::Scalar::decode::<T>([min.1, max.1, value.1, pos, neg]).ok()?;
+            match scalar.delta {
+                Some(delta) => T::checked_apply(scalar.value, &delta).map(|value| (scalar, value)),
+                None => Some((scalar.clone(), scalar.value)),
+            }
+        };
+        let (start, base) = folded(pos.0, neg.0)?;
+        let (_, after) = folded(pos.1, neg.1)?;
+        let (min, max) = match flag {
+            scalar::Flag::User => (start.min, start.max),
+            _ => (T::MIN, T::MAX),
+        };
+        Some(
+            job.clone_with_data(job.data.clone_with_states(ValueSnapshots {
+                original: job.data.value.original.clone(),
+                current: crdt::Scalar {
+                    min,
+                    max,
+                    value: base,
+                    delta: (after != base).then(|| T::delta_between(base, after)),
+                },
+            })),
+        )
+    }
 }
 
 impl Checker<Key> for ConflictDetector {
@@ -62,30 +99,66 @@ impl Checker<Key> for ConflictDetector {
         let mut i256_records = Vec::new();
         let mut u256_records = Vec::new();
         let mut u64_records = Vec::new();
+        // Each job's records, for finding a scalar's other slots.
+        let records: HashMap<_, _> = executed_jobs
+            .iter()
+            .map(|job| ((job.id, &job.key), &job.data))
+            .collect();
+        // A status's word: a slot's value, or zero.
+        let words = |data: &Tracked<Status, Status>| {
+            let word = |status: &Status| match status {
+                Status::Value(word) => *word,
+                Status::Tag(_) => U256::ZERO,
+            };
+            (word(&data.value.original), word(&data.value.current))
+        };
         for job in &executed_jobs {
             self.gas_lookup
                 .entry(ScheduleKey(job.id))
                 .or_insert(job.gas_used); // Insert gas used for this job if not already present.
 
-            match &job.data.value.current {
-                Status::Value(CrdtValue::I256(value)) => {
-                    i256_records.push(job.clone_with_data(job.data.clone_with_states(
-                        ValueSnapshots::from_refs(&job.data.value.original, value.as_ref()),
-                    )))
-                }
-                Status::Value(CrdtValue::U256(value)) => {
-                    u256_records.push(job.clone_with_data(job.data.clone_with_states(
-                        ValueSnapshots::from_refs(&job.data.value.original, value.as_ref()),
-                    )))
-                }
-                Status::Value(CrdtValue::U64(value)) => {
-                    u64_records.push(job.clone_with_data(job.data.clone_with_states(
-                        ValueSnapshots::from_refs(&job.data.value.original, value.as_ref()),
-                    )))
-                }
-                _ => {}
+            let Key::Storage(owner, slot) = job.key else {
+                continue;
+            };
+            let Some((kind, flag, property, _)) = scalar::KeyCodec::decode(slot) else {
+                continue;
+            };
+            if property != scalar::Property::Value as u8 {
+                continue;
+            }
+            let zero = (U256::ZERO, U256::ZERO);
+            let slots = if flag == scalar::Flag::User {
+                let keys = scalar::Scalar::new(slot);
+                [
+                    keys.min,
+                    keys.max,
+                    keys.value,
+                    keys.pos_delta,
+                    keys.neg_delta,
+                ]
+                .map(|key| {
+                    records
+                        .get(&(job.id, &Key::Storage(owner, key)))
+                        .map_or(zero, |data| words(data))
+                })
+            } else {
+                // An account's balance or nonce: its record holds the value before and after.
+                let (before, after) = words(&job.data);
+                [
+                    zero,
+                    zero,
+                    (before, before),
+                    (U256::ZERO, after.wrapping_sub(before)),
+                    zero,
+                ]
+            };
+            match kind {
+                scalar::Kind::I256 => i256_records.extend(Self::rebuild::<I256>(job, slots, flag)),
+                scalar::Kind::U256 => u256_records.extend(Self::rebuild::<U256>(job, slots, flag)),
+                scalar::Kind::U64 => u64_records.extend(Self::rebuild::<u64>(job, slots, flag)),
             }
         }
+        drop(records);
         self.access_checker.import(executed_jobs);
         self.i256_checker.import(i256_records);
         self.u256_checker.import(u256_records);

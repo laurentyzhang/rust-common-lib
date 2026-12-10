@@ -210,7 +210,7 @@ impl StateOverlay {
             current.info.balance,
             U256::delta_between(incoming.original_info().balance, incoming.info.balance),
         )?
-        .apply_delta()
+        .apply_delta()?
         .value;
 
         // Add the nonce delta to the initial account's nonce.
@@ -218,7 +218,7 @@ impl StateOverlay {
             current.info.nonce,
             u64::delta_between(incoming.original_info().nonce, incoming.info.nonce),
         )?
-        .apply_delta()
+        .apply_delta()?
         .value;
         Ok(())
     }

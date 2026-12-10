@@ -1,7 +1,7 @@
 use super::{CallHandler, I256Handler, II256, IRuntime, IU256, RuntimeHandler, U256Handler};
 use crate::crdt::{
     self, Scalar,
-    state::{CrdtValue, DeltaOp, Status},
+    state::{DeltaOp, Status},
 };
 use crate::execution::{
     ApiAddress, ArcologyEvmFactory, ArcologyTx, CallInput, CallOutput, CallRouter, CallScheme,
@@ -1888,14 +1888,28 @@ fn signed_evm_output_keeps_signed_numeric_records_and_rolls_back() {
                     .tx_gas_used()
             && record.accumulated_gas == 0
     }));
-    let record = &records
+    // The scalar, rebuilt from its slots' current words.
+    let word = |key| match records
         .iter()
-        .find(|record| record.key == Key::Storage(owner, slots.value))
+        .find(|record| record.key == Key::Storage(owner, key))
         .unwrap()
-        .data;
-    let Status::Value(CrdtValue::I256(scalar)) = record.current() else {
-        panic!("expected a signed scalar");
+        .data
+        .current()
+    {
+        Status::Value(word) => *word,
+        Status::Tag(_) => U256::ZERO,
     };
+    let scalar = scalar::Scalar::decode::<I256>(
+        [
+            slots.min,
+            slots.max,
+            slots.value,
+            slots.pos_delta,
+            slots.neg_delta,
+        ]
+        .map(word),
+    )
+    .unwrap();
     assert_eq!(
         (scalar.min, scalar.max, scalar.value),
         (I256::MIN, I256::MAX, I256::ZERO)

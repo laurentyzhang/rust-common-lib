@@ -161,11 +161,7 @@ fn rejected_execution_error_is_preserved() {
 
 #[test]
 fn scalar_value_records_carry_the_combined_scalar_and_ordinary_slots_are_stripped() {
-    use crate::{
-        crdt::state::{DeltaOp, value::CrdtValue},
-        execution::Recorder,
-        namespace::Namespace,
-    };
+    use crate::{crdt::state::DeltaOp, execution::Recorder, namespace::Namespace};
 
     let original = [0, 100, 42, 0, 0];
     let current = [0, 100, 42, 5, 0];
@@ -227,10 +223,29 @@ fn scalar_value_records_carry_the_combined_scalar_and_ordinary_slots_are_strippe
     assert_eq!(scalar.operations.reads.count(), 1);
     assert_eq!(scalar.operations.deltas.count(), 1);
     assert_eq!(scalar.operations.removes.count(), 0);
-    assert!(matches!(scalar.original(), Status::Tag(Tag::Stripped)));
-    let Status::Value(CrdtValue::U256(value)) = scalar.current() else {
-        panic!("the value slot must carry the combined scalar");
+    assert_eq!(scalar.original(), &Status::Value(U256::from(42)));
+    // The scalar, rebuilt from its slots' current words.
+    let word = |key| match records
+        .iter()
+        .find(|record| record.key == Key::Storage(Address::ZERO, key))
+        .unwrap()
+        .data
+        .current()
+    {
+        Status::Value(word) => *word,
+        Status::Tag(_) => U256::ZERO,
     };
+    let value = scalar::Scalar::decode::<U256>(
+        [
+            slots.min,
+            slots.max,
+            slots.value,
+            slots.pos_delta,
+            slots.neg_delta,
+        ]
+        .map(word),
+    )
+    .unwrap();
     assert_eq!(
         (value.min, value.max, value.value, value.delta),
         (

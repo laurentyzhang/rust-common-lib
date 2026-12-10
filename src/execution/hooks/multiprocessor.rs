@@ -1,9 +1,8 @@
 //! Multiprocessor hook: runs a batch of calls in parallel inside the calling transaction.
 
 use super::ArcologyPrecompiles;
-use crate::crdt::state::CrdtDelta;
 use crate::execution::{CrdtSlot, RecorderOutput, StateDb, evm::state::StateOverlay, workload::ID};
-use crate::store::{Foldable, concurrent};
+use crate::store::Foldable;
 use alloy_evm::{
     Database, EvmInternals,
     env::BlockEnvironment,
@@ -159,15 +158,11 @@ where
     };
 
     // The caller's transaction state over its parent, moved out of the journal while the caller
-    // waits and shared by all jobs through a concurrency layer, which gives them every CRDT's
-    // pending changes as committed values. Each job copies only what it touches.
+    // waits and shared by all jobs, its slots read as stored. Each job copies only what it touches.
     let state = Arc::new(std::mem::take(&mut context.journaled_state.inner.state));
-    let view = self::parent(concurrent::LazyOverlay::<_, CrdtDelta>::new(
-        StateDb::with_fallback(
-            StateOverlay::new(state.clone(), StateOverlay::copy_balance_nonce),
-            Some(parent),
-        ),
-        MAX_JOBS,
+    let view = self::parent(StateDb::with_fallback(
+        StateOverlay::new(state.clone(), StateOverlay::copy_balance_nonce),
+        Some(parent),
     ));
     let origin = context.tx.caller();
     let ran = runner(origin, inputs.gas_limit, call.jobs, view);

@@ -51,7 +51,6 @@ impl Scalar {
     ) -> Result<(crdt::Scalar<T>, Self), CallHookError>
     where
         T: abi::Codec,
-        T::Magnitude: abi::Codec,
         S: SlotStore,
         S::Error: std::fmt::Display,
     {
@@ -72,31 +71,24 @@ impl Scalar {
                 .map_err(|error| CallHookError::Handler(error.to_string()))?;
         }
 
-        let [min, max, value, pos_delta, neg_delta] = fields;
+        let state = Self::decode(fields).map_err(|error| CallHookError::Handler(error.into()))?;
+        Ok((state, *self))
+    }
 
-        let decode_value = |word| {
-            T::from_word(word)
-                .ok_or_else(|| CallHookError::Handler("scalar value out of range".into()))
-        };
-
-        let magnitude = |word| {
-            T::Magnitude::from_word(word)
-                .ok_or_else(|| CallHookError::Handler("scalar delta out of range".into()))
-        };
-
-        let delta = match pos_delta.cmp(&neg_delta) {
-            std::cmp::Ordering::Greater => Some(DeltaOp::Add(magnitude(pos_delta - neg_delta)?)),
-            std::cmp::Ordering::Less => Some(DeltaOp::Sub(magnitude(neg_delta - pos_delta)?)),
-            std::cmp::Ordering::Equal => None,
-        };
-
-        let state = crdt::Scalar {
+    /// Decodes the Min, Max, Value, PosDelta and NegDelta words; the pending delta takes the Value
+    /// to Value + PosDelta − NegDelta, wrapping, as merged slot changes may wrap either word.
+    pub fn decode<T: abi::Codec>(
+        [min, max, value, pos_delta, neg_delta]: [U256; 5],
+    ) -> Result<crdt::Scalar<T>, &'static str> {
+        let decode_value = |word| T::from_word(word).ok_or("scalar value out of range");
+        let base = decode_value(value)?;
+        let folded = decode_value(value.wrapping_add(pos_delta).wrapping_sub(neg_delta))?;
+        Ok(crdt::Scalar {
             min: decode_value(min)?,
             max: decode_value(max)?,
-            value: decode_value(value)?,
-            delta,
-        };
-        Ok((state, *self))
+            value: base,
+            delta: (folded != base).then(|| T::delta_between(base, folded)),
+        })
     }
 
     /// Writes bounds, base value, and separate positive and negative delta magnitudes.

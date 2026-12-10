@@ -84,7 +84,11 @@ impl CallHandler for U256Handler {
                 api_reads.log_write(Key::Storage(input.caller, slots.value));
                 Ok(CallOutput::returned(
                     0,
-                    scalar.apply_delta().value.abi_encode(),
+                    scalar
+                        .apply_delta()
+                        .map_err(crate::store::Error::from)?
+                        .value
+                        .abi_encode(),
                 ))
             }
             Err(_) => Ok(CallOutput::reverted(0, Vec::new())),

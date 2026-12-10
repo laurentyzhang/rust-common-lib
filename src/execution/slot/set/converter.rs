@@ -157,8 +157,9 @@ impl FormatConverter for Converter {
 
 impl Converter {
     /// Returns each Set `delta` touches, with its committed elements in `store` and its elements
-    /// once `delta` is applied: the removals leave, then the additions follow in (block,
-    /// generation, sequence, job) order, each element once.
+    /// once `delta` is applied: the additions follow in (block, generation, sequence, job) order,
+    /// then the removals leave both, each element kept once. The pending maps start each block
+    /// empty, so a block's changes cancel none of their entries.
     fn commit<S: SlotStore>(
         store: &mut S,
         owner: Address,
@@ -168,13 +169,14 @@ impl Converter {
         S::Error: Debug,
     {
         let mut committed = Vec::new();
-        for (set, pending) in delta.sets {
+        for (set, changes) in delta.sets {
             let base = Self::elements(store, owner, set)?;
+            let removed: HashSet<U256> = changes.removed.into_iter().collect();
             let mut seen = HashSet::<U256>::default();
             let new = base
                 .iter()
-                .filter(|element| !pending.removed.contains(*element))
-                .chain(pending.added.iter_live())
+                .chain(&changes.added)
+                .filter(|element| !removed.contains(*element))
                 .copied()
                 .filter(|&element| seen.insert(element))
                 .collect();

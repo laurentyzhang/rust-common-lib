@@ -1,7 +1,6 @@
-use super::{Scalar, Type};
+use super::Type;
 use crate::crdt;
-use crate::crdt::state::{CrdtValue, DeltaOp, NumericError};
-use std::borrow::Cow;
+use crate::crdt::state::{DeltaOp, NumericError};
 
 impl Type for u64 {
     type Magnitude = u64;
@@ -23,12 +22,5 @@ impl Type for u64 {
 
     fn state_error(error: NumericError) -> crdt::Error {
         crdt::Error::U64(error)
-    }
-}
-
-impl From<Scalar<u64>> for CrdtValue<'static> {
-    /// Wraps an owned u64 scalar as a CRDT value.
-    fn from(value: Scalar<u64>) -> Self {
-        CrdtValue::U64(Cow::Owned(value))
     }
 }

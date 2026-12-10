@@ -1,16 +1,13 @@
 use super::property::{self, Cached, Persistent};
-use super::{Applier, Converter, Delta, KeyCodec, Property, Set};
-use crate::crdt::collections::SetDelta;
-use crate::crdt::state::CrdtDelta;
-use crate::execution::evm::state::StateOverlay;
+use super::{Applier, Converter, Delta, KeyCodec, Property};
+use crate::crdt::Set;
+use crate::crdt::collections::IndexedSource;
 use crate::execution::{
     ApiAddress, CallInput, CallOutput, CallRouter, CallScheme, DeltaMerger, EvmStateCommitter,
     FormatConverter, ISet, Recorder, SetHandler, StateDb,
 };
 use crate::orchestrator::scheduler::ID;
-use crate::store;
 use crate::store::SlotStore;
-use crate::store::concurrent;
 use alloy_evm::{
     EvmInternals,
     revm::{
@@ -22,6 +19,7 @@ use alloy_evm::{
 };
 use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_sol_types::{SolCall, SolValue};
+use std::cell::RefCell;
 
 const OWNER: Address = Address::repeat_byte(0x11);
 
@@ -152,13 +150,17 @@ fn elements(journal: &mut Journal<EmptyDB>, set: B256) -> Vec<u64> {
     slots(journal, set).into_iter().flatten().collect()
 }
 
-/// Reads one of `set`'s logs through OWNER's storage in `journal`.
-fn log(journal: &mut Journal<EmptyDB>, set: B256, log: property::Pending) -> Vec<U256> {
+/// Reads `set`'s live pending additions and removals through OWNER's storage in `journal`.
+fn pending(journal: &mut Journal<EmptyDB>, set: B256) -> (Vec<U256>, Vec<U256>) {
     let id = KeyCodec::derive_key(set.into());
     with_internals(journal, |internals| {
-        KeyCodec::delta(Property::Pending(log), id)
-            .decode(|key| internals.read(OWNER, key))
-            .unwrap()
+        let storage = RefCell::new(internals);
+        let mut set = Set::over(&storage, OWNER, id);
+        let delta = set.delta.as_mut().unwrap();
+        (
+            delta.added.elements().unwrap(),
+            delta.removed.elements().unwrap(),
+        )
     })
 }
 
@@ -251,10 +253,9 @@ fn removed_additions_keep_their_slots_and_are_restored_by_insert() {
     assert_eq!(length(&mut journal, set), U256::from(2));
     assert_eq!(elements(&mut journal, set), [7, 8]);
     assert_eq!(
-        log(&mut journal, set, property::Pending::DeltaAdded),
-        [U256::from(7), U256::from(8)]
+        pending(&mut journal, set),
+        (vec![U256::from(7), U256::from(8)], vec![])
     );
-    assert!(log(&mut journal, set, property::Pending::PendingRemovals).is_empty());
 }
 
 #[test]
@@ -276,18 +277,14 @@ fn committed_elements_are_staged_for_removal_and_restored_by_insert() {
     assert!(stage(&mut journal, set, 12, true));
     assert_eq!(slots(&mut journal, set), [None, Some(10), None, Some(12)]);
 
-    // Re-inserting only cancels the pending removal; the last removal takes its log word.
+    // Re-inserting only cancels the pending removal.
     assert!(stage(&mut journal, set, 9, true));
     assert!(contains(&mut journal, set, 9));
     assert_eq!(length(&mut journal, set), U256::from(4));
     assert_eq!(elements(&mut journal, set), [9, 10, 12]);
     assert_eq!(
-        log(&mut journal, set, property::Pending::DeltaAdded),
-        [U256::from(12)]
-    );
-    assert_eq!(
-        log(&mut journal, set, property::Pending::PendingRemovals),
-        [U256::from(11)]
+        pending(&mut journal, set),
+        (vec![U256::from(12)], vec![U256::from(11)])
     );
 }
 
@@ -311,7 +308,7 @@ fn element_zero_is_a_regular_member() {
 }
 
 #[test]
-fn pending_logs_keep_one_element_per_word() {
+fn pending_maps_keep_one_element_per_slot() {
     let mut journal: Journal<EmptyDB> = Journal::new(EmptyDB::default());
     let set = B256::repeat_byte(1);
     commit(&mut journal, set, &[30, 20, 10]);
@@ -319,40 +316,21 @@ fn pending_logs_keep_one_element_per_word() {
         assert!(stage(&mut journal, set, element, insert));
     }
 
-    // Each log's index 0 is its byte length; elements follow one per word, in call order.
+    // Each map's slots follow call order; a removed addition stays in `ADDED` and is staged in
+    // `REMOVED` like a committed element.
     let id = KeyCodec::derive_key(set.into());
-    let read = |journal: &mut Journal<EmptyDB>, property, index| {
-        let key = KeyCodec::delta(property, id).key(index).unwrap();
-        with_internals(journal, |internals| internals.read(OWNER, key).unwrap())
-    };
-    let added = (0..3)
-        .map(|i| {
-            read(
-                &mut journal,
-                Property::Pending(property::Pending::DeltaAdded),
-                i,
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(added, [U256::from(64), U256::from(7), U256::from(8)]); // 7 keeps its word.
-    let removals = (0..4)
-        .map(|i| {
-            read(
-                &mut journal,
-                Property::Pending(property::Pending::PendingRemovals),
-                i,
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        removals,
-        [
-            U256::from(96),
-            U256::from(7),
-            U256::from(10),
-            U256::from(20)
-        ]
-    );
+    with_internals(&mut journal, |internals| {
+        let storage = RefCell::new(internals);
+        let set = Set::over(&storage, OWNER, id);
+        let delta = set.delta.as_ref().unwrap();
+        assert_eq!(delta.added.span().unwrap(), 2);
+        assert_eq!(delta.added.get_at(0).unwrap(), Some(U256::from(7)));
+        assert_eq!(delta.added.get_at(1).unwrap(), Some(U256::from(8)));
+        assert_eq!(delta.removed.span().unwrap(), 3);
+        for (at, element) in [(0, 7), (1, 10), (2, 20)] {
+            assert_eq!(delta.removed.get_at(at).unwrap(), Some(U256::from(element)));
+        }
+    });
 }
 
 #[test]
@@ -517,9 +495,9 @@ fn sequences_merge_into_the_block_index_and_persist_as_the_committed_list() {
     let mut next = reload(&merged);
     assert_eq!(
         slots(&mut next, set),
-        [None, None, Some(3), Some(4), Some(5)]
+        [None, None, Some(3), Some(4), Some(5), None]
     );
-    assert_eq!(length(&mut next, set), U256::from(5));
+    assert_eq!(length(&mut next, set), U256::from(6));
     assert!(!contains(&mut next, set, 1) && !contains(&mut next, set, 6));
 
     // A later generation re-inserts a committed element pending removal, which restores it.
@@ -640,33 +618,28 @@ fn merged_deltas_apply_like_the_sequences_in_turn() {
     assert_eq!(elements(&mut once, set), vec![3, 4, 5]);
 }
 
+/// Merges `state`'s Set changes into `db`.
+fn merge(db: &mut StateDb, id: ID, state: &EvmState) {
+    let mut delta = Delta::default();
+    Applier::merge_from(&mut delta, id, &state[&OWNER].storage).unwrap();
+    Applier::merge_into(db, OWNER, delta).unwrap();
+}
+
 #[test]
 fn a_restore_cancels_an_earlier_states_removal() {
     let set = B256::repeat_byte(1);
-    let base = sequence(set, &[1, 2, 3]).inner.state;
-    // Block 1 removes 2; block 2, over block 1's state, re-inserts it.
+    // The first state removes 2 and merges; the second, over the result, re-inserts it.
+    let mut db = StateDb::new(sequence(set, &[1, 2, 3]).inner.state);
     let mut first = sequence(set, &[1, 2, 3]);
     assert!(stage(&mut first, set, 2, false));
-    let mut second = reload(&first.inner.state);
+    merge(&mut db, ID::new(0, 1), &first.inner.state);
+    let mut second = reload(db.inner());
     assert!(stage(&mut second, set, 2, true));
+    merge(&mut db, ID::new(0, 2), &second.inner.state);
 
-    let mut delta = Delta::default();
-    for (block, state) in [(1, &first.inner.state), (2, &second.inner.state)] {
-        let id = ID {
-            block,
-            ..Default::default()
-        };
-        Applier::merge_from(&mut delta, id, &state[&OWNER].storage).unwrap();
-    }
-    assert!(
-        delta
-            .sets
-            .iter()
-            .all(|(_, pending)| pending.removed.is_empty())
-    );
-    let mut db = StateDb::new(base);
-    Applier::merge_into(&mut db, OWNER, delta).unwrap();
-    assert_eq!(elements(&mut reload(db.inner()), set), vec![1, 2, 3]);
+    let mut next = reload(db.inner());
+    assert_eq!(pending(&mut next, set), (vec![], vec![]));
+    assert_eq!(elements(&mut next, set), vec![1, 2, 3]);
 }
 
 #[test]
@@ -726,103 +699,96 @@ fn pending_changes_read_as_the_applied_set() {
     }
     assert_eq!(elements(&mut journal, set), vec![2, 3, 5, 7, 8, 20, 21]);
 
-    // The committed slots stay as they are; the pending changes are read over them.
-    let pending = with_internals(&mut journal, |internals| {
-        SetDelta::load(id, |key| {
-            internals.read(OWNER, key).map_err(store::Error::database)
-        })
-        .unwrap()
+    // The committed entries stay as they are; the pending maps are read over them, every element
+    // keeping its slot.
+    with_internals(&mut journal, |internals| {
+        let storage = RefCell::new(internals);
+        let mut set = Set::over(&storage, OWNER, id);
+        assert_eq!(
+            set.entries.elements().unwrap(),
+            (1..=8).map(U256::from).collect::<Vec<_>>()
+        );
+        assert_eq!(set.span().unwrap(), 11);
+        assert_eq!(set.len().unwrap(), 7);
     });
-    let mut read = |key| {
-        with_internals(&mut journal, |internals| internals.read(OWNER, key))
-            .map_err(|error| store::Error::Database(format!("{error:?}")))
-    };
-    let mut merged = |key| pending.read(key, &mut read).unwrap();
-    let index = KeyCodec::delta(Property::Cached(Cached::Index), id);
-    let position = |element: u64| {
-        KeyCodec::element(Property::Cached(Cached::Position), id, U256::from(element))
-    };
-    // Every element keeps its slot; a removed one reads with an empty Position.
-    assert_eq!(merged(KeyCodec::length(id)), U256::from(11));
-    assert_eq!(merged(KeyCodec::indexed(id)), U256::from(1));
-    assert_eq!(merged(index.key(0).unwrap()), U256::from(11 * 32));
-    let order: Vec<u64> = (1..=12)
-        .map(|at| merged(index.key(at).unwrap()).to::<u64>())
-        .collect();
-    assert_eq!(order, [1, 2, 3, 4, 5, 6, 7, 8, 20, 22, 21, 0]);
-    for (element, at) in [(2, 2), (3, 3), (5, 5), (7, 7), (8, 8), (20, 9), (21, 11)] {
-        assert_eq!(merged(position(element)), U256::from(at));
-    }
-    for element in [1, 4, 6, 22] {
-        assert_eq!(merged(position(element)), U256::ZERO);
-    }
+    assert_eq!(
+        slots(&mut journal, set),
+        [
+            None,
+            Some(2),
+            Some(3),
+            None,
+            Some(5),
+            None,
+            Some(7),
+            Some(8),
+            Some(20),
+            None,
+            Some(21)
+        ]
+    );
 }
 
 #[test]
 fn nested_layers_read_each_levels_changes_over_the_level_below() {
     let set = B256::repeat_byte(5);
-    let id = KeyCodec::derive_key(set.into());
     // Level 1: committed 1..=6, 2 removed and 10 added, all pending.
-    let mut journal = sequence(set, &[1, 2, 3, 4, 5, 6]);
-    assert!(stage(&mut journal, set, 2, false));
-    assert!(stage(&mut journal, set, 10, true));
-    let outer =
-        concurrent::LazyOverlay::<_, CrdtDelta>::new(StateDb::new(journal.inner.state.clone()), 1);
+    let mut level = sequence(set, &[1, 2, 3, 4, 5, 6]);
+    assert!(stage(&mut level, set, 2, false));
+    assert!(stage(&mut level, set, 10, true));
+    let level = level.inner.state;
 
-    // Level 2 reads level 1 as committed: it removes 4 and level 1's 10, and adds 11.
-    let mut child = StateDb::with_fallback(
-        StateOverlay::new(EvmState::default(), StateOverlay::copy_balance_nonce),
-        Some(outer),
-    );
+    // Level 2 reads level 1's slots as stored: it removes 4 and level 1's 10, and adds 11.
+    let mut child = reload(&level);
     for element in [4, 10] {
-        assert!(Set::remove(&mut child, OWNER, id, U256::from(element)).unwrap());
+        assert!(stage(&mut child, set, element, false));
     }
-    assert!(Set::insert(&mut child, OWNER, id, U256::from(11)).unwrap());
-    // Level 2's own pending changes hold only its own.
-    let (added, removals): (Vec<U256>, Vec<U256>) = (
-        KeyCodec::delta(Property::Pending(property::Pending::DeltaAdded), id)
-            .decode(|key| child.read(OWNER, key))
-            .unwrap(),
-        KeyCodec::delta(Property::Pending(property::Pending::PendingRemovals), id)
-            .decode(|key| child.read(OWNER, key))
-            .unwrap(),
-    );
-    assert_eq!(added, [U256::from(11)]);
-    assert_eq!(removals, [U256::from(4), U256::from(10)]);
-    // Level 1's hole (2) comes through its layer, level 2's own from its removals.
+    assert!(stage(&mut child, set, 11, true));
+    assert_eq!(slots(&mut child, set), slots_after_both());
     assert_eq!(
-        Set::count_live(&mut child, OWNER, id).unwrap(),
+        call::<U256>(&mut child, &ISet::countLiveCall { set }),
         U256::from(5)
     );
 
-    // Through level 2's layer, a reader sees committed + level 1 + level 2.
-    let inner = concurrent::LazyOverlay::<_, CrdtDelta>::new(child, 1);
-    let mut reader = StateDb::with_fallback(
-        StateOverlay::new(EvmState::default(), StateOverlay::copy_balance_nonce),
-        Some(inner),
-    );
-    let span = Set::length(&mut reader, OWNER, id).unwrap();
-    assert_eq!(span, U256::from(8));
-    let live: Vec<u64> = (0..span.to::<u64>())
-        .filter_map(|at| Set::at(&mut reader, OWNER, id, U256::from(at)).unwrap())
-        .map(|element| element.to::<u64>())
-        .collect();
-    assert_eq!(live, [1, 3, 5, 6, 11]);
-    assert_eq!(
-        Set::count_live(&mut reader, OWNER, id).unwrap(),
-        U256::from(5)
-    );
-    for (element, position) in [
-        (1, 1),
-        (3, 3),
-        (5, 5),
-        (6, 6),
-        (11, 8),
-        (2, 0),
-        (4, 0),
-        (10, 0),
-    ] {
-        let key = KeyCodec::element(Property::Cached(Cached::Position), id, U256::from(element));
-        assert_eq!(reader.read(OWNER, key).unwrap(), U256::from(position));
-    }
+    // Its diff holds only its own changes: 11 added, 4 and level 1's 10 removed.
+    let mut delta = Delta::default();
+    Applier::merge_from(
+        &mut delta,
+        ID::default(),
+        &child.inner.state[&OWNER].storage,
+    )
+    .unwrap();
+    let [(_, changes)] = delta.sets.as_slice() else {
+        panic!("one Set changed");
+    };
+    assert_eq!(changes.added, [U256::from(11)]);
+    assert_eq!(changes.removed, [U256::from(4), U256::from(10)]);
+    assert!(changes.cancelled_removals.is_empty());
+
+    // Merged into level 1, a reader sees committed + level 1 + level 2.
+    let mut db = StateDb::new(level);
+    Applier::merge_into(&mut db, OWNER, delta).unwrap();
+    let mut reader = reload(db.inner());
+    assert_eq!(slots(&mut reader, set), slots_after_both());
+    assert_eq!(elements(&mut reader, set), [1, 3, 5, 6, 11]);
+    assert!(!contains(&mut reader, set, 10));
+
+    // A further level re-adding level 1's 10 restores it in its slot once merged.
+    assert!(stage(&mut reader, set, 10, true));
+    merge(&mut db, ID::default(), &reader.inner.state);
+    assert_eq!(elements(&mut reload(db.inner()), set), [1, 3, 5, 6, 10, 11]);
+}
+
+/// The slots of the nested layers' Set once both levels' changes are in.
+fn slots_after_both() -> Vec<Option<u64>> {
+    vec![
+        Some(1),
+        None,
+        Some(3),
+        None,
+        Some(5),
+        Some(6),
+        None,
+        Some(11),
+    ]
 }

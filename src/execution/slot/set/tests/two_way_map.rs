@@ -1,16 +1,21 @@
-use super::TwoWayHashMap;
+use super::{Layout, TwoWayHashMap};
 use crate::collections::stable_index_map::StableIndexMap;
+use crate::crdt::Crdt;
 use crate::crdt::collections::{IndexedSource, Set, SetDelta};
 use crate::execution::StateDb;
 use crate::execution::set::KeyCodec;
+use crate::store::SlotStore;
 use alloy_primitives::{Address, U256};
+use std::cell::RefCell;
+use std::fmt::Debug;
+use std::marker::PhantomData;
 
 const OWNER: Address = Address::repeat_byte(0x11);
 const ID: [u8; 6] = [1; 6];
 
 /// Both maps holding `elements`, inserted in order; each insert must agree.
 fn both(elements: &[u64]) -> (TwoWayHashMap<StateDb>, StableIndexMap<U256>) {
-    let mut two_way = TwoWayHashMap::new(StateDb::default(), OWNER, ID);
+    let mut two_way = TwoWayHashMap::new(StateDb::default(), OWNER, ID, Layout::ENTRIES);
     let mut stable = StableIndexMap::new(0);
     for &element in elements {
         let element = U256::from(element);
@@ -142,5 +147,116 @@ fn crdt_set_reads_the_same_over_either_map() {
             over_two_way.contains(&element).unwrap(),
             over_stable.contains(&element).unwrap()
         );
+    }
+}
+
+#[test]
+fn get_and_apply_delta_match() {
+    let (mut two_way, mut stable) = both(&[1, 2, 3]);
+    let removed = [U256::from(2), U256::from(8)];
+    let added = [U256::from(4), U256::from(1)];
+    two_way.apply_delta(&removed, &added).unwrap();
+    stable.apply_delta(&removed, &added);
+    assert_same(&mut two_way, &mut stable, &[1, 2, 3, 4, 8]);
+    for element in [1, 2, 3, 4, 8] {
+        let element = U256::from(element);
+        assert_eq!(
+            two_way.get(&element).unwrap(),
+            stable.get(&element).copied()
+        );
+    }
+}
+
+#[test]
+fn equality_matches() {
+    let (mut first, mut stable_first) = both(&[1, 2, 3]);
+    let (mut second, mut stable_second) = both(&[1, 2, 3]);
+    let check = |first: &TwoWayHashMap<StateDb>,
+                 second: &TwoWayHashMap<StateDb>,
+                 stable_first: &StableIndexMap<U256>,
+                 stable_second: &StableIndexMap<U256>| {
+        assert_eq!(first == second, stable_first == stable_second);
+    };
+    check(&first, &second, &stable_first, &stable_second);
+    assert!(first == second);
+
+    remove(&mut first, &mut stable_first, 2);
+    check(&first, &second, &stable_first, &stable_second);
+    assert!(first != second);
+
+    remove(&mut second, &mut stable_second, 2);
+    check(&first, &second, &stable_first, &stable_second);
+
+    // Compacting one side changes its layout.
+    first.compact().unwrap();
+    stable_first.compact();
+    check(&first, &second, &stable_first, &stable_second);
+
+    second.compact().unwrap();
+    stable_second.compact();
+    check(&first, &second, &stable_first, &stable_second);
+    assert!(first == second);
+}
+
+/// Asserts the storage-backed and in-memory sets read the same: counts, every slot and `probes`.
+fn assert_same_view<S: SlotStore>(
+    stored: &mut Set<U256, TwoWayHashMap<S>, TwoWayHashMap<S>, TwoWayHashMap<S>>,
+    memory: &mut Set<U256>,
+    probes: &[u64],
+) where
+    S::Error: Debug,
+{
+    assert_eq!(stored.len().unwrap(), memory.len().unwrap());
+    let span = memory.span().unwrap();
+    assert_eq!(stored.span().unwrap(), span);
+    for index in 0..=span {
+        assert_eq!(stored.get_at(index).unwrap(), memory.get_at(index).unwrap());
+    }
+    for &probe in probes {
+        let probe = U256::from(probe);
+        assert_eq!(
+            stored.contains(&probe).unwrap(),
+            memory.contains(&probe).unwrap()
+        );
+    }
+    assert_eq!(
+        stored.entries.elements().unwrap(),
+        IndexedSource::elements(&mut memory.entries).unwrap()
+    );
+}
+
+#[test]
+fn storage_backed_set_matches_the_in_memory_set() {
+    // The set and its pending maps share one store; incoming deltas are element lists.
+    let store = RefCell::new(StateDb::default());
+    let mut stored = Set::over(&store, OWNER, ID);
+    let mut memory = Set::<U256>::default();
+    let probes = [1, 2, 3, 4, 5, 6, 9];
+
+    // Each round: added, removed, then whether to commit.
+    let rounds: [(&[u64], &[u64], bool); 6] = [
+        (&[1, 2, 3, 4], &[], true),
+        (&[5, 2, 6], &[1, 5, 9], false),
+        (&[5], &[], false), // Restores the removed addition 5 in its slot.
+        (&[1], &[3], true),
+        (&[], &[9], false),
+        (&[9, 4], &[2, 6], true),
+    ];
+    for (added, removed, commit) in rounds {
+        let incoming = SetDelta {
+            added: added.iter().map(|&element| U256::from(element)).collect(),
+            removed: removed.iter().map(|&element| U256::from(element)).collect(),
+            place_holder: PhantomData,
+        };
+        assert_eq!(
+            stored.add_delta(&incoming).unwrap(),
+            memory.add_delta(&delta(added, removed)).unwrap()
+        );
+        assert_same_view(&mut stored, &mut memory, &probes);
+        if commit {
+            stored.apply_delta().unwrap();
+            memory.apply_delta().unwrap();
+            assert_same_view(&mut stored, &mut memory, &probes);
+        }
     }
 }

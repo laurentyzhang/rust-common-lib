@@ -2,9 +2,11 @@ use crate::store;
 use std::collections::HashMap;
 
 use super::*;
+use crate::crdt::collections::SetDelta;
+use crate::crdt::{Crdt, Set};
 use crate::execution::CrdtSlot;
 use crate::execution::set::{
-    KeyCodec, Property, Set,
+    KeyCodec, Property,
     property::{Cached, Persistent},
 };
 use alloy_evm::revm::state::{Account, AccountInfo, EvmStorageSlot};
@@ -77,12 +79,21 @@ fn batch(cache: &PersistentStore, insert: bool, element: u64) -> EvmState {
         StateOverlay::new(EvmState::default(), StateOverlay::add_balance_nonce_deltas),
         Some(cache),
     );
-    let element = U256::from(element);
-    match insert {
-        true => Set::insert(&mut block_db, OWNER, SET, element),
-        false => Set::remove(&mut block_db, OWNER, SET, element),
+    let element = vec![U256::from(element)];
+    let (added, removed) = match insert {
+        true => (element, Vec::new()),
+        false => (Vec::new(), element),
+    };
+    {
+        let storage = std::cell::RefCell::new(&mut block_db);
+        Set::over(&storage, OWNER, SET)
+            .add_delta(&SetDelta {
+                added,
+                removed,
+                place_holder: std::marker::PhantomData,
+            })
+            .unwrap();
     }
-    .unwrap();
     block_db.into_inner()
 }
 

@@ -1,4 +1,5 @@
 use crate::common::codec;
+use std::cell::RefCell;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -48,6 +49,21 @@ impl<T: SlotStore> SlotStore for &mut T {
     /// Writes through the borrowed store.
     fn write(&mut self, owner: Address, key: U256, value: U256) -> Result<(), Self::Error> {
         (**self).write(owner, key, value)
+    }
+}
+
+/// A shared store serves as one, so several types can use one store at once.
+impl<T: SlotStore> SlotStore for &RefCell<T> {
+    type Error = T::Error;
+
+    /// Reads through the shared store.
+    fn read(&mut self, owner: Address, key: U256) -> Result<U256, Self::Error> {
+        self.borrow_mut().read(owner, key)
+    }
+
+    /// Writes through the shared store.
+    fn write(&mut self, owner: Address, key: U256, value: U256) -> Result<(), Self::Error> {
+        self.borrow_mut().write(owner, key, value)
     }
 }
 

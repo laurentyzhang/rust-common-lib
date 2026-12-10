@@ -1,8 +1,7 @@
-use super::{Scalar, Type};
+use super::Type;
 use crate::crdt;
-use crate::crdt::state::{CrdtValue, DeltaOp, NumericError};
+use crate::crdt::state::{DeltaOp, NumericError};
 use alloy_primitives::U256 as AlloyU256;
-use std::borrow::Cow;
 
 impl Type for AlloyU256 {
     type Magnitude = AlloyU256;
@@ -24,11 +23,5 @@ impl Type for AlloyU256 {
 
     fn state_error(error: NumericError) -> crdt::Error {
         crdt::Error::U256(error)
-    }
-}
-
-impl From<Scalar<AlloyU256>> for CrdtValue<'static> {
-    fn from(value: Scalar<AlloyU256>) -> Self {
-        CrdtValue::U256(Cow::Owned(value))
     }
 }

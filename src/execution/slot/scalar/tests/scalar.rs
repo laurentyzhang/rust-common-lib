@@ -118,7 +118,10 @@ fn typed_loads_accept_full_width_values_and_magnitudes() {
         );
     }
 
-    storage.write(owner, slots.value, U256::ZERO).unwrap();
+    // A full-width delta: from the minimum up to the maximum.
+    storage
+        .write(owner, slots.value, I256::MIN.into_raw())
+        .unwrap();
     storage.write(owner, slots.pos_delta, U256::MAX).unwrap();
     assert_eq!(
         slots.load::<I256, _>(&mut storage, owner).unwrap().0.delta,

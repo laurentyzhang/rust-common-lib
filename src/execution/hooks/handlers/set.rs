@@ -1,9 +1,13 @@
 use super::super::{CallInput, CallOutput, CallScheme};
 use super::CallHandler;
+use crate::crdt::collections::SetDelta;
+use crate::crdt::{Crdt, Set};
 use crate::execution::{CallHookError, Recorder, key::Key, set};
 use alloy_evm::EvmInternals;
 use alloy_primitives::U256;
 use alloy_sol_types::{SolInterface, SolValue, sol};
+use std::cell::RefCell;
+use std::marker::PhantomData;
 
 sol! {
     interface ISet {
@@ -16,10 +20,10 @@ sol! {
     }
 }
 
-/// Ordered U256-element sets owned by the caller, one per set key. Calls work on the execution
-/// format plus the pending changes; `at` reads the index, then the pending additions, a removed
-/// element's slot reading as not found, `length` counts those slots and `countLive` the live
-/// elements.
+/// Ordered U256-element sets owned by the caller, one per set key. Calls work on the storage-backed
+/// Set: its committed elements plus its pending maps; `at` reads the committed elements, then the
+/// pending additions, a removed element's slot reading as not found, `length` counts those slots
+/// and `countLive` the live elements.
 pub struct SetHandler;
 
 impl CallHandler for SetHandler {
@@ -40,6 +44,14 @@ impl CallHandler for SetHandler {
         // Map the caller's set key to its private set ID.
         let set = set::KeyCodec::derive_key(key);
         let length = set::KeyCodec::length(set);
+        let storage = RefCell::new(internals);
+        let mut stored = Set::over(&storage, owner, set);
+        // One element to add or remove, as an incoming delta.
+        let change = |added: Vec<U256>, removed: Vec<U256>| SetDelta {
+            added,
+            removed,
+            place_holder: PhantomData,
+        };
         match ISet::ISetCalls::abi_decode_validate(input.input) {
             Ok(ISet::ISetCalls::insert(_) | ISet::ISetCalls::remove(_))
                 if input.scheme == CallScheme::StaticCall =>
@@ -48,12 +60,12 @@ impl CallHandler for SetHandler {
             }
             // Stage the change in the pending delta; returns whether it changed. Length is a delta for readers.
             Ok(ISet::ISetCalls::insert(call)) => {
-                let changed = set::Set::insert(internals, owner, set, call.element)?;
+                let changed = stored.add_delta(&change(vec![call.element], Vec::new()))?;
                 recorder.log_delta(Key::Storage(owner, length));
                 Ok(CallOutput::returned(0, changed.abi_encode()))
             }
             Ok(ISet::ISetCalls::remove(call)) => {
-                let changed = set::Set::remove(internals, owner, set, call.element)?;
+                let changed = stored.add_delta(&change(Vec::new(), vec![call.element]))?;
                 recorder.log_delta(Key::Storage(owner, length));
                 Ok(CallOutput::returned(0, changed.abi_encode()))
             }
@@ -67,25 +79,28 @@ impl CallHandler for SetHandler {
                     let key = set::KeyCodec::element(property, set, call.element);
                     recorder.log_read(Key::Storage(owner, key));
                 }
-                let found = set::Set::contains(internals, owner, set, call.element)?;
+                let found = stored.contains(&call.element)?;
                 Ok(CallOutput::returned(0, found.abi_encode()))
             }
             // Slot count; pending logs are this transaction's own data, so only Length is recorded.
             Ok(ISet::ISetCalls::length(_)) => {
                 recorder.log_read(Key::Storage(owner, length));
-                let count = set::Set::length(internals, owner, set)?;
+                let count = U256::from(stored.span()?);
                 Ok(CallOutput::returned(0, count.abi_encode()))
             }
             // Live element count; recorded like `length`.
             Ok(ISet::ISetCalls::countLive(_)) => {
                 recorder.log_read(Key::Storage(owner, length));
-                let count = set::Set::count_live(internals, owner, set)?;
+                let count = U256::from(stored.len()?);
                 Ok(CallOutput::returned(0, count.abi_encode()))
             }
             // The element in a slot unless removed: index order, then pending additions.
             Ok(ISet::ISetCalls::at(call)) => {
                 recorder.log_read(Key::Storage(owner, length));
-                let element = set::Set::at(internals, owner, set, call.index)?;
+                let element = match u64::try_from(call.index) {
+                    Ok(index) => stored.get_at(index)?,
+                    Err(_) => None,
+                };
                 Ok(CallOutput::returned(
                     0,
                     (element.is_some(), element.unwrap_or_default()).abi_encode_params(),

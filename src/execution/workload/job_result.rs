@@ -8,12 +8,11 @@ use op_alloy::consensus::OpReceiptEnvelope;
 use op_revm::OpHaltReason as EvmHaltReason;
 
 use super::ID;
-use crate::crdt::Scalar;
 use crate::execution::{RecorderOutput, key::Key, output::ExecutionOutput, scalar};
 
 use crate::{
     crdt::state::{
-        DeltaOp, Tracked,
+        Tracked,
         op::Operations,
         status::{Status, Tag},
         value::ValueSnapshots,
@@ -21,7 +20,7 @@ use crate::{
     namespace,
     orchestrator::resolver::{CommitDecision, CommitVerdict},
 };
-use alloy_primitives::{Address, Bytes, I256, U256};
+use alloy_primitives::{Address, Bytes, U256};
 
 pub trait ReceiptStatus {
     fn mark_failed(&mut self);
@@ -255,64 +254,41 @@ impl<R, H> JobResult<R, H> {
                 Tag::Missing
             };
 
-            // Balance changes are exported as a bounded U256 scalar for the sum checker.
-            let after = account.info.balance;
-            if account.original_info().balance != after {
-                let mut operations = Operations::default();
-                operations.deltas.increment();
-                let delta = if after > account.original_info().balance {
-                    DeltaOp::Add(after - account.original_info().balance)
+            // Balance and nonce changes carry their values, for the sum checkers to rebuild the
+            // scalars; a missing account's zero stays missing.
+            let status = |before: U256| {
+                if original == Tag::Missing && before.is_zero() {
+                    Status::Tag(Tag::Missing)
                 } else {
-                    DeltaOp::Sub(account.original_info().balance - after)
-                };
-                records.push((
+                    Status::Value(before)
+                }
+            };
+            for (key, before, after) in [
+                (
                     Key::balance(*address),
-                    Tracked {
-                        value: ValueSnapshots {
-                            original: Status::Tag(original),
-                            current: Status::Value(
-                                Scalar {
-                                    min: U256::ZERO,
-                                    max: U256::MAX,
-                                    value: account.original_info().balance,
-                                    delta: Some(delta),
-                                }
-                                .into(),
-                            ),
-                        },
-                        operations,
-                    },
-                ));
-            }
-
-            // Nonce changes are exported as a U64 scalar with the default bounds.
-            let after = account.info.nonce;
-            if account.original_info().nonce != after {
-                let mut operations = Operations::default();
-                operations.deltas.increment();
-                let delta = if after > account.original_info().nonce {
-                    DeltaOp::Add(after - account.original_info().nonce)
-                } else {
-                    DeltaOp::Sub(account.original_info().nonce - after)
-                };
-                records.push((
+                    account.original_info().balance,
+                    account.info.balance,
+                ),
+                (
                     Key::nonce(*address),
-                    Tracked {
-                        value: ValueSnapshots {
-                            original: Status::Tag(original),
-                            current: Status::Value(
-                                Scalar {
-                                    min: u64::MIN,
-                                    max: u64::MAX,
-                                    value: account.original_info().nonce,
-                                    delta: Some(delta),
-                                }
-                                .into(),
-                            ),
+                    U256::from(account.original_info().nonce),
+                    U256::from(account.info.nonce),
+                ),
+            ] {
+                if before != after {
+                    let mut operations = Operations::default();
+                    operations.deltas.increment();
+                    records.push((
+                        key,
+                        Tracked {
+                            value: ValueSnapshots {
+                                original: status(before),
+                                current: Status::Value(after),
+                            },
+                            operations,
                         },
-                        operations,
-                    },
-                ));
+                    ));
+                }
             }
 
             records.push((
@@ -347,19 +323,20 @@ impl<R, H> JobResult<R, H> {
                     Tag::Stripped
                 };
 
-                let current = if let Some((kind, _, property, _)) =
-                    scalar::KeyCodec::decode(*slot_key)
+                let decoded = scalar::KeyCodec::decode(*slot_key);
+                let current = if let Some((_, _, property, _)) = decoded
                     && property == scalar::Property::Value as u8
                 {
                     let slots = scalar::Scalar::new(*slot_key);
-                    let keys = [
+                    if [
                         slots.min,
                         slots.max,
                         slots.value,
                         slots.pos_delta,
                         slots.neg_delta,
-                    ];
-                    if keys.iter().any(|key| {
+                    ]
+                    .iter()
+                    .any(|key| {
                         account
                             .storage
                             .get(key)
@@ -367,35 +344,7 @@ impl<R, H> JobResult<R, H> {
                     }) {
                         operations.deltas.increment();
                     }
-                    let [min, max, base, positive, negative] = keys.map(|key| {
-                        account
-                            .storage
-                            .get(&key)
-                            .map(|slot| slot.present_value())
-                            .unwrap_or_default()
-                    });
-                    let delta = match positive.cmp(&negative) {
-                        std::cmp::Ordering::Greater => Some(DeltaOp::Add(positive - negative)),
-                        std::cmp::Ordering::Less => Some(DeltaOp::Sub(negative - positive)),
-                        std::cmp::Ordering::Equal => None,
-                    };
-                    Status::Value(if kind == scalar::Kind::I256 {
-                        Scalar {
-                            min: I256::from_raw(min),
-                            max: I256::from_raw(max),
-                            value: I256::from_raw(base),
-                            delta,
-                        }
-                        .into()
-                    } else {
-                        Scalar {
-                            min,
-                            max,
-                            value: base,
-                            delta,
-                        }
-                        .into()
-                    })
+                    Status::Tag(original)
                 } else if !value.is_changed() {
                     Status::Tag(original)
                 } else if !value.original_value().is_zero()
@@ -417,13 +366,26 @@ impl<R, H> JobResult<R, H> {
                     Status::Tag(Tag::Stripped)
                 };
 
+                // Scalar slots carry their words, for the sum checkers to rebuild the scalars.
+                let status = |word: U256| {
+                    if word.is_zero() {
+                        Status::Tag(Tag::Missing)
+                    } else {
+                        Status::Value(word)
+                    }
+                };
+                let (original, current) = match decoded {
+                    Some(_) => (
+                        status(value.original_value()),
+                        status(value.present_value()),
+                    ),
+                    None => (Status::Tag(original), current),
+                };
+
                 records.push((
                     Key::Storage(*address, *slot_key),
                     Tracked {
-                        value: ValueSnapshots {
-                            original: Status::Tag(original),
-                            current,
-                        },
+                        value: ValueSnapshots { original, current },
                         operations,
                     },
                 ));

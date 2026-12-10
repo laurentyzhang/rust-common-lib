@@ -1,10 +1,8 @@
 use super::join::Trigger;
 use super::{ID, JobResult, JobSequence, ReceiptStatus, TransactionGasLimit};
-use crate::crdt::state::CrdtDelta;
 use crate::execution::evm::state::sharded;
 use crate::execution::hooks::multiprocessor::Runner;
 use crate::orchestrator::scheduler::sender::{Sender, SenderNonceOffset};
-use crate::store::concurrent;
 use alloy_evm::{
     EvmFactory,
     block::{BlockExecutorFactory, ExecutableTxParts},
@@ -46,8 +44,8 @@ impl<Tx> Default for Generation<Tx> {
 }
 
 impl<Tx> Generation<Tx> {
-    /// Runs each parallel sequence with its own gas budget against the block `state`, read merged:
-    /// the earlier generations' pending changes as committed values. Each joiner first takes its
+    /// Runs each parallel sequence with its own gas budget against the block `state`, its slots read
+    /// as stored, the earlier generations' pending changes included. Each joiner first takes its
     /// triggers accepted and succeeded in the `previous` generation, kept with its results. A
     /// joiner not accepted fails its triggers, and both generations are refolded from the kept
     /// base. Then folds the finalized sequence states into the block state and returns it, with
@@ -113,12 +111,8 @@ impl<Tx> Generation<Tx> {
             }
         }
 
-        // Shared through a merging concurrency layer by the sequences and their multiprocessor
-        // readers until they all end.
-        let state = Arc::new(concurrent::LazyOverlay::<_, CrdtDelta>::new(
-            state,
-            self.sequences.len().max(1),
-        ));
+        // Shared by the sequences and their multiprocessor readers until they all end.
+        let state = Arc::new(state);
         // Execute sequences in parallel while preserving their planned order.
         let results: Result<Vec<_>, Error> = pool.install(|| {
             std::mem::take(&mut self.sequences)
@@ -161,9 +155,7 @@ impl<Tx> Generation<Tx> {
             }
             decided.push((results, committed));
         }
-        let mut state = Arc::into_inner(state)
-            .expect("the sequences' readers end with them")
-            .into_inner();
+        let mut state = Arc::into_inner(state).expect("the sequences' readers end with them");
 
         // Failed triggers change the previous generation: refold it on its base, then this one
         // on top, from the kept and rebuilt sequence states; nothing runs again.
@@ -338,8 +330,8 @@ impl<Tx> Generation<Tx> {
         failed
     }
 
-    /// Rebuilds the finalized state of every sequence with a job not accepted over `state`, read
-    /// through a merging concurrency layer, and returns `state`.
+    /// Rebuilds the finalized state of every sequence with a job not accepted over `state`, and
+    /// returns `state`.
     fn rebuild<R: ReceiptStatus, H: Clone, Fallback, const N: usize>(
         state: StateDb<Fallback, sharded::Sharded<N>>,
         sequences: Vec<(&mut [JobResult<R, H>], &mut EvmState)>,
@@ -347,13 +339,12 @@ impl<Tx> Generation<Tx> {
     where
         Fallback: DatabaseRef + Send + Sync + std::fmt::Debug + 'static,
     {
-        let state = concurrent::LazyOverlay::<_, CrdtDelta>::new(state, 1);
         for (results, committed) in sequences {
             if !JobSequence::<Tx>::is_all_accepted(results) {
                 *committed = JobSequence::<Tx>::rebuild_sequence_state(results, &state)?;
             }
         }
-        Ok(state.into_inner())
+        Ok(state)
     }
 
     /// Folds the finalized sequence states into the block `state` in their scheduled order.
