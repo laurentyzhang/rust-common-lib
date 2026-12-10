@@ -763,7 +763,6 @@ fn block_execution_carries_the_environment_block_number_into_ids() {
 #[test]
 fn deposits_run_in_order_and_preserve_storage_and_sender_nonces() {
     use crate::orchestrator::meta::MetaFieldId;
-    use alloy_evm::revm::state::EvmStorageSlot;
 
     let factory = ArcologyBlockExecutorFactory::new(
         OpAlloyReceiptBuilder::default(),

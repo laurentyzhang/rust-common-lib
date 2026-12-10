@@ -107,9 +107,10 @@ fn mdbx_state_replaces_and_deletes_slots() {
 
 #[test]
 fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
+    use crate::crdt::{Crdt, Set, collections::SetDelta};
     use crate::execution::evm::state::{StateDb, StateOverlay};
     use crate::execution::set::{
-        KeyCodec, Property, Set,
+        KeyCodec, Property,
         property::{Cached, Persistent},
     };
     use crate::store::committer::PersistentStoreCommitter;
@@ -167,12 +168,21 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
             StateOverlay::new(EvmState::default(), StateOverlay::add_balance_nonce_deltas),
             Some(cache),
         );
-        let element = U256::from(element);
-        match insert {
-            true => Set::insert(&mut block_db, owner, set, element),
-            false => Set::remove(&mut block_db, owner, set, element),
+        let element = vec![U256::from(element)];
+        let (added, removed) = match insert {
+            true => (element, Vec::new()),
+            false => (Vec::new(), element),
+        };
+        {
+            let storage = std::cell::RefCell::new(&mut block_db);
+            Set::over(&storage, owner, set)
+                .add_delta(&SetDelta {
+                    added,
+                    removed,
+                    place_holder: std::marker::PhantomData,
+                })
+                .unwrap();
         }
-        .unwrap();
         block_db.into_inner()
     };
     let commit = |committer: &mut PersistentStoreCommitter,

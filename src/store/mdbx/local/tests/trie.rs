@@ -1,8 +1,8 @@
 use super::*;
-use crate::crdt::{self, state::DeltaOp};
+use crate::crdt::{self, Crdt, Set, collections::SetDelta, state::DeltaOp};
 use crate::execution::CrdtSlot;
 use crate::execution::evm::state::{StateDb, StateOverlay};
-use crate::execution::set::{self, KeyCodec, Property, property::Persistent};
+use crate::execution::set::{KeyCodec, Property, property::Persistent};
 use crate::execution::{Recorder, scalar};
 use crate::namespace::Namespace;
 use crate::store::committer::PersistentStoreCommitter;
@@ -122,9 +122,15 @@ fn proofs_of_native_and_crdt_slots_verify_against_the_root() {
     // Batch 2, CRDT under the contract: a Set of 10, 20 and 30, and the bounds of a U256 and an
     // I256 scalar.
     let crdt_init = run(&committer.reader().unwrap(), &|db| {
-        for element in [10, 20, 30] {
-            set::Set::insert(db, owner, SET, U256::from(element)).unwrap();
-        }
+        let storage = std::cell::RefCell::new(&mut *db);
+        Set::over(&storage, owner, SET)
+            .add_delta(&SetDelta {
+                added: [10, 20, 30].map(U256::from).to_vec(),
+                removed: Vec::new(),
+                place_holder: std::marker::PhantomData,
+            })
+            .unwrap();
+        drop(storage);
         let bounds = crdt::Scalar::<U256> {
             min: U256::from(10),
             max: U256::from(100),
@@ -157,8 +163,15 @@ fn proofs_of_native_and_crdt_slots_verify_against_the_root() {
     native.insert(owner, updated);
     commit(&mut committer, 3, native);
     let crdt_update = run(&committer.reader().unwrap(), &|db| {
-        set::Set::remove(db, owner, SET, U256::from(20)).unwrap();
-        set::Set::insert(db, owner, SET, U256::from(40)).unwrap();
+        let storage = std::cell::RefCell::new(&mut *db);
+        Set::over(&storage, owner, SET)
+            .add_delta(&SetDelta {
+                added: vec![U256::from(40)],
+                removed: vec![U256::from(20)],
+                place_holder: std::marker::PhantomData,
+            })
+            .unwrap();
+        drop(storage);
         let (mut state, _) = u256.load::<U256, _>(db, owner).unwrap();
         state.delta = Some(DeltaOp::Add(U256::from(5)));
         u256.store(db, owner, &state, &mut Recorder::new(0))
