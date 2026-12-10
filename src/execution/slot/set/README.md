@@ -165,7 +165,7 @@ The same set once a commit removes 3 and adds 5:
 ## Changes during a block
 
 A transaction's `insert` and `remove` don't touch the indexed format. The storage-backed `Set`
-(`Set::over`) writes them straight into two pending maps in the owner's slots, each laid out like
+(`set::Set::new`) writes them straight into two pending maps in the owner's slots, each laid out like
 the index: `ADDED` holds the additions, `REMOVED` the elements pending removal, committed or added.
 A removed element keeps its slot; reinserting it only takes it out of `REMOVED`, which leaves a
 hole there. `ADDED` never loses an entry during a block.

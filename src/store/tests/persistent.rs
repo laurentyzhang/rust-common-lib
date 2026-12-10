@@ -2,11 +2,11 @@ use crate::store;
 use std::collections::HashMap;
 
 use super::*;
+use crate::crdt::Crdt;
 use crate::crdt::collections::SetDelta;
-use crate::crdt::{Crdt, Set};
 use crate::execution::CrdtSlot;
 use crate::execution::set::{
-    KeyCodec, Property,
+    KeyCodec, Property, Set,
     property::{Cached, Persistent},
 };
 use alloy_evm::revm::state::{Account, AccountInfo, EvmStorageSlot};
@@ -86,7 +86,7 @@ fn batch(cache: &PersistentStore, insert: bool, element: u64) -> EvmState {
     };
     {
         let storage = std::cell::RefCell::new(&mut block_db);
-        Set::over(&storage, OWNER, SET)
+        Set::new(&storage, OWNER, SET)
             .add_delta(&SetDelta {
                 added,
                 removed,

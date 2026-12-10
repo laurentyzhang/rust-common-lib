@@ -12,9 +12,9 @@ use alloy_primitives::map::HashMap;
 use alloy_primitives::{Address, U256};
 
 use super::property::Pending;
-use super::{KeyCodec, Layout, Property};
+use super::{KeyCodec, Layout, Property, Set};
+use crate::crdt::Crdt;
 use crate::crdt::collections::SetDelta;
-use crate::crdt::{Crdt, Set};
 use crate::execution::slot::DeltaMerger;
 use crate::execution::workload::ID;
 use crate::store::SlotStore;
@@ -122,7 +122,7 @@ impl DeltaMerger for Applier {
     {
         let store = RefCell::new(store);
         for (id, changes) in delta.sets {
-            let mut set = Set::over(&store, owner, id);
+            let mut set = Set::new(&store, owner, id);
             let Some(pending) = &set.delta else {
                 continue;
             };

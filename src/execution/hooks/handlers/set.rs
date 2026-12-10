@@ -1,7 +1,7 @@
 use super::super::{CallInput, CallOutput, CallScheme};
 use super::CallHandler;
+use crate::crdt::Crdt;
 use crate::crdt::collections::SetDelta;
-use crate::crdt::{Crdt, Set};
 use crate::execution::{CallHookError, Recorder, key::Key, set};
 use alloy_evm::EvmInternals;
 use alloy_primitives::U256;
@@ -45,7 +45,7 @@ impl CallHandler for SetHandler {
         let set = set::KeyCodec::derive_key(key);
         let length = set::KeyCodec::length(set);
         let storage = RefCell::new(internals);
-        let mut stored = Set::over(&storage, owner, set);
+        let mut stored = set::Set::new(&storage, owner, set);
         // One element to add or remove, as an incoming delta.
         let change = |added: Vec<U256>, removed: Vec<U256>| SetDelta {
             added,
@@ -85,13 +85,13 @@ impl CallHandler for SetHandler {
             // Slot count; pending logs are this transaction's own data, so only Length is recorded.
             Ok(ISet::ISetCalls::length(_)) => {
                 recorder.log_read(Key::Storage(owner, length));
-                let count = U256::from(stored.span()?);
+                let count = U256::from(stored.length()?);
                 Ok(CallOutput::returned(0, count.abi_encode()))
             }
             // Live element count; recorded like `length`.
             Ok(ISet::ISetCalls::countLive(_)) => {
                 recorder.log_read(Key::Storage(owner, length));
-                let count = U256::from(stored.len()?);
+                let count = U256::from(stored.count_live()?);
                 Ok(CallOutput::returned(0, count.abi_encode()))
             }
             // The element in a slot unless removed: index order, then pending additions.

@@ -107,10 +107,10 @@ fn mdbx_state_replaces_and_deletes_slots() {
 
 #[test]
 fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
-    use crate::crdt::{Crdt, Set, collections::SetDelta};
+    use crate::crdt::{Crdt, collections::SetDelta};
     use crate::execution::evm::state::{StateDb, StateOverlay};
     use crate::execution::set::{
-        KeyCodec, Property,
+        KeyCodec, Property, Set,
         property::{Cached, Persistent},
     };
     use crate::store::committer::PersistentStoreCommitter;
@@ -175,7 +175,7 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
         };
         {
             let storage = std::cell::RefCell::new(&mut block_db);
-            Set::over(&storage, owner, set)
+            Set::new(&storage, owner, set)
                 .add_delta(&SetDelta {
                     added,
                     removed,

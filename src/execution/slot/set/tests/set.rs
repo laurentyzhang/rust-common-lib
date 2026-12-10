@@ -1,7 +1,8 @@
 use super::property::{self, Cached, Persistent};
-use super::{Applier, Converter, Delta, KeyCodec, Property};
-use crate::crdt::Set;
-use crate::crdt::collections::IndexedSource;
+use super::{Applier, Converter, Delta, KeyCodec, Layout, Property, Set, TwoWayHashMap};
+use crate::collections::stable_index_map::StableIndexMap;
+use crate::crdt::collections::{IndexedSource, SetDelta};
+use crate::crdt::{self, Crdt};
 use crate::execution::{
     ApiAddress, CallInput, CallOutput, CallRouter, CallScheme, DeltaMerger, EvmStateCommitter,
     FormatConverter, ISet, Recorder, SetHandler, StateDb,
@@ -20,8 +21,11 @@ use alloy_evm::{
 use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_sol_types::{SolCall, SolValue};
 use std::cell::RefCell;
+use std::fmt::Debug;
+use std::marker::PhantomData;
 
 const OWNER: Address = Address::repeat_byte(0x11);
+const SET_ID: [u8; 6] = [1; 6];
 
 /// Calls the Set handler as OWNER through the router.
 fn invoke(journal: &mut Journal<EmptyDB>, call: &impl SolCall, scheme: CallScheme) -> CallOutput {
@@ -155,7 +159,7 @@ fn pending(journal: &mut Journal<EmptyDB>, set: B256) -> (Vec<U256>, Vec<U256>) 
     let id = KeyCodec::derive_key(set.into());
     with_internals(journal, |internals| {
         let storage = RefCell::new(internals);
-        let mut set = Set::over(&storage, OWNER, id);
+        let mut set = Set::new(&storage, OWNER, id);
         let delta = set.delta.as_mut().unwrap();
         (
             delta.added.elements().unwrap(),
@@ -321,7 +325,7 @@ fn pending_maps_keep_one_element_per_slot() {
     let id = KeyCodec::derive_key(set.into());
     with_internals(&mut journal, |internals| {
         let storage = RefCell::new(internals);
-        let set = Set::over(&storage, OWNER, id);
+        let set = Set::new(&storage, OWNER, id);
         let delta = set.delta.as_ref().unwrap();
         assert_eq!(delta.added.span().unwrap(), 2);
         assert_eq!(delta.added.get_at(0).unwrap(), Some(U256::from(7)));
@@ -703,13 +707,13 @@ fn pending_changes_read_as_the_applied_set() {
     // keeping its slot.
     with_internals(&mut journal, |internals| {
         let storage = RefCell::new(internals);
-        let mut set = Set::over(&storage, OWNER, id);
+        let mut set = Set::new(&storage, OWNER, id);
         assert_eq!(
             set.entries.elements().unwrap(),
             (1..=8).map(U256::from).collect::<Vec<_>>()
         );
-        assert_eq!(set.span().unwrap(), 11);
-        assert_eq!(set.len().unwrap(), 7);
+        assert_eq!(set.length().unwrap(), 11);
+        assert_eq!(set.count_live().unwrap(), 7);
     });
     assert_eq!(
         slots(&mut journal, set),
@@ -791,4 +795,111 @@ fn slots_after_both() -> Vec<Option<u64>> {
         None,
         Some(11),
     ]
+}
+
+/// A delta adding `added` in order and removing `removed`.
+fn delta(added: &[u64], removed: &[u64]) -> SetDelta<U256> {
+    let mut delta = SetDelta::default();
+    for &element in added {
+        let element = U256::from(element);
+        delta.added.insert(KeyCodec::id(element), element);
+    }
+    delta.removed = removed.iter().map(|&element| U256::from(element)).collect();
+    delta
+}
+
+#[test]
+fn crdt_set_reads_the_same_over_either_map() {
+    let mut two_way = TwoWayHashMap::new(StateDb::default(), OWNER, SET_ID, Layout::ENTRIES);
+    let mut stable = StableIndexMap::new(0);
+    for element in [1, 2, 3, 4].map(U256::from) {
+        two_way.insert(element).unwrap();
+        stable.insert(element, element);
+    }
+    let pending = delta(&[5, 6], &[2]);
+    let mut over_two_way = crdt::Set {
+        entries: two_way,
+        delta: Some(pending.clone()),
+    };
+    let mut over_stable = crdt::Set {
+        entries: stable,
+        delta: Some(pending),
+    };
+
+    assert_eq!(over_two_way.len().unwrap(), over_stable.len().unwrap());
+    let span = over_stable.span().unwrap();
+    assert_eq!(over_two_way.span().unwrap(), span);
+    for index in 0..=span {
+        assert_eq!(
+            over_two_way.get_at(index).unwrap(),
+            over_stable.get_at(index).unwrap()
+        );
+    }
+    for element in [1, 2, 3, 5, 6, 7] {
+        let element = U256::from(element);
+        assert_eq!(
+            over_two_way.contains(&element).unwrap(),
+            over_stable.contains(&element).unwrap()
+        );
+    }
+}
+
+/// Asserts the storage-backed and in-memory sets read the same: counts, every slot and `probes`.
+fn assert_same_view<S: SlotStore>(stored: &mut Set<S>, memory: &mut crdt::Set<U256>, probes: &[u64])
+where
+    S::Error: Debug,
+{
+    assert_eq!(stored.count_live().unwrap(), memory.len().unwrap());
+    let span = memory.span().unwrap();
+    assert_eq!(stored.length().unwrap(), span);
+    for index in 0..=span {
+        assert_eq!(stored.get_at(index).unwrap(), memory.get_at(index).unwrap());
+    }
+    for &probe in probes {
+        let probe = U256::from(probe);
+        assert_eq!(
+            stored.contains(&probe).unwrap(),
+            memory.contains(&probe).unwrap()
+        );
+    }
+    assert_eq!(
+        stored.entries.elements().unwrap(),
+        IndexedSource::elements(&mut memory.entries).unwrap()
+    );
+}
+
+#[test]
+fn storage_backed_set_matches_the_in_memory_set() {
+    // The set and its pending maps share one store; incoming deltas are element lists.
+    let store = RefCell::new(StateDb::default());
+    let mut stored = Set::new(&store, OWNER, SET_ID);
+    let mut memory = crdt::Set::<U256>::default();
+    let probes = [1, 2, 3, 4, 5, 6, 9];
+
+    // Each round: added, removed, then whether to commit.
+    let rounds: [(&[u64], &[u64], bool); 6] = [
+        (&[1, 2, 3, 4], &[], true),
+        (&[5, 2, 6], &[1, 5, 9], false),
+        (&[5], &[], false), // Restores the removed addition 5 in its slot.
+        (&[1], &[3], true),
+        (&[], &[9], false),
+        (&[9, 4], &[2, 6], true),
+    ];
+    for (added, removed, commit) in rounds {
+        let incoming = SetDelta {
+            added: added.iter().map(|&element| U256::from(element)).collect(),
+            removed: removed.iter().map(|&element| U256::from(element)).collect(),
+            place_holder: PhantomData,
+        };
+        assert_eq!(
+            stored.add_delta(&incoming).unwrap(),
+            memory.add_delta(&delta(added, removed)).unwrap()
+        );
+        assert_same_view(&mut stored, &mut memory, &probes);
+        if commit {
+            stored.apply_delta().unwrap();
+            memory.apply_delta().unwrap();
+            assert_same_view(&mut stored, &mut memory, &probes);
+        }
+    }
 }
