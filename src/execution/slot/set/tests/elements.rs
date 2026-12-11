@@ -1,4 +1,4 @@
-use super::{Layout, TwoWayHashMap};
+use super::{IndexedElements, Layout};
 use crate::collections::stable_index_map::StableIndexMap;
 use crate::crdt::collections::IndexedSource;
 use crate::execution::StateDb;
@@ -8,8 +8,8 @@ const OWNER: Address = Address::repeat_byte(0x11);
 const ID: [u8; 6] = [1; 6];
 
 /// Both maps holding `elements`, inserted in order; each insert must agree.
-fn both(elements: &[u64]) -> (TwoWayHashMap<StateDb>, StableIndexMap<U256>) {
-    let mut two_way = TwoWayHashMap::new(StateDb::default(), OWNER, ID, Layout::ENTRIES);
+fn both(elements: &[u64]) -> (IndexedElements<StateDb>, StableIndexMap<U256>) {
+    let mut two_way = IndexedElements::new(StateDb::default(), OWNER, ID, Layout::ENTRIES);
     let mut stable = StableIndexMap::new(0);
     for &element in elements {
         let element = U256::from(element);
@@ -23,7 +23,7 @@ fn both(elements: &[u64]) -> (TwoWayHashMap<StateDb>, StableIndexMap<U256>) {
 
 /// Asserts both maps read the same: count, elements, every slot past the end, and `probes`' positions.
 fn assert_same(
-    two_way: &mut TwoWayHashMap<StateDb>,
+    two_way: &mut IndexedElements<StateDb>,
     stable: &mut StableIndexMap<U256>,
     probes: &[u64],
 ) {
@@ -48,7 +48,7 @@ fn assert_same(
 }
 
 /// Removes `element` from both maps; both must report the same index.
-fn remove(two_way: &mut TwoWayHashMap<StateDb>, stable: &mut StableIndexMap<U256>, element: u64) {
+fn remove(two_way: &mut IndexedElements<StateDb>, stable: &mut StableIndexMap<U256>, element: u64) {
     let element = U256::from(element);
     assert_eq!(
         two_way.remove(element).unwrap(),
@@ -123,8 +123,8 @@ fn get_and_apply_delta_match() {
 fn equality_matches() {
     let (mut first, mut stable_first) = both(&[1, 2, 3]);
     let (mut second, mut stable_second) = both(&[1, 2, 3]);
-    let check = |first: &TwoWayHashMap<StateDb>,
-                 second: &TwoWayHashMap<StateDb>,
+    let check = |first: &IndexedElements<StateDb>,
+                 second: &IndexedElements<StateDb>,
                  stable_first: &StableIndexMap<U256>,
                  stable_second: &StableIndexMap<U256>| {
         assert_eq!(first == second, stable_first == stable_second);
@@ -148,4 +148,20 @@ fn equality_matches() {
     stable_second.compact();
     check(&first, &second, &stable_first, &stable_second);
     assert!(first == second);
+}
+
+#[test]
+fn a_reset_list_fills_again_without_its_old_elements() {
+    let (mut two_way, _) = both(&[1, 0, 3, 4]);
+    two_way.reset().unwrap();
+    let mut stable = StableIndexMap::new(0);
+    assert_same(&mut two_way, &mut stable, &[0, 1, 3, 4]);
+
+    // Each new element takes a slot an old one left behind, 3 moving to the front.
+    for added in [[3, 7], [8, 4]] {
+        let added = added.map(U256::from);
+        two_way.apply_delta(&[U256::from(1)], &added).unwrap();
+        stable.apply_delta(&[U256::from(1)], &added);
+        assert_same(&mut two_way, &mut stable, &[0, 1, 3, 4, 7, 8]);
+    }
 }

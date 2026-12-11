@@ -158,8 +158,8 @@ impl FormatConverter for Converter {
 impl Converter {
     /// Returns each Set `delta` touches, with its committed elements in `store` and its elements
     /// once `delta` is applied: the additions follow in (block, generation, sequence, job) order,
-    /// then the removals leave both, each element kept once. The pending maps start each block
-    /// empty, so a block's changes cancel none of their entries.
+    /// then the removals leave both, each element kept once; a pruned Set keeps only the additions.
+    /// The pending maps start each block empty, so a block's changes cancel none of their entries.
     fn commit<S: SlotStore>(
         store: &mut S,
         owner: Address,
@@ -173,7 +173,8 @@ impl Converter {
             let base = Self::elements(store, owner, set)?;
             let removed: HashSet<U256> = changes.removed.into_iter().collect();
             let mut seen = HashSet::<U256>::default();
-            let new = base
+            let kept = if changes.pruned { &[] } else { base.as_slice() };
+            let new = kept
                 .iter()
                 .chain(&changes.added)
                 .filter(|element| !removed.contains(*element))

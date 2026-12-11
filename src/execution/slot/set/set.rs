@@ -1,4 +1,4 @@
-use super::{Layout, TwoWayHashMap};
+use super::{IndexedElements, Layout};
 use crate::crdt::collections::{IndexedSource, SetDelta};
 use crate::crdt::{self, Crdt};
 use crate::store::{self, SlotStore};
@@ -7,10 +7,10 @@ use std::fmt::Debug;
 use std::marker::PhantomData;
 
 /// A Set of `U256` elements in its owner's storage: the committed elements and both pending maps
-/// are `TwoWayHashMap`s on one store `H`.
+/// are `IndexedElements` on one store `H`.
 pub struct Set<H> {
-    pub(crate) entries: TwoWayHashMap<H>,
-    pub(crate) delta: Option<SetDelta<U256, TwoWayHashMap<H>, TwoWayHashMap<H>>>,
+    pub(crate) entries: IndexedElements<H>,
+    pub(crate) delta: Option<SetDelta<U256, IndexedElements<H>, IndexedElements<H>>>,
 }
 
 /// Compares the committed elements and the pending maps.
@@ -35,10 +35,10 @@ where
         H: Copy,
     {
         Self {
-            entries: TwoWayHashMap::new(storage, owner, id, Layout::ENTRIES),
+            entries: IndexedElements::new(storage, owner, id, Layout::ENTRIES),
             delta: Some(SetDelta {
-                added: TwoWayHashMap::new(storage, owner, id, Layout::ADDED),
-                removed: TwoWayHashMap::new(storage, owner, id, Layout::REMOVED),
+                added: IndexedElements::new(storage, owner, id, Layout::ADDED),
+                removed: IndexedElements::new(storage, owner, id, Layout::REMOVED),
                 place_holder: PhantomData,
             }),
         }
@@ -89,14 +89,32 @@ where
             None => self.entries.get(element)?.is_some(),
         })
     }
+
+    /// Drops every committed element and resets the length to the block's additions, which stay;
+    /// returns whether there was any to drop. A dropped element inserted again is a new addition.
+    pub fn prune(&mut self) -> Result<bool, store::Error> {
+        if self.entries.span()? == 0 {
+            return Ok(false);
+        }
+        if let Some(delta) = &mut self.delta {
+            // Keep only the additions' removals, so the live count stays right.
+            for element in delta.removed.elements()? {
+                if delta.added.get(&element)?.is_none() {
+                    delta.removed.remove(element)?;
+                }
+            }
+        }
+        self.entries.reset()?;
+        Ok(true)
+    }
 }
 
 /// Pending changes and commits over storage: the committed elements and the pending changes are
 /// maps in one store; incoming deltas are plain lists.
 impl<H: SlotStore>
     Crdt<
-        TwoWayHashMap<H>,
-        SetDelta<U256, TwoWayHashMap<H>, TwoWayHashMap<H>>,
+        IndexedElements<H>,
+        SetDelta<U256, IndexedElements<H>, IndexedElements<H>>,
         SetDelta<U256, Vec<U256>, Vec<U256>>,
     > for Set<H>
 where
@@ -105,12 +123,12 @@ where
     type Error = store::Error;
 
     /// Returns the committed elements.
-    fn value(&self) -> Option<&TwoWayHashMap<H>> {
+    fn value(&self) -> Option<&IndexedElements<H>> {
         Some(&self.entries)
     }
 
     /// Returns the pending maps.
-    fn delta(&self) -> Option<&SetDelta<U256, TwoWayHashMap<H>, TwoWayHashMap<H>>> {
+    fn delta(&self) -> Option<&SetDelta<U256, IndexedElements<H>, IndexedElements<H>>> {
         self.delta.as_ref()
     }
 
@@ -165,7 +183,7 @@ where
     }
 
     /// No bounds.
-    fn bounds(&self) -> Option<(&TwoWayHashMap<H>, &TwoWayHashMap<H>)> {
+    fn bounds(&self) -> Option<(&IndexedElements<H>, &IndexedElements<H>)> {
         None
     }
 

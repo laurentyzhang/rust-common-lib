@@ -62,10 +62,11 @@ impl Layout {
     }
 }
 
-/// Two maps in one store: `index` (index to element) and `position` (element to index + 1). A
-/// removed element keeps its `index` slot; a slot is live only while `position` points back to it.
+/// Elements of a Set, each with its index, looked up either way in one store: `index` (index to
+/// element) and `position` (element to index + 1). A removed element keeps its `index` slot; a slot
+/// is live only while `position` points back to it.
 /// The store sits in a `RefCell` so reads work through `&self`.
-pub struct TwoWayHashMap<S> {
+pub struct IndexedElements<S> {
     storage: RefCell<S>,
     owner: Address,
     id: [u8; 6],
@@ -73,7 +74,7 @@ pub struct TwoWayHashMap<S> {
 }
 
 /// Inserts, removals and compaction over the store.
-impl<S: SlotStore> TwoWayHashMap<S>
+impl<S: SlotStore> IndexedElements<S>
 where
     S::Error: Debug,
 {
@@ -89,7 +90,16 @@ where
 
     /// Returns `element` if it is live.
     pub fn get(&self, element: &U256) -> Result<Option<U256>, store::Error> {
-        Ok((!self.read(self.position_key(*element))?.is_zero()).then_some(*element))
+        Ok(self.index_of(element)?.map(|_| *element))
+    }
+
+    /// Returns `element`'s index; a position past the length is one `reset` left behind.
+    pub fn index_of(&self, element: &U256) -> Result<Option<u64>, store::Error> {
+        let position = Self::index(self.read(self.position_key(*element))?)?;
+        let Some(index) = position.checked_sub(1) else {
+            return Ok(None);
+        };
+        Ok((index < self.span()?).then_some(index))
     }
 
     /// Returns the live element at `index`, or `None` for a hole or past the end.
@@ -117,6 +127,12 @@ where
             self.remove(element)?;
         }
         for &element in added {
+            // Clear the position `reset` left behind for the slot this element may take.
+            let end = self.span()?;
+            let position = self.position_key(self.stored_at(end)?);
+            if self.read(position)? == U256::from(end + 1) {
+                self.write(position, U256::ZERO)?;
+            }
             self.insert(element)?;
         }
         Ok(())
@@ -124,34 +140,31 @@ where
 
     /// Appends `element`; returns its index, or `None` if present.
     pub fn insert(&mut self, element: U256) -> Result<Option<u64>, store::Error> {
-        let position = self.position_key(element);
-        if !self.read(position)?.is_zero() {
+        if self.index_of(&element)?.is_some() {
             return Ok(None);
         }
         let index = self.span()?;
         self.write(self.index_key(index)?, element)?;
-        self.write(position, U256::from(index + 1))?;
+        self.write(self.position_key(element), U256::from(index + 1))?;
         self.write(self.word_key(self.layout.length), U256::from(index + 1))?;
         Ok(Some(index))
     }
 
     /// Removes `element`, leaving its slot as a hole; returns its index.
     pub fn remove(&mut self, element: U256) -> Result<Option<u64>, store::Error> {
-        let position = self.position_key(element);
-        let stored = Self::index(self.read(position)?)?;
-        if stored == 0 {
+        let Some(index) = self.index_of(&element)? else {
             return Ok(None);
-        }
-        self.write(position, U256::ZERO)?;
+        };
+        self.write(self.position_key(element), U256::ZERO)?;
         let holes = self.word_key(self.layout.holes);
         let count = self.read(holes)?;
         self.write(holes, count + U256::from(1))?;
         let first = self.word_key(self.layout.first_removed);
         let lowest = Self::index(self.read(first)?)?;
-        if lowest == 0 || stored < lowest {
-            self.write(first, U256::from(stored))?;
+        if lowest == 0 || index + 1 < lowest {
+            self.write(first, U256::from(index + 1))?;
         }
-        Ok(Some(stored - 1))
+        Ok(Some(index))
     }
 
     /// Closes the holes, renumbering the live elements after the first removed one.
@@ -190,6 +203,12 @@ where
             }
             self.write(key, U256::ZERO)?;
         }
+        self.reset()
+    }
+
+    /// Drops every element by zeroing the three words; the elements' own slots stay behind, past
+    /// the length.
+    pub fn reset(&mut self) -> Result<(), store::Error> {
         for word in [
             self.layout.length,
             self.layout.holes,
@@ -238,7 +257,7 @@ where
 }
 
 /// A list in the owner's storage; holds no holes once compacted.
-impl<S: SlotStore> IndexedSource<U256> for TwoWayHashMap<S>
+impl<S: SlotStore> IndexedSource<U256> for IndexedElements<S>
 where
     S::Error: Debug,
 {
@@ -246,8 +265,7 @@ where
 
     /// Returns `element`'s index.
     fn position(&mut self, element: &U256) -> Result<Option<u64>, store::Error> {
-        let stored = Self::index(self.read(self.position_key(*element))?)?;
-        Ok(stored.checked_sub(1))
+        self.index_of(element)
     }
 
     /// Returns the live element at `index`.
@@ -273,7 +291,7 @@ where
 
 /// Compares the slots: the same span and the same live element in each. A failed read compares
 /// unequal.
-impl<S: SlotStore> PartialEq for TwoWayHashMap<S>
+impl<S: SlotStore> PartialEq for IndexedElements<S>
 where
     S::Error: Debug,
 {
@@ -287,5 +305,5 @@ where
 }
 
 #[cfg(test)]
-#[path = "tests/two_way_map.rs"]
+#[path = "tests/elements.rs"]
 mod tests;

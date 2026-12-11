@@ -13,6 +13,7 @@ sol! {
     interface ISet {
         function insert(bytes32 set, uint256 element) external returns (bool);
         function remove(bytes32 set, uint256 element) external returns (bool);
+        function prune(bytes32 set) external returns (bool);
         function contains(bytes32 set, uint256 element) external view returns (bool);
         function length(bytes32 set) external view returns (uint256);
         function countLive(bytes32 set) external view returns (uint256);
@@ -53,11 +54,9 @@ impl CallHandler for SetHandler {
             place_holder: PhantomData,
         };
         match ISet::ISetCalls::abi_decode_validate(input.input) {
-            Ok(ISet::ISetCalls::insert(_) | ISet::ISetCalls::remove(_))
-                if input.scheme == CallScheme::StaticCall =>
-            {
-                Ok(CallOutput::reverted(0, Vec::new()))
-            }
+            Ok(
+                ISet::ISetCalls::insert(_) | ISet::ISetCalls::remove(_) | ISet::ISetCalls::prune(_),
+            ) if input.scheme == CallScheme::StaticCall => Ok(CallOutput::reverted(0, Vec::new())),
             // Stage the change in the pending delta; returns whether it changed. Length is a delta for readers.
             Ok(ISet::ISetCalls::insert(call)) => {
                 let changed = stored.add_delta(&change(vec![call.element], Vec::new()))?;
@@ -69,17 +68,30 @@ impl CallHandler for SetHandler {
                 recorder.log_delta(Key::Storage(owner, length));
                 Ok(CallOutput::returned(0, changed.abi_encode()))
             }
+            // Drop the committed elements: a delta for `Length`'s readers and one removal for them
+            // all. With none left it depends on nothing a parallel transaction can change.
+            Ok(ISet::ISetCalls::prune(_)) => {
+                let pruned = stored.prune()?;
+                if pruned {
+                    recorder.log_delta(Key::Storage(owner, length));
+                    recorder.log_delete(Key::Storage(owner, set::KeyCodec::committed(set)));
+                }
+                Ok(CallOutput::returned(0, pruned.abi_encode()))
+            }
             // Index membership plus pending flags; a pending removal wins over a pending addition.
             Ok(ISet::ISetCalls::contains(call)) => {
+                let found = stored.contains(&call.element)?;
+                // A prune would drop it only if it is a committed element.
+                if found && stored.entries.get(&call.element)?.is_some() {
+                    recorder.log_read(Key::Storage(owner, set::KeyCodec::committed(set)));
+                }
                 for property in [
-                    set::Property::Persistent(set::property::Persistent::Node),
                     set::Property::Pending(set::property::Pending::Added),
                     set::Property::Pending(set::property::Pending::Removed),
                 ] {
                     let key = set::KeyCodec::element(property, set, call.element);
                     recorder.log_read(Key::Storage(owner, key));
                 }
-                let found = stored.contains(&call.element)?;
                 Ok(CallOutput::returned(0, found.abi_encode()))
             }
             // Slot count; pending logs are this transaction's own data, so only Length is recorded.

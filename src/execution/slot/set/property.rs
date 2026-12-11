@@ -13,8 +13,8 @@ pub enum Property {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, strum_macros::FromRepr)]
 #[repr(u8)]
 pub enum Persistent {
-    Committed = 0x10, // All the committed elements; holds no value.
-    Length = 0x11,    // Live element count, in both formats.
+    Committed = 0x10, // All the committed elements, in conflict records; holds no value.
+    Length = 0x11,    // Live element count, in both formats; 0 once the block prunes the set.
     Head = 0x12,      // First element of the list.
     Tail = 0x13,      // Last element of the list.
     Node = 0x14,      // Element after x; empty for Tail, and an empty Node before Tail means 0.
@@ -49,7 +49,7 @@ pub enum Cached {
     // Removed elements of the levels above that keep their slots; read through the pending
     // changes, never stored.
     Holes = 0x33,
-    FirstRemoved = 0x34, // Lowest removed index + 1 of a TwoWayHashMap; 0 for none.
+    FirstRemoved = 0x34, // Lowest removed index + 1 of an IndexedElements; 0 for none.
 }
 
 /// Converting a property to and from its key byte.

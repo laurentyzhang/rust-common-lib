@@ -16,12 +16,16 @@ Each sequence records its own additions and removals during execution. Generatio
 ## Contract interface
 
 Each element is a `U256`. A contract uses a 32-byte key to select which set an `ISet` call
-operates on. The interface provides `insert`, `remove`, `contains`, `length`, `countLive` and
-`at`, which reads the element in a slot.
+operates on. The interface provides `insert`, `remove`, `prune`, `contains`, `length`, `countLive`
+and `at`, which reads the element in a slot.
 
 A removed element keeps its slot until the block's commit: `at` reports the slot as not found
 and `length` counts it; `countLive` doesn't. Reinserting a removed element, committed or added in
 the block, restores it in its slot.
+
+`prune` drops every committed element at once and resets the length; the block's additions stay,
+now starting at slot 0. Unlike a removed element, a pruned one keeps no slot: inserting it again
+adds it as a new element.
 
 ## Compact and indexed formats
 
@@ -62,7 +66,7 @@ element; the next key is computed from it.
 
 | #    | Property    | Key field | Value                                       |
 |------|-------------|-----------|---------------------------------------------|
-| 0x10 | `Committed` | zeros     | none; stands for all the committed elements |
+| 0x10 | `Committed` | zeros     | none; conflict records' key for them all    |
 | 0x11 | `Length`    | zeros     | number of elements                          |
 | 0x12 | `Head`      | zeros     | first element                               |
 | 0x13 | `Tail`      | zeros     | last element                                |
@@ -188,10 +192,14 @@ hole there. `ADDED` never loses an entry during a block.
 | insert a new element                          | append to `ADDED`                               |
 | insert an element pending removal             | remove it from `REMOVED`; it is back in its slot |
 | remove a committed element or a pending addition | append to `REMOVED`                          |
+| prune                                         | take the committed elements out of `REMOVED`, then set `Length` to 0 |
+
+A prune leaves the index itself as it is: an element is committed only if its `Position` is within
+`Length`, so the cost depends on the block's removals, not on the set's size.
 
 Reads combine the indexed format with the pending maps:
 
-- **member(x):** in `ADDED` or committed, and not in `REMOVED`.
+- **member(x):** in `ADDED` or committed (its `Position` within `Length`), and not in `REMOVED`.
 - **at(i):** the index, then `ADDED`'s slots; a slot whose element is in `REMOVED` reads as not
   found.
 - **length:** `Length` + `AddedLength`.
@@ -205,7 +213,7 @@ each block empty.
 Every store above the persistent store only merges: at each sequence and generation commit,
 `Applier::merge_from` reads each accepted state's own changes from its pending maps' original and
 present slots, and `Applier::merge_into` applies them to the shared pending maps through the
-storage-backed `Set`'s `add_delta`. The committed index stays as the block found it. Conflict
+storage-backed `Set`. The committed index stays as the block found it. Conflict
 detection guarantees that the states' changes are independent, so the merge is a plain union:
 
 1. The live entries past a map's original length are new: additions in `ADDED`, removals in
@@ -213,8 +221,15 @@ detection guarantees that the states' changes are independent, so the merge is a
 2. A `Removed` position going from set to empty cancels the base's pending removal in that slot,
    so it becomes an addition, which restores the element. `ADDED` never loses an entry, so it
    has no cancels.
-3. The additions keep (block, generation, sequence, job) order; `add_delta` keeps each element
+3. `Length` going to zero is a prune. It is applied before the rest, and the committed elements it
+   took out of `REMOVED` aren't restored.
+4. The additions keep (block, generation, sequence, job) order; `add_delta` keeps each element
    once.
+
+A prune is one record on `Committed` and a delta on `Length`, so it conflicts with `length`,
+`countLive`, `at` and a `contains` that finds a committed element, not with another prune, an
+`insert` or a `remove`. It also conflicts with a `contains` of a committed element an earlier
+generation removed, as it clears that removal.
 
 A level reads the levels above as stored: their pending maps are its base, so its diff holds
 only its own changes.
@@ -223,8 +238,8 @@ only its own changes.
 
 The persistent store applies the merged pending changes once, through its two committers, which
 get the same accepted batches; the pending maps never reach it. Each takes a Set's committed
-elements, appends the additions in batch order, and drops the removals from both, each element
-kept once:
+elements, none if the block pruned it, appends the additions in batch order, and drops the removals
+from both, each element kept once:
 
 - **The cache** (`Converter::reindex`) rewrites `Index` and `Position` from the first position
   that changed, with no holes, and keeps no pending changes. A Set it doesn't hold is skipped and

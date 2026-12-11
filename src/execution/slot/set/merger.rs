@@ -11,7 +11,7 @@ use alloy_evm::revm::state::EvmStorage;
 use alloy_primitives::map::HashMap;
 use alloy_primitives::{Address, U256};
 
-use super::property::Pending;
+use super::property::{Pending, Persistent};
 use super::{KeyCodec, Layout, Property, Set};
 use crate::crdt::Crdt;
 use crate::crdt::collections::SetDelta;
@@ -23,12 +23,13 @@ use crate::store::SlotStore;
 /// independent changes over one base.
 pub struct Applier;
 
-/// One Set's changes, read from states' pending maps: the entries they added to each map, and the
-/// slots of the base's pending removals they cancelled.
+/// One Set's changes, read from states' slots: whether one pruned it, the entries they added to
+/// each pending map, and the slots of the base's pending removals they cancelled.
 #[derive(Debug, Default)]
 pub struct Changes {
-    pub(super) added: Vec<U256>,             // New additions, in order.
-    pub(super) removed: Vec<U256>,           // New removals.
+    pub(super) pruned: bool,       // The committed elements are dropped.
+    pub(super) added: Vec<U256>,   // New additions, in order.
+    pub(super) removed: Vec<U256>, // New removals.
     pub(super) cancelled_removals: Vec<u64>, // Slots in `REMOVED` of pending removals cancelled.
 }
 
@@ -47,8 +48,9 @@ impl DeltaMerger for Applier {
 
     /// Keeps the state's own changes over its base: per pending map, the live entries past its
     /// original `Length` are new, and a `Removed` position going from set to empty cancels the
-    /// base's removal at that slot; `ADDED` never loses an entry. The committer merges the states
-    /// in (block, generation, sequence, job) order, which the additions keep.
+    /// base's removal at that slot; `ADDED` never loses an entry. The committed `Length` going to
+    /// zero is a prune. The committer merges the states in (block, generation, sequence, job)
+    /// order, which the additions keep.
     fn merge_from(
         delta: &mut Self::Delta,
         _id: ID,
@@ -62,14 +64,14 @@ impl DeltaMerger for Applier {
         let index = |word: U256| u64::try_from(word).map_err(|_| codec::Error::Invalid);
         let mut changed = HashMap::<[u8; 6], Changes>::default();
         for (&key, slot) in slots {
-            let Some((set, Property::Pending(property), _)) = KeyCodec::decode(key) else {
+            let Some((set, property, _)) = KeyCodec::decode(key) else {
                 continue;
             };
             let (before, after) = (slot.original_value, slot.present_value);
             let changes = changed.entry(set).or_default();
             match property {
-                Pending::AddedLength | Pending::RemovedLength => {
-                    let (layout, new) = if property == Pending::AddedLength {
+                Property::Pending(Pending::AddedLength | Pending::RemovedLength) => {
+                    let (layout, new) = if property == Layout::ADDED.length {
                         (Layout::ADDED, &mut changes.added)
                     } else {
                         (Layout::REMOVED, &mut changes.removed)
@@ -81,14 +83,20 @@ impl DeltaMerger for Applier {
                         }
                     }
                 }
-                Pending::Removed if !before.is_zero() && after.is_zero() => {
+                Property::Pending(Pending::Removed) if !before.is_zero() && after.is_zero() => {
                     changes.cancelled_removals.push(index(before)? - 1);
+                }
+                Property::Persistent(Persistent::Length)
+                    if !before.is_zero() && after.is_zero() =>
+                {
+                    changes.pruned = true;
                 }
                 _ => {}
             }
         }
         let empty = |changes: &Changes| {
-            changes.added.is_empty()
+            !changes.pruned
+                && changes.added.is_empty()
                 && changes.removed.is_empty()
                 && changes.cancelled_removals.is_empty()
         };
@@ -101,6 +109,7 @@ impl DeltaMerger for Applier {
                 }
             };
             let merged = &mut delta.sets[at].1;
+            merged.pruned |= changes.pruned;
             merged.added.extend(changes.added);
             merged.removed.extend(changes.removed);
             merged.cancelled_removals.extend(changes.cancelled_removals);
@@ -108,10 +117,10 @@ impl DeltaMerger for Applier {
         Ok(())
     }
 
-    /// Writes the delta into the pending maps through the storage-backed Set's `add_delta`: a
-    /// cancelled removal is an addition, which restores the element. An element both cancelled and
-    /// removed again is left out, as the base already holds it so. The committed elements stay
-    /// unchanged.
+    /// Writes the delta through the storage-backed Set: a prune first, then the rest into the
+    /// pending maps with `add_delta`. A cancelled removal is an addition, which restores the
+    /// element. An element both cancelled and removed again is left out, as the base already holds
+    /// it so.
     fn merge_into<S: SlotStore>(
         store: &mut S,
         owner: Address,
@@ -128,7 +137,14 @@ impl DeltaMerger for Applier {
             };
             let mut cancelled_removals = Vec::new();
             for at in changes.cancelled_removals {
-                cancelled_removals.push(pending.removed.stored_at(at)?);
+                let element = pending.removed.stored_at(at)?;
+                // A prune drops the committed elements, so only an addition can be restored.
+                if !changes.pruned || pending.added.get(&element)?.is_some() {
+                    cancelled_removals.push(element);
+                }
+            }
+            if changes.pruned {
+                set.prune()?;
             }
             // Keeps the elements of `list` missing from `other`.
             let without = |list: &[U256], other: &[U256]| -> Vec<U256> {

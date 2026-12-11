@@ -254,6 +254,42 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
             assert_eq!(cached(&cache, position), U256::from(at));
         }
     }
+
+    // Batch 6 prunes the Set, then adds 60 and 20: MDBX holds 60 → 20 and no other link.
+    let sixth = {
+        let cache = committer.reader().unwrap();
+        let mut block_db = StateDb::with_fallback(
+            StateOverlay::new(EvmState::default(), StateOverlay::add_balance_nonce_deltas),
+            Some(&*cache),
+        );
+        {
+            let storage = std::cell::RefCell::new(&mut block_db);
+            let mut pruned = Set::new(&storage, owner, set);
+            assert!(pruned.prune().unwrap());
+            pruned
+                .add_delta(&SetDelta {
+                    added: vec![U256::from(60), U256::from(20)],
+                    removed: Vec::new(),
+                    place_holder: std::marker::PhantomData,
+                })
+                .unwrap();
+        }
+        block_db.into_inner()
+    };
+    commit(&mut committer, vec![(6, sixth)], vec![6]);
+    assert_eq!(stored(KeyCodec::head(set)), U256::from(60));
+    assert_eq!(stored(KeyCodec::tail(set)), U256::from(20));
+    assert_eq!(stored(KeyCodec::length(set)), U256::from(2));
+    for (element, successor) in [(60, 20), (20, 0), (10, 0), (40, 0), (50, 0)] {
+        assert_eq!(stored(node(element)), U256::from(successor));
+    }
+    assert_eq!(stored(KeyCodec::committed(set)), U256::ZERO);
+    let cache = committer.reader().unwrap();
+    for (at, element) in [(1, 60), (2, 20), (0, 10), (0, 40), (0, 50)] {
+        let position =
+            KeyCodec::element(Property::Cached(Cached::Position), set, U256::from(element));
+        assert_eq!(cached(&cache, position), U256::from(at));
+    }
 }
 
 #[test]

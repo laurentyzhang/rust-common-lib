@@ -309,3 +309,51 @@ fn a_flush_fails_while_a_reader_holds_the_cache() {
     committer.commit().unwrap();
     assert!(committer.flush(false).is_ok());
 }
+
+#[test]
+fn the_cache_commits_a_prune_as_the_blocks_additions_alone() {
+    let mut committer =
+        PhysicalStoreCacheCommitter::<CrdtSlot>::new(Arc::new(<PersistentStore>::new(
+            1 << 20,
+            64,
+            ByWeight,
+            Default::default(),
+            Some(Arc::new(store())),
+        )));
+    // The block prunes 10 and 20, then adds 30 and 10.
+    let cache = committer.reader().unwrap();
+    let mut block_db = StateDb::with_fallback(
+        StateOverlay::new(EvmState::default(), StateOverlay::add_balance_nonce_deltas),
+        Some(&*cache),
+    );
+    {
+        let storage = std::cell::RefCell::new(&mut block_db);
+        let mut set = Set::new(&storage, OWNER, SET);
+        assert!(set.prune().unwrap());
+        set.add_delta(&SetDelta {
+            added: vec![U256::from(30), U256::from(10)],
+            removed: Vec::new(),
+            place_holder: std::marker::PhantomData,
+        })
+        .unwrap();
+    }
+    let changes = block_db.into_inner();
+    drop(cache);
+    committer.buffer(1, changes);
+    committer.stage(vec![1]).unwrap();
+    committer.commit().unwrap();
+    committer.flush(true).unwrap();
+
+    let cache = committer.reader().unwrap();
+    let read = |key: U256| cache.storage_ref(OWNER, key).unwrap();
+    let index = KeyCodec::delta(Property::Cached(Cached::Index), SET);
+    assert_eq!(read(KeyCodec::length(SET)), U256::from(2));
+    for (at, element) in [(1, 30), (2, 10), (0, 20)] {
+        let position =
+            KeyCodec::element(Property::Cached(Cached::Position), SET, U256::from(element));
+        assert_eq!(read(position), U256::from(at));
+        if at > 0 {
+            assert_eq!(read(index.key(at).unwrap()), U256::from(element));
+        }
+    }
+}

@@ -1,5 +1,5 @@
 use super::property::{self, Cached, Persistent};
-use super::{Applier, Converter, Delta, KeyCodec, Layout, Property, Set, TwoWayHashMap};
+use super::{Applier, Converter, Delta, IndexedElements, KeyCodec, Layout, Property, Set};
 use crate::collections::stable_index_map::StableIndexMap;
 use crate::crdt::collections::{IndexedSource, SetDelta};
 use crate::crdt::{self, Crdt};
@@ -7,6 +7,8 @@ use crate::execution::{
     ApiAddress, CallInput, CallOutput, CallRouter, CallScheme, DeltaMerger, EvmStateCommitter,
     FormatConverter, ISet, Recorder, SetHandler, StateDb,
 };
+use crate::execution::{JobResult, key::Key};
+use crate::orchestrator::resolver::{Checker, ConflictDetector};
 use crate::orchestrator::scheduler::ID;
 use crate::store::SlotStore;
 use alloy_evm::{
@@ -14,11 +16,14 @@ use alloy_evm::{
     revm::{
         Journal,
         context::{BlockEnv, CfgEnv, JournalTr, TxEnv},
+        context_interface::result::{
+            ExecutionResult, Output, ResultAndState, ResultGas, SuccessReason,
+        },
         database::EmptyDB,
         state::{AccountStatus, EvmState},
     },
 };
-use alloy_primitives::{Address, B256, U256, keccak256};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_sol_types::{SolCall, SolValue};
 use std::cell::RefCell;
 use std::fmt::Debug;
@@ -29,16 +34,26 @@ const SET_ID: [u8; 6] = [1; 6];
 
 /// Calls the Set handler as OWNER through the router.
 fn invoke(journal: &mut Journal<EmptyDB>, call: &impl SolCall, scheme: CallScheme) -> CallOutput {
+    record(journal, &call.abi_encode(), scheme, &mut Recorder::new(0))
+}
+
+/// Calls the Set handler as OWNER through the router with encoded `data`, its accesses going to
+/// `recorder`.
+fn record(
+    journal: &mut Journal<EmptyDB>,
+    data: &[u8],
+    scheme: CallScheme,
+    recorder: &mut Recorder,
+) -> CallOutput {
     let (block, tx) = (BlockEnv::default(), TxEnv::default());
     let cfg: CfgEnv = CfgEnv::default();
-    let data = call.abi_encode();
     let input = CallInput {
         in_join_phase: false,
         caller: OWNER,
         target: ApiAddress::Set.address(),
         code_address: ApiAddress::Set.address(),
         value: U256::ZERO,
-        input: &data,
+        input: data,
         gas_limit: 500_000,
         scheme,
     };
@@ -48,7 +63,7 @@ fn invoke(journal: &mut Journal<EmptyDB>, call: &impl SolCall, scheme: CallSchem
         .unwrap();
     let mut internals = EvmInternals::new(journal, &block, &cfg, &tx);
     router
-        .dispatch(&input, &mut internals, &mut Recorder::new(0))
+        .dispatch(&input, &mut internals, recorder)
         .unwrap()
         .unwrap()
 }
@@ -810,7 +825,7 @@ fn delta(added: &[u64], removed: &[u64]) -> SetDelta<U256> {
 
 #[test]
 fn crdt_set_reads_the_same_over_either_map() {
-    let mut two_way = TwoWayHashMap::new(StateDb::default(), OWNER, SET_ID, Layout::ENTRIES);
+    let mut two_way = IndexedElements::new(StateDb::default(), OWNER, SET_ID, Layout::ENTRIES);
     let mut stable = StableIndexMap::new(0);
     for element in [1, 2, 3, 4].map(U256::from) {
         two_way.insert(element).unwrap();
@@ -902,4 +917,410 @@ fn storage_backed_set_matches_the_in_memory_set() {
             assert_same_view(&mut stored, &mut memory, &probes);
         }
     }
+}
+
+/// A call that changes a Set.
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Insert(u64),
+    Remove(u64),
+    Prune,
+}
+
+/// Makes `change` to `set` through the handler; returns whether it changed anything.
+fn change(journal: &mut Journal<EmptyDB>, set: B256, change: Change) -> bool {
+    match change {
+        Change::Insert(element) => stage(journal, set, element, true),
+        Change::Remove(element) => stage(journal, set, element, false),
+        Change::Prune => call::<bool>(journal, &ISet::pruneCall { set }),
+    }
+}
+
+/// What a Set should hold, kept as plain lists.
+#[derive(Default)]
+struct Model {
+    committed: Vec<u64>,
+    added: Vec<u64>,
+    removed: Vec<u64>,
+}
+
+impl Model {
+    /// Makes `change`; returns whether it changed anything.
+    fn change(&mut self, change: Change) -> bool {
+        match change {
+            Change::Insert(element) => {
+                if let Some(at) = self.removed.iter().position(|&removed| removed == element) {
+                    self.removed.remove(at);
+                    return true;
+                }
+                let new = !self.live().contains(&element);
+                if new {
+                    self.added.push(element);
+                }
+                new
+            }
+            Change::Remove(element) => {
+                let live = self.live().contains(&element);
+                if live {
+                    self.removed.push(element);
+                }
+                live
+            }
+            Change::Prune => {
+                let pruned = !self.committed.is_empty();
+                if pruned {
+                    self.committed.clear();
+                    self.removed.retain(|element| self.added.contains(element));
+                }
+                pruned
+            }
+        }
+    }
+
+    /// The elements by slot, `None` for a removed one.
+    fn slots(&self) -> Vec<Option<u64>> {
+        self.committed
+            .iter()
+            .chain(&self.added)
+            .map(|element| (!self.removed.contains(element)).then_some(*element))
+            .collect()
+    }
+
+    /// The live elements in order.
+    fn live(&self) -> Vec<u64> {
+        self.slots().into_iter().flatten().collect()
+    }
+
+    /// Ends the block: the live elements become the committed ones.
+    fn commit(&mut self) {
+        *self = Self {
+            committed: self.live(),
+            ..Default::default()
+        };
+    }
+}
+
+/// Asserts `set` reads as `model` through every call.
+fn assert_reads(journal: &mut Journal<EmptyDB>, set: B256, model: &Model) {
+    assert_eq!(slots(journal, set), model.slots());
+    let live = model.live();
+    assert_eq!(
+        call::<U256>(journal, &ISet::countLiveCall { set }),
+        U256::from(live.len())
+    );
+    for element in 0..8 {
+        assert_eq!(contains(journal, set, element), live.contains(&element));
+    }
+}
+
+/// Applies the block's changes in `block` to `base`, the state before it: through the list when
+/// `listed`, as MDBX does, else through the index, as the cache does.
+fn end_block(base: &EvmState, block: &EvmState, listed: bool) -> EvmState {
+    let mut delta = Delta::default();
+    Applier::merge_from(&mut delta, ID::default(), &block[&OWNER].storage).unwrap();
+    let mut ended = base.clone();
+    let storage = &mut ended.get_mut(&OWNER).unwrap().storage;
+    let mut store = StateDb::new(base.clone());
+    if listed {
+        storage.retain(|&key, _| {
+            KeyCodec::decode(key)
+                .is_some_and(|(_, property, _)| matches!(property, Property::Persistent(_)))
+        });
+        storage.extend(Converter::compact(&mut store, OWNER, delta).unwrap());
+    } else {
+        storage.extend(Converter::reindex(&mut store, OWNER, delta).unwrap());
+    }
+    ended
+}
+
+#[test]
+fn prune_drops_the_committed_elements_and_keeps_the_blocks_additions() {
+    let mut journal: Journal<EmptyDB> = Journal::new(EmptyDB::default());
+    let set = B256::repeat_byte(1);
+    commit(&mut journal, set, &[1, 2, 3]);
+    for (element, insert) in [(2, false), (4, true), (5, true), (5, false)] {
+        assert!(stage(&mut journal, set, element, insert));
+    }
+
+    let prune = ISet::pruneCall { set };
+    assert!(
+        invoke(&mut journal, &prune, CallScheme::StaticCall)
+            .output
+            .is_empty()
+    );
+    assert_eq!(length(&mut journal, set), U256::from(5));
+
+    // The length restarts at the additions, the removed 5 keeping its slot.
+    assert!(call::<bool>(&mut journal, &prune));
+    assert_eq!(slots(&mut journal, set), [Some(4), None]);
+    assert_eq!(
+        call::<U256>(&mut journal, &ISet::countLiveCall { set }),
+        U256::from(1)
+    );
+    assert!([1, 2, 3, 5].map(|element| contains(&mut journal, set, element)) == [false; 4]);
+    assert!(!stage(&mut journal, set, 1, false)); // Nothing left to remove.
+    assert!(!call::<bool>(&mut journal, &prune)); // Nor to prune.
+
+    // Dropped elements come back as new ones, whether removed before the prune or not; an
+    // addition is still restored in its slot.
+    for element in [3, 2, 5] {
+        assert!(stage(&mut journal, set, element, true));
+    }
+    assert_eq!(elements(&mut journal, set), [4, 5, 3, 2]);
+}
+
+#[test]
+fn prune_reads_merges_and_commits_like_a_plain_list() {
+    let set = B256::repeat_byte(1);
+    let id = KeyCodec::derive_key(set.into());
+    let mut seed = 7u64;
+    let mut random = |below: u64| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) % below
+    };
+    let mut prunes = 0;
+    for _ in 0..8 {
+        let mut model = Model {
+            committed: vec![1, 0, 3, 5],
+            ..Default::default()
+        };
+        let mut base = reload(&sequence(set, &[1, 0, 3, 5]).inner.state)
+            .inner
+            .state;
+        // One journal takes every change itself, applying the pending ones at each block's end.
+        let mut direct = reload(&base);
+        for _ in 0..3 {
+            // The block's levels: each runs over the ones merged before it.
+            let mut block = StateDb::new(base.clone());
+            for _ in 0..4 {
+                let mut level = reload(block.inner());
+                for _ in 0..random(4) {
+                    let next = match random(9) {
+                        0 => Change::Prune,
+                        1..=4 => Change::Insert(random(8)),
+                        _ => Change::Remove(random(8)),
+                    };
+                    let changed = model.change(next);
+                    prunes += usize::from(changed && matches!(next, Change::Prune));
+                    assert_eq!(change(&mut level, set, next), changed);
+                    assert_eq!(change(&mut direct, set, next), changed);
+                }
+                assert_reads(&mut level, set, &model);
+                merge(&mut block, ID::default(), &level.inner.state);
+                assert_reads(&mut reload(block.inner()), set, &model);
+            }
+            assert_reads(&mut direct, set, &model);
+
+            // Block end: the list and the index hold the live elements, with no holes.
+            model.commit();
+            with_internals(&mut direct, |internals| {
+                let storage = RefCell::new(internals);
+                Set::new(&storage, OWNER, id).apply_delta().unwrap();
+            });
+            assert_reads(&mut direct, set, &model);
+            let [list, index] = [true, false].map(|listed| end_block(&base, block.inner(), listed));
+            assert_reads(&mut reload(&list), set, &model);
+            assert_reads(&mut reload(&index), set, &model);
+            base = reload(&list).inner.state;
+        }
+    }
+    assert!(prunes >= 8, "{prunes}");
+}
+
+/// An earlier generation's state: 1, 2 and 3 committed, 4 and 5 added, 2 and 5 removed.
+fn earlier_generation(set: B256) -> EvmState {
+    let mut block = StateDb::new(reload(&sequence(set, &[1, 2, 3]).inner.state).inner.state);
+    let mut earlier = reload(block.inner());
+    for (element, insert) in [(4, true), (5, true), (2, false), (5, false)] {
+        assert!(stage(&mut earlier, set, element, insert));
+    }
+    merge(&mut block, ID::default(), &earlier.inner.state);
+    block.into_inner()
+}
+
+#[test]
+fn a_prune_merges_with_parallel_changes_in_any_order() {
+    let set = B256::repeat_byte(1);
+    let base = earlier_generation(set);
+    let cases: [(&[Change], &[Change], &[Option<u64>]); 7] = [
+        // Both prune, and both add 1 back: one new element.
+        (
+            &[Change::Prune, Change::Insert(1)],
+            &[Change::Prune, Change::Insert(1)],
+            &[Some(4), None, Some(1)],
+        ),
+        (
+            &[Change::Prune],
+            &[Change::Insert(6)],
+            &[Some(4), None, Some(6)],
+        ),
+        // Removing a committed element leaves no removal behind.
+        (&[Change::Prune], &[Change::Remove(1)], &[Some(4), None]),
+        (&[Change::Prune], &[Change::Remove(4)], &[None, None]),
+        // The prune drops a committed element restored beside it, but not a restored addition.
+        (&[Change::Prune], &[Change::Insert(2)], &[Some(4), None]),
+        (&[Change::Prune], &[Change::Insert(5)], &[Some(4), Some(5)]),
+        // 2, pending removal when pruned, comes back as a new element and is removed again.
+        (
+            &[Change::Prune, Change::Insert(2), Change::Remove(2)],
+            &[],
+            &[Some(4), None, None],
+        ),
+    ];
+    for (first, second, expected) in cases {
+        let states = [first, second].map(|changes| {
+            let mut journal = reload(&base);
+            for &next in changes {
+                assert!(change(&mut journal, set, next), "{next:?}");
+            }
+            journal.inner.state
+        });
+        for order in [[0, 1], [1, 0]] {
+            let mut delta = Delta::default();
+            for at in order {
+                let storage = &states[at][&OWNER].storage;
+                Applier::merge_from(&mut delta, ID::default(), storage).unwrap();
+            }
+            let mut db = StateDb::new(base.clone());
+            Applier::merge_into(&mut db, OWNER, delta).unwrap();
+            let mut merged = reload(db.inner());
+            assert_eq!(slots(&mut merged, set), expected, "{first:?} | {second:?}");
+            assert_eq!(
+                call::<U256>(&mut merged, &ISet::countLiveCall { set }),
+                U256::from(expected.iter().flatten().count())
+            );
+        }
+    }
+}
+
+/// Runs the encoded `calls` over `base` as one transaction, and returns its result as the detector
+/// takes it.
+fn transaction(base: &EvmState, calls: &[Vec<u8>]) -> JobResult<()> {
+    let mut journal = reload(base);
+    let mut recorder = Recorder::new(0);
+    for data in calls {
+        record(&mut journal, data, CallScheme::Call, &mut recorder);
+    }
+    JobResult::new(
+        ID::default(),
+        Ok(ResultAndState::new(
+            ExecutionResult::Success {
+                reason: SuccessReason::Stop,
+                gas: ResultGas::default(),
+                logs: Vec::new(),
+                output: Output::Call(Bytes::new()),
+            },
+            journal.inner.state,
+        )),
+        None,
+        recorder.drain(),
+    )
+}
+
+/// Returns whether the detector finds a conflict between `first` and `second`, run over `base` in
+/// parallel.
+fn conflicts(base: &EvmState, first: &[Vec<u8>], second: &[Vec<u8>]) -> bool {
+    let mut detector = ConflictDetector::new();
+    let records = [(1, first), (2, second)].map(|(sequence, calls)| {
+        transaction(base, calls).to_records(ID {
+            sequence,
+            ..ID::new(0, sequence)
+        })
+    });
+    detector.import(records.into_iter().flatten().collect());
+    let verdicts = detector.check();
+    assert_eq!(verdicts.len(), 2);
+    verdicts.iter().any(|verdict| !verdict.conflicts.is_empty())
+}
+
+#[test]
+fn a_prune_conflicts_only_with_reads_of_what_it_changes() {
+    let set = B256::repeat_byte(1);
+    let base = earlier_generation(set);
+    let insert = |element: u64| {
+        let element = U256::from(element);
+        ISet::insertCall { set, element }.abi_encode()
+    };
+    let remove = |element: u64| {
+        let element = U256::from(element);
+        ISet::removeCall { set, element }.abi_encode()
+    };
+    let contains = |element: u64| {
+        let element = U256::from(element);
+        ISet::containsCall { set, element }.abi_encode()
+    };
+    let at = |index: u64| {
+        let index = U256::from(index);
+        ISet::atCall { set, index }.abi_encode()
+    };
+    let prune = ISet::pruneCall { set }.abi_encode();
+    let length = ISet::lengthCall { set }.abi_encode();
+    let count_live = ISet::countLiveCall { set }.abi_encode();
+    let other = B256::repeat_byte(2);
+    let cases = [
+        ("prune", vec![prune.clone()], false),
+        ("prune and insert", vec![prune.clone(), insert(1)], false),
+        ("insert a new element", vec![insert(6)], false),
+        ("insert a committed element", vec![insert(1)], false),
+        ("restore a committed element", vec![insert(2)], false),
+        ("restore an addition", vec![insert(5)], false),
+        ("remove a committed element", vec![remove(1)], false),
+        ("remove an addition", vec![remove(4)], false),
+        ("contains a committed element", vec![contains(1)], true),
+        // The prune clears 2's pending removal, which the call reads in case 2 is restored.
+        ("contains a removed element", vec![contains(2)], true),
+        (
+            "contains an element it removed itself",
+            vec![remove(1), contains(1)],
+            false,
+        ),
+        ("contains an addition", vec![contains(4)], false),
+        ("contains an absent element", vec![contains(9)], false),
+        ("at", vec![at(0)], true),
+        ("length", vec![length.clone()], true),
+        ("countLive", vec![count_live], true),
+        (
+            "another set",
+            vec![ISet::lengthCall { set: other }.abi_encode()],
+            false,
+        ),
+    ];
+    for (name, calls, expected) in cases {
+        let prune = [prune.clone(), insert(7)];
+        assert_eq!(conflicts(&base, &prune, &calls), expected, "{name}");
+        assert_eq!(conflicts(&base, &calls, &prune), expected, "{name}");
+    }
+
+    // Once the block pruned the set, a later prune changes nothing and conflicts with nothing.
+    let mut block = StateDb::new(base);
+    let mut earlier = reload(block.inner());
+    assert!(change(&mut earlier, set, Change::Prune));
+    merge(&mut block, ID::default(), &earlier.inner.state);
+    let base = block.into_inner();
+    for calls in [length, contains(1), contains(4), at(0)] {
+        assert!(!conflicts(&base, std::slice::from_ref(&prune), &[calls]));
+    }
+}
+
+#[test]
+fn a_prune_records_one_removal_whatever_the_sets_size() {
+    let set = B256::repeat_byte(1);
+    let id = KeyCodec::derive_key(set.into());
+    let elements: Vec<u64> = (1..=50).collect();
+    let base = reload(&sequence(set, &elements).inner.state).inner.state;
+    let changed: Vec<_> = transaction(&base, &[ISet::pruneCall { set }.abi_encode()])
+        .to_records(ID::default())
+        .into_iter()
+        .filter(|record| record.data.operations != Default::default())
+        .map(|record| {
+            let operations = record.data.operations;
+            let counts = [operations.removes, operations.reads, operations.writes];
+            (record.key, counts.map(|counter| counter.count()))
+        })
+        .collect();
+    assert_eq!(changed.len(), 2);
+    assert!(changed.contains(&(Key::Storage(OWNER, KeyCodec::committed(id)), [1, 0, 0])));
+    assert!(changed.contains(&(Key::Storage(OWNER, KeyCodec::length(id)), [0, 0, 0])));
 }
