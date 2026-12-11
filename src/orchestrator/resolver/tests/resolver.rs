@@ -549,6 +549,69 @@ fn combined_records() -> Vec<Vec<Record>> {
 }
 
 #[test]
+fn a_removal_conflicts_with_a_write_whichever_comes_first() {
+    let access = |global: u64, current: Tag, writes: u32, removes: u32| {
+        let mut operations = Operations::default();
+        operations.writes = writes.into();
+        operations.removes = removes.into();
+        ExecutionOutput {
+            id: job_id(global),
+            key: Key::Block(10),
+            gas_used: 0,
+            accumulated_gas: 0,
+            data: Tracked {
+                value: ValueSnapshots {
+                    original: Status::Tag(Tag::Stripped),
+                    current: Status::Tag(current),
+                },
+                operations,
+            },
+        }
+    };
+    for (writer, remover) in [(11, 30), (30, 11)] {
+        let mut detector = ConflictDetector::new();
+        detector.import(vec![access(writer, Tag::Stripped, 1, 0)]);
+        detector.import(vec![access(remover, Tag::Deleted, 0, 1)]);
+        let result = detector.check();
+        assert_eq!(rejected_ids(&result).len(), 1, "writer {writer}");
+    }
+}
+
+#[test]
+fn writes_conflict_only_when_their_data_differs() {
+    // A write of `data` to key 10; over a missing key it creates it.
+    let write = |global: u64, original: Tag, data: u64| {
+        let mut operations = Operations::default();
+        operations.writes = 1.into();
+        ExecutionOutput {
+            id: job_id(global),
+            key: Key::Block(10),
+            gas_used: 0,
+            accumulated_gas: 0,
+            data: Tracked {
+                value: ValueSnapshots {
+                    original: Status::Tag(original),
+                    current: Status::Value(U256::from(data)),
+                },
+                operations,
+            },
+        }
+    };
+    for original in [Tag::Stripped, Tag::Missing] {
+        for (data, rejected) in [(5, 0), (6, 1)] {
+            for (first, second) in [(11, 30), (30, 11)] {
+                let mut detector = ConflictDetector::new();
+                detector.import(vec![write(first, original, 5)]);
+                detector.import(vec![write(second, original, data)]);
+                let result = detector.check();
+                let case = format!("{original:?}, data {data}, first {first}");
+                assert_eq!(rejected_ids(&result).len(), rejected, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
 fn combines_access_and_numeric_rejections_sorted_by_transaction_id() {
     for reverse_import in [false, true] {
         let mut records = combined_records();

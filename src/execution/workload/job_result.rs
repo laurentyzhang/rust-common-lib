@@ -354,16 +354,15 @@ impl<R, H> JobResult<R, H> {
                     // For evm native slot. None zero => Zero is considered a removal.
                     operations.removes.increment();
                     Status::Tag(Tag::Deleted)
-                } else {
-                    // All
-                    if crate::crdt::KeyCodec::decode(*slot_key).is_some()
-                        || meta::Codec::is_crdt(*slot_key)
-                    {
-                        operations.deltas.increment();
-                    } else {
-                        operations.writes.increment();
-                    }
+                } else if crate::crdt::KeyCodec::decode(*slot_key).is_some()
+                    || meta::Codec::is_crdt(*slot_key)
+                {
+                    operations.deltas.increment();
                     Status::Tag(Tag::Stripped)
+                } else {
+                    // A write carries its data, so writes of different data conflict.
+                    operations.writes.increment();
+                    Status::Value(value.present_value())
                 };
 
                 // Scalar slots carry their words, for the sum checkers to rebuild the scalars.

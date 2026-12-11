@@ -160,7 +160,7 @@ fn rejected_execution_error_is_preserved() {
 }
 
 #[test]
-fn scalar_value_records_carry_the_combined_scalar_and_ordinary_slots_are_stripped() {
+fn scalar_value_records_carry_the_combined_scalar_and_ordinary_slots_carry_their_written_data() {
     use crate::{crdt::state::DeltaOp, execution::Recorder, namespace::Namespace};
 
     let original = [0, 100, 42, 0, 0];
@@ -261,5 +261,53 @@ fn scalar_value_records_carry_the_combined_scalar_and_ordinary_slots_are_strippe
         .unwrap()
         .data;
     assert_eq!(ordinary.operations.writes.count(), 1);
-    assert!(matches!(ordinary.current(), Status::Tag(Tag::Stripped)));
+    // A write carries its data.
+    assert_eq!(ordinary.current(), &Status::Value(U256::from(11)));
+}
+
+#[test]
+fn ordinary_slot_records_conflict_unless_they_leave_the_same_data() {
+    use crate::orchestrator::resolver::{Checker, ConflictDetector};
+
+    // Records of a job in sequence `sequence` changing ordinary slot 7 from 10 to `after`.
+    let job = |sequence: u64, after: u64| {
+        let mut account = Account::default().with_touched_mark();
+        account.storage.insert(
+            U256::from(7),
+            EvmStorageSlot::new_changed(U256::from(10), U256::from(after), Default::default()),
+        );
+        let id = ID {
+            sequence,
+            ..ID::new(0, sequence)
+        };
+        let state = EvmState::from_iter([(Address::ZERO, account)]);
+        JobResult::<()>::new(
+            id,
+            Ok(ResultAndState::new(
+                ExecutionResult::Success {
+                    reason: SuccessReason::Stop,
+                    gas: ResultGas::default(),
+                    logs: Vec::new(),
+                    output: Output::Call(Bytes::new()),
+                },
+                state,
+            )),
+            None,
+            Vec::new(),
+        )
+        .to_records(id)
+    };
+    // The same data, different data, a removal against a write either way, and two removals.
+    let cases = [(11, 11, 0), (11, 12, 1), (0, 11, 1), (11, 0, 1), (0, 0, 0)];
+    for (first, second, rejected) in cases {
+        let mut detector = ConflictDetector::new();
+        detector.import(job(1, first));
+        detector.import(job(2, second));
+        let verdicts = detector.check();
+        let rejections = verdicts
+            .iter()
+            .filter(|verdict| verdict.decision == CommitDecision::Rejected)
+            .count();
+        assert_eq!(rejections, rejected, "{first} and {second}");
+    }
 }

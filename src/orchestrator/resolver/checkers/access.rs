@@ -140,7 +140,8 @@ impl Tracked<Status, Status> {
         Ok(())
     }
 
-    /// Checks a write of `key` against the other access: it conflicts with a read.
+    /// Checks a write of `key` against the other access: it conflicts with a read, a removal or a
+    /// write of different data.
     pub fn write_conflict_with(
         &self,
         key: &Key,
@@ -150,7 +151,16 @@ impl Tracked<Status, Status> {
             return Ok(());
         }
 
-        self.read_conflict(key, other, "Write".to_string())
+        self.read_conflict(key, other, "Write".to_string())?;
+        self.remove_conflict(key, other, "Write".to_string())?;
+        if other.operations.writes.count() > 0
+            && !self.value.current.equal_base(&other.value.current)
+        {
+            return Err(AccessConflict::ReadConflict(
+                "Write conflict with differing values".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Checks a delta to `key` against the other access.
@@ -226,6 +236,7 @@ impl Tracked<Status, Status> {
         self.creation_conflict(key, other, "Creation".to_string())?;
         self.existence_conflict(key, other, "Existence".to_string())?;
         self.read_conflict(key, other, "Read".to_string())?;
+        self.write_conflict(key, other, "Write".to_string())?;
         self.delta_conflict(key, other, "Delta".to_string())?;
         Ok(())
     }
