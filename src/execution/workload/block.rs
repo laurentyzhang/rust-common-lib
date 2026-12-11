@@ -31,8 +31,7 @@ pub struct Block<Tx> {
 impl<Tx> Block<Tx> {
     /// Executes planned generations over `cache`, carrying unused gas forward after each
     /// generation, and hands `buffer` the merged transitions of the generations so far after each
-    /// one but the last; every EVM gets `runner` for its multiprocessor jobs. A generation followed
-    /// by joiners is kept, its results open, until the next one is decided. Returns the results
+    /// one but the last; every EVM gets `runner` for its multiprocessor jobs. Returns the results
     /// and the changes in the execution format; they are committed only once consensus accepts the
     /// block. `cache` is the persistent store for a block, or the caller's view for jobs.
     #[allow(clippy::too_many_arguments)]
@@ -78,27 +77,21 @@ impl<Tx> Block<Tx> {
         );
         let mut results = Vec::new();
         let mut remaining_gas = config.env.block_env.gas_limit;
-        // The kept generation and its results.
-        let mut previous = None;
+        // Where the previous generation's results start, for its joiners' triggers.
+        let mut previous = 0;
         let mut generations = self.generations.into_iter().peekable();
         while let Some(generation) = generations.next() {
             planner.checker().set_gas_limit(remaining_gas);
-            let keep = generations
-                .peek()
-                .is_some_and(|next| !next.triggers.is_empty());
-            let (kept, mut earlier) = previous.take().unzip();
-            let (raws, next, kept) = generation.run(
+            let (raws, next) = generation.run(
                 factory,
                 config,
                 pool,
                 planner.checker(),
                 state,
-                kept.zip(earlier.as_deref_mut()),
-                keep,
+                &mut results[previous..],
                 runner,
             )?;
             state = next;
-            results.extend(earlier.into_iter().flatten());
             // A copy of the merged transitions so far; the last generation's go out with the block.
             if generations.peek().is_some() {
                 let mut merged = state.inner().clone().into_inner();
@@ -106,10 +99,8 @@ impl<Tx> Block<Tx> {
                 buffer(merged);
             }
             remaining_gas -= raws.iter().filter_map(|raw| raw.gas_used()).sum::<u64>();
-            match kept {
-                Some(kept) => previous = Some((kept, raws)),
-                None => results.extend(raws),
-            }
+            previous = results.len();
+            results.extend(raws);
         }
 
         // The block's results, without accounts only read, in the execution format.

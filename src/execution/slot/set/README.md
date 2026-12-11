@@ -67,7 +67,7 @@ element; the next key is computed from it.
 | #    | Property    | Key field | Value                                       |
 |------|-------------|-----------|---------------------------------------------|
 | 0x10 | `Committed` | zeros     | none; conflict records' key for them all    |
-| 0x11 | `Length`    | zeros     | number of elements                          |
+| 0x11 | `Span`      | zeros     | number of elements                          |
 | 0x12 | `Head`      | zeros     | first element                               |
 | 0x13 | `Tail`      | zeros     | last element                                |
 | 0x14 | `Node`      | hash      | element after x                             |
@@ -76,7 +76,7 @@ Set `{1, 3, 4}`:
 
 ```text
  slot              value   meaning
- Length              3     number of elements
+ Span                3     number of elements
  Head                1     first element
  Tail                4     last element
  Node[1]             3     after 1 comes 3
@@ -92,15 +92,15 @@ Set `{1, 3, 4}`:
 |--------|-----------------------------------------------------|---------|
 | first  | `Head`                                              | 1       |
 | last   | `Tail`                                              | 4       |
-| walk   | start at `Head`, follow `Node` for `Length` elements | 1, 3, 4 |
-| length | `Length`                                            | 3       |
+| walk   | start at `Head`, follow `Node` for `Span` elements  | 1, 3, 4 |
+| length | `Span`                                              | 3       |
 
 Appending `y` takes two writes: `Node[Tail] = y`, then `Tail = y`; on an empty set also
 `Head = y`.
 
-**Element 0.** A zero value reads as an empty slot, so the walk is bounded by `Length`: an empty
+**Element 0.** A zero value reads as an empty slot, so the walk is bounded by `Span`: an empty
 `Node[x]` before the last element means the element after `x` is 0. For `{5, 0, 6}`: `Head = 5`,
-`Node[5]` is empty, `Node[0] = 6` and `Tail = 6`. An empty set has `Length = 0`, and `Head` and
+`Node[5]` is empty, `Node[0] = 6` and `Tail = 6`. An empty set has `Span = 0`, and `Head` and
 `Tail` are ignored.
 
 ## Indexed format: an array
@@ -110,7 +110,7 @@ Every commit rebuilds it without holes; the cache holds nothing else.
 
 | #    | Property   | Key field | Value                                     |
 |------|------------|-----------|-------------------------------------------|
-| 0x11 | `Length`   | zeros     | number of live elements                   |
+| 0x11 | `Span`     | zeros     | number of live elements                   |
 | 0x30 | `Index`    | index     | elements in order                         |
 | 0x31 | `Position` | hash      | position + 1 in `Index`                   |
 | 0x32 | `Indexed`  | zeros     | 1 once the set is expanded                |
@@ -122,7 +122,7 @@ Set `{1, 3, 4}` right after `expand`:
 ```text
  slot              value   meaning
  Indexed             1     the set is expanded
- Length              3     number of live elements
+ Span                3     number of live elements
  Index #0            1     element at position 0
  Index #1            3     element at position 1
  Index #2            4     element at position 2
@@ -140,16 +140,16 @@ The same set once a commit removes 3 and adds 5:
           └─────┴─────┴─────┘
 
  Position[1] = 1   Position[4] = 2   Position[5] = 3   (Position[3] cleared)
- Length = 3
+ Span = 3
 ```
 
 | Read      | How                         | Example     |
 |-----------|-----------------------------|-------------|
 | at(i)     | `Index #i`                  | at(1) = 4   |
 | member(x) | `Position[x]` is non-zero   | 4 yes, 3 no |
-| length    | `Length`                    | 3           |
+| length    | `Span`                      | 3           |
 
-`Length` bounds the index, so an entry of zero is the element 0.
+`Span` bounds the index, so an entry of zero is the element 0.
 
 ## Converting between the formats
 
@@ -180,10 +180,10 @@ hole there. `ADDED` never loses an entry during a block.
 | 0x21 | `Removed`             | hash      | position + 1 in `PendingRemovals`      |
 | 0x22 | `DeltaAdded`          | index     | added elements, in call order          |
 | 0x23 | `PendingRemovals`     | index     | removed elements, committed or added   |
-| 0x24 | `AddedLength`         | zeros     | `DeltaAdded`'s span, holes included    |
+| 0x24 | `AddedSpan`           | zeros     | `DeltaAdded`'s span, holes included    |
 | 0x25 | `AddedHoles`          | zeros     | `DeltaAdded`'s holes; stays 0          |
 | 0x26 | `AddedFirstRemoved`   | zeros     | `DeltaAdded`'s lowest hole + 1; stays 0 |
-| 0x27 | `RemovedLength`       | zeros     | `PendingRemovals`' span, holes included |
+| 0x27 | `RemovedSpan`         | zeros     | `PendingRemovals`' span, holes included |
 | 0x28 | `RemovedHoles`        | zeros     | `PendingRemovals`' holes               |
 | 0x29 | `RemovedFirstRemoved` | zeros     | `PendingRemovals`' lowest hole + 1     |
 
@@ -192,18 +192,18 @@ hole there. `ADDED` never loses an entry during a block.
 | insert a new element                          | append to `ADDED`                               |
 | insert an element pending removal             | remove it from `REMOVED`; it is back in its slot |
 | remove a committed element or a pending addition | append to `REMOVED`                          |
-| prune                                         | take the committed elements out of `REMOVED`, then set `Length` to 0 |
+| prune                                         | take the committed elements out of `REMOVED`, then set `Span` to 0 |
 
 A prune leaves the index itself as it is: an element is committed only if its `Position` is within
-`Length`, so the cost depends on the block's removals, not on the set's size.
+`Span`, so the cost depends on the block's removals, not on the set's size.
 
 Reads combine the indexed format with the pending maps:
 
-- **member(x):** in `ADDED` or committed (its `Position` within `Length`), and not in `REMOVED`.
+- **member(x):** in `ADDED` or committed (its `Position` within `Span`), and not in `REMOVED`.
 - **at(i):** the index, then `ADDED`'s slots; a slot whose element is in `REMOVED` reads as not
   found.
-- **length:** `Length` + `AddedLength`.
-- **countLive:** `Length` + live entries in `ADDED` − live entries in `REMOVED`.
+- **length:** `Span` + `AddedSpan`.
+- **countLive:** `Span` + live entries in `ADDED` − live entries in `REMOVED`.
 
 The pending maps accumulate across the jobs, sequences and generations of one block, and start
 each block empty.
@@ -221,12 +221,12 @@ detection guarantees that the states' changes are independent, so the merge is a
 2. A `Removed` position going from set to empty cancels the base's pending removal in that slot,
    so it becomes an addition, which restores the element. `ADDED` never loses an entry, so it
    has no cancels.
-3. `Length` going to zero is a prune. It is applied before the rest, and the committed elements it
+3. `Span` going to zero is a prune. It is applied before the rest, and the committed elements it
    took out of `REMOVED` aren't restored.
 4. The additions keep (block, generation, sequence, job) order; `add_delta` keeps each element
    once.
 
-A prune is one record on `Committed` and a delta on `Length`, so it conflicts with `length`,
+A prune is one record on `Committed` and a delta on `Span`, so it conflicts with `length`,
 `countLive`, `at` and a `contains` that finds a committed element, not with another prune, an
 `insert` or a `remove`. It also conflicts with a `contains` of a committed element an earlier
 generation removed, as it clears that removal.
@@ -245,7 +245,7 @@ from both, each element kept once:
   that changed, with no holes, and keeps no pending changes. A Set it doesn't hold is skipped and
   loads whole from MDBX on its next read.
 - **MDBX** (`Converter::compact`) expands its list internally and writes back only the `Node`
-  slots whose successor changed, a removed element's emptied, then `Head`, `Tail` and `Length`.
+  slots whose successor changed, a removed element's emptied, then `Head`, `Tail` and `Span`.
 
 Example, starting from `{1, 3, 4}`:
 
@@ -257,7 +257,7 @@ Example, starting from `{1, 3, 4}`:
 
             #0    #1    #2    #3
  Index    ┌─────┬─────┬─────┬─────┐
-          │  1  │  4  │  5  │  6  │      Length = 4
+          │  1  │  4  │  5  │  6  │      Span = 4
           └─────┴─────┴─────┴─────┘
 
  list 1 → 4 → 5 → 6, Head = 1, Tail = 6

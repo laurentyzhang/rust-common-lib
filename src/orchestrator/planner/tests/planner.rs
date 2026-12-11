@@ -2,6 +2,7 @@ use super::*;
 use crate::common::codec;
 use crate::crdt;
 use crate::crdt::state::NumericError;
+use crate::execution::set;
 use crate::orchestrator::meta;
 use crate::orchestrator::resolver::ConflictDetector;
 use crate::orchestrator::scheduler;
@@ -85,6 +86,10 @@ fn meta_loads_all_stored_fields_for_a_function() {
         Property::TriggerPrepaidGas.slot(host, selector, 0),
         EvmStorageSlot::new(meta::Codec::encode_u64(123), Default::default()),
     );
+    account.storage.insert(
+        Property::Sequential.slot(host, selector, 0),
+        EvmStorageSlot::new(U256::from(1), Default::default()),
+    );
     let mut db = StateDb::new(EvmState::from_iter([(host, account)]));
 
     let meta = Meta::load(&mut db, host, selector).unwrap();
@@ -92,6 +97,7 @@ fn meta_loads_all_stored_fields_for_a_function() {
     assert_eq!(meta.id, CalleeId::new(host, 10u32.to_be_bytes()));
     assert_eq!(meta.conflict_peers, BTreeSet::from([1, 2, 3, 4, 5]));
     assert_eq!(meta.trigger_prepaid_gas, 123);
+    assert!(meta.sequential);
     assert!(!meta.sequential_only);
 }
 
@@ -208,7 +214,13 @@ fn contract_metadata_survives_generations_and_keeps_functions_separate() {
     for round in 0..2 {
         let mut planner = Greedy::new(&mut db, config);
         let plan = planner.plan([job(1, a, 10), job(2, b, 20)]).unwrap();
-        assert_eq!(plan.generations.len(), if round == 0 { 1 } else { 2 });
+        assert_eq!(
+            plan.generations
+                .iter()
+                .map(|generation| generation.sequences.len())
+                .collect::<Vec<_>>(),
+            if round == 0 { vec![2] } else { vec![1] }
+        );
         planner
             .checker
             .import(vec![record(1, 7, true), record(2, 7, false)]);
@@ -393,16 +405,20 @@ fn same_contract_metadata_keeps_each_function_pair_separate() {
             .plan([job(1, a, 12), job(2, a, 13)])
             .unwrap()
             .generations
-            .len(),
-        1
+            .iter()
+            .map(|generation| generation.sequences.len())
+            .collect::<Vec<_>>(),
+        vec![2]
     );
     assert_eq!(
         planner
             .plan([job(1, a, 10), job(2, a, 11)])
             .unwrap()
             .generations
-            .len(),
-        2
+            .iter()
+            .map(|generation| generation.sequences.len())
+            .collect::<Vec<_>>(),
+        vec![1]
     );
 }
 
@@ -608,7 +624,7 @@ fn shared_reads_do_not_create_contract_metadata() {
 
 #[test]
 fn numeric_conflicts_report_contributing_transactions() {
-    let mut detector = ConflictDetector::new();
+    let mut detector = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
     let slots = scalar::Scalar::new(scalar::KeyCodec::encode(
         Namespace::U256,
         scalar::Flag::User,
@@ -844,16 +860,20 @@ fn max_conflict_count_means_sequential_only() {
             .plan([job(1, a, 10), job(2, b, 20)])
             .unwrap()
             .generations
-            .len(),
-        2
+            .iter()
+            .map(|generation| generation.sequences.len())
+            .collect::<Vec<_>>(),
+        vec![1]
     );
     assert_eq!(
         planner
             .plan([job(1, a, 11), job(2, b, 20)])
             .unwrap()
             .generations
-            .len(),
-        1
+            .iter()
+            .map(|generation| generation.sequences.len())
+            .collect::<Vec<_>>(),
+        vec![2]
     );
     planner.plan([job(1, a, 10), job(2, b, 20)]).unwrap();
     let conflicts = vec![CommitVerdict {
@@ -1010,4 +1030,36 @@ fn the_multiprocessor_planner_joins_each_joinable_functions_last_call() {
     assert_eq!(join.id.global, 4);
     assert!(join.meta.in_join_phase);
     assert_eq!((join.id.generation, join.id.sequence), (1, 0));
+}
+
+#[test]
+fn a_sequential_functions_calls_run_in_the_last_generation() {
+    let a = Address::repeat_byte(0x11);
+    let b = Address::repeat_byte(0x22);
+    let mut account = Account::default().with_touched_mark();
+    account.storage.insert(
+        Property::Sequential.slot(a, 10u32.to_be_bytes(), 0),
+        EvmStorageSlot::new(U256::from(1), Default::default()),
+    );
+    let mut planner = Greedy::new(
+        StateDb::new(EvmState::from_iter([(a, account)])),
+        scheduler::Config::default(),
+    );
+
+    let plan = planner
+        .plan([job(1, a, 10), job(2, b, 20), job(3, a, 11)])
+        .unwrap();
+
+    // Only `a`'s function 10 is sequential.
+    assert_eq!(plan.generations.len(), 2);
+    let ids = |generation: &scheduler::Generation<()>| {
+        generation
+            .sequences
+            .iter()
+            .flat_map(|sequence| &sequence.jobs)
+            .map(|job| job.id.global)
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(ids(&plan.generations[0]), BTreeSet::from([2, 3]));
+    assert_eq!(ids(&plan.generations[1]), BTreeSet::from([1]));
 }

@@ -1,5 +1,7 @@
 use super::property::{self, Cached, Persistent};
-use super::{Applier, Converter, Delta, IndexedElements, KeyCodec, Layout, Property, Set};
+use super::{
+    Applier, Converter, Delta, Expansion, IndexedElements, KeyCodec, Layout, Property, Set,
+};
 use crate::collections::stable_index_map::StableIndexMap;
 use crate::crdt::collections::{IndexedSource, SetDelta};
 use crate::crdt::{self, Crdt};
@@ -86,7 +88,7 @@ fn with_internals<R>(
     f(&mut EvmInternals::new(journal, &block, &cfg, &tx))
 }
 
-/// Seeds `set` with committed `elements` as the cache delivers them: a linked list (Length, Head,
+/// Seeds `set` with committed `elements` as the cache delivers them: a linked list (Span, Head,
 /// Tail and Node links), expanded.
 fn commit(journal: &mut Journal<EmptyDB>, set: B256, elements: &[u64]) {
     let id = KeyCodec::derive_key(set.into());
@@ -94,7 +96,7 @@ fn commit(journal: &mut Journal<EmptyDB>, set: B256, elements: &[u64]) {
         let write = |internals: &mut EvmInternals<'_>, key, value| {
             internals.write(OWNER, key, value).unwrap()
         };
-        write(internals, KeyCodec::length(id), U256::from(elements.len()));
+        write(internals, KeyCodec::span(id), U256::from(elements.len()));
         write(internals, KeyCodec::head(id), U256::from(elements[0]));
         write(
             internals,
@@ -114,7 +116,7 @@ fn commit(journal: &mut Journal<EmptyDB>, set: B256, elements: &[u64]) {
             );
         }
         let expanded =
-            Converter::expand(KeyCodec::length(id), |key| internals.read(OWNER, key)).unwrap();
+            Converter::expand(KeyCodec::span(id), |key| internals.read(OWNER, key)).unwrap();
         for (key, slot) in expanded {
             internals.write(OWNER, key, slot.present_value).unwrap();
         }
@@ -225,8 +227,8 @@ fn key_layout_groups_slots_by_set() {
         assert_eq!(KeyCodec::decode(U256::from_be_bytes(bad)), None);
     }
     assert_ne!(
-        KeyCodec::length(set),
-        KeyCodec::length(KeyCodec::derive_key(U256::from(2)))
+        KeyCodec::span(set),
+        KeyCodec::span(KeyCodec::derive_key(U256::from(2)))
     );
 }
 
@@ -421,7 +423,7 @@ fn reload(state: &EvmState) -> Journal<EmptyDB> {
             .collect();
         for set in sets {
             let expanded =
-                Converter::expand(KeyCodec::length(set), |key| internals.read(OWNER, key)).unwrap();
+                Converter::expand(KeyCodec::span(set), |key| internals.read(OWNER, key)).unwrap();
             for (key, slot) in expanded {
                 internals.write(OWNER, key, slot.present_value).unwrap();
             }
@@ -454,7 +456,7 @@ fn compact(merged: EvmState) -> EvmState {
         KeyCodec::decode(key).is_some_and(|(_, property, ..)| {
             matches!(
                 property,
-                Property::Persistent(Persistent::Length)
+                Property::Persistent(Persistent::Span)
                     | Property::Persistent(Persistent::Head)
                     | Property::Persistent(Persistent::Tail)
                     | Property::Persistent(Persistent::Node)
@@ -535,7 +537,7 @@ fn sequences_merge_into_the_block_index_and_persist_as_the_committed_list() {
     };
     assert_eq!(slot(&mut db, KeyCodec::head(id)), U256::from(2));
     assert_eq!(slot(&mut db, KeyCodec::tail(id)), U256::from(5));
-    assert_eq!(slot(&mut db, KeyCodec::length(id)), U256::from(4));
+    assert_eq!(slot(&mut db, KeyCodec::span(id)), U256::from(4));
     for (element, successor) in [(2, 3), (3, 4), (4, 5), (5, 0), (1, 0)] {
         assert_eq!(slot(&mut db, node(element)), U256::from(successor));
     }
@@ -545,7 +547,7 @@ fn sequences_merge_into_the_block_index_and_persist_as_the_committed_list() {
             || KeyCodec::decode(key).is_some_and(|(_, property, ..)| {
                 matches!(
                     property,
-                    Property::Persistent(Persistent::Length)
+                    Property::Persistent(Persistent::Span)
                         | Property::Persistent(Persistent::Head)
                         | Property::Persistent(Persistent::Tail)
                         | Property::Persistent(Persistent::Node)
@@ -1222,7 +1224,7 @@ fn transaction(base: &EvmState, calls: &[Vec<u8>]) -> JobResult<()> {
 /// Returns whether the detector finds a conflict between `first` and `second`, run over `base` in
 /// parallel.
 fn conflicts(base: &EvmState, first: &[Vec<u8>], second: &[Vec<u8>]) -> bool {
-    let mut detector = ConflictDetector::new();
+    let mut detector = ConflictDetector::new(vec![Box::new(Expansion::new())]);
     let records = [(1, first), (2, second)].map(|(sequence, calls)| {
         transaction(base, calls).to_records(ID {
             sequence,
@@ -1322,5 +1324,5 @@ fn a_prune_records_one_removal_whatever_the_sets_size() {
         .collect();
     assert_eq!(changed.len(), 2);
     assert!(changed.contains(&(Key::Storage(OWNER, KeyCodec::committed(id)), [1, 0, 0])));
-    assert!(changed.contains(&(Key::Storage(OWNER, KeyCodec::length(id)), [0, 0, 0])));
+    assert!(changed.contains(&(Key::Storage(OWNER, KeyCodec::span(id)), [0, 0, 0])));
 }

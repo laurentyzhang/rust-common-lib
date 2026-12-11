@@ -21,6 +21,8 @@ pub struct Meta {
     /// Stored conflict peers in storage order; new peers are appended after them.
     pub conflict_list: Vec<u64>,
     pub sequential_only: bool,
+    /// Set by the contract: the function's calls run in the block's last, sequential generation.
+    pub sequential: bool,
     pub trigger_prepaid_gas: u64,
     /// Sorted peer IDs staged for the current conflict meta_lookup update.
     pub pending_peers: Vec<u64>,
@@ -79,7 +81,7 @@ impl Meta {
         Ok((false, peers))
     }
 
-    /// Loads all meta_lookup for one contract function.
+    /// Loads all meta_lookup for one contract function, its sequential flag included.
     pub fn load<DB: Database>(
         db: &mut DB,
         contract: Address,
@@ -96,12 +98,19 @@ impl Meta {
                 MetaFieldId::TriggerPrepaidGas.slot(contract, selector, 0),
             )
             .map_err(BlockExecutionError::other)?;
+        let sequential = db
+            .storage(
+                contract,
+                MetaFieldId::Sequential.slot(contract, selector, 0),
+            )
+            .map_err(BlockExecutionError::other)?;
 
         let (sequential_only, conflict_list) = meta.load_conflicts(db)?;
         Ok(Self {
             conflict_peers: conflict_list.iter().copied().collect(),
             conflict_list,
             sequential_only,
+            sequential: !sequential.is_zero(),
             trigger_prepaid_gas: Self::decode_u64(trigger_prepaid_gas, "trigger prepaid gas")?,
             ..meta
         })

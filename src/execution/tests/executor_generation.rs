@@ -1,5 +1,6 @@
 use super::*;
 use crate::execution::evm::state::{StateOverlay, sharded};
+use crate::execution::set;
 use crate::execution::{ArcologyBlockExecutorFactory, ArcologyTx, CallRouter, StateDb};
 use crate::orchestrator::resolver::{
     CommitDecision, CommitVerdict, ConflictDetector, accepted_ids, rejected_ids,
@@ -303,13 +304,12 @@ fn parallel_storage_reads_do_not_conflict() {
                 &factory,
                 &config,
                 &pool,
-                &mut ConflictDetector::new(),
+                &mut ConflictDetector::new(vec![Box::new(set::Expansion::new())]),
                 block_state(fallback.clone()),
-                None,
-                false,
+                &mut [],
                 &runner(&factory),
             )
-            .map(|(raws, state, _)| (raws, state.into_inner()))
+            .map(|(raws, state)| (raws, state.into_inner()))
             .unwrap();
         assert!(
             outcomes
@@ -361,7 +361,7 @@ fn single_sequence_gets_accepted_verdicts_from_checker() {
             .build()
             .unwrap(),
     );
-    let mut checker = ConflictDetector::new();
+    let mut checker = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
     let (outcomes, _) = generation
         .run(
             &factory,
@@ -369,11 +369,10 @@ fn single_sequence_gets_accepted_verdicts_from_checker() {
             &pool,
             &mut checker,
             block_state(StateDb::default()),
-            None,
-            false,
+            &mut [],
             &runner(&factory),
         )
-        .map(|(raws, state, _)| (raws, state.into_inner()))
+        .map(|(raws, state)| (raws, state.into_inner()))
         .unwrap();
     assert_eq!(outcomes[0].verdict.decision, CommitDecision::Accepted);
     assert!(checker.check().is_empty());
@@ -470,7 +469,7 @@ fn detects_conflicts_in_serial_and_parallel_generations_without_reusing_records(
                 .build()
                 .unwrap(),
         );
-        let mut checker = ConflictDetector::new();
+        let mut checker = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
         let order = if workers == 1 { [2, 1] } else { [1, 2] };
         let generation = Generation {
             triggers: Default::default(),
@@ -489,11 +488,10 @@ fn detects_conflicts_in_serial_and_parallel_generations_without_reusing_records(
                 &pool,
                 &mut checker,
                 block_state(persistent.clone()),
-                None,
-                false,
+                &mut [],
                 &runner(&factory),
             )
-            .map(|(raws, state, _)| (raws, state.into_inner()))
+            .map(|(raws, state)| (raws, state.into_inner()))
             .unwrap();
         assert_eq!(outcomes.len(), 2);
         assert_eq!(
@@ -574,11 +572,10 @@ fn detects_conflicts_in_serial_and_parallel_generations_without_reusing_records(
                 &pool,
                 &mut checker,
                 block_state(fallback.clone()),
-                None,
-                false,
+                &mut [],
                 &runner(&factory),
             )
-            .map(|(raws, state, _)| (raws, state.into_inner()))
+            .map(|(raws, state)| (raws, state.into_inner()))
             .unwrap();
         assert_eq!(outcomes.len(), 1);
         assert_eq!(
@@ -661,7 +658,7 @@ fn commits_all_conflict_free_parallel_jobs() {
         )
     }));
     let fallback = Arc::new(StateDb::new(state));
-    let mut checker = ConflictDetector::new();
+    let mut checker = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
     let generation = Generation {
         triggers: Default::default(),
         sequences: contracts
@@ -686,11 +683,10 @@ fn commits_all_conflict_free_parallel_jobs() {
             &pool,
             &mut checker,
             block_state(fallback.clone()),
-            None,
-            false,
+            &mut [],
             &runner(&factory),
         )
-        .map(|(raws, state, _)| (raws, state.into_inner()))
+        .map(|(raws, state)| (raws, state.into_inner()))
         .unwrap();
     assert!(rejected_ids(outcomes.iter().map(|raw| &raw.verdict)).is_empty());
     assert_eq!(
@@ -972,11 +968,10 @@ fn sequence_keeps_api_transitions_for_rejected_suffixes() {
             &pool,
             &mut checker,
             block_state(fallback.clone()),
-            None,
-            false,
+            &mut [],
             &runner(&factory),
         )
-        .map(|(raws, state, _)| (raws, state.into_inner()))
+        .map(|(raws, state)| (raws, state.into_inner()))
         .unwrap();
         let account = &committed[&caller];
         assert_eq!(account.original_info().nonce, 7);
@@ -1052,15 +1047,14 @@ fn execution_errors_are_reported_without_committing_state() {
             .build()
             .unwrap(),
     );
-    let mut checker = ConflictDetector::new();
+    let mut checker = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
     let result = generation.run(
         &factory,
         &config,
         &pool,
         &mut checker,
         block_state(StateDb::default()),
-        None,
-        false,
+        &mut [],
         &runner(&factory),
     );
     assert!(matches!(result, Err(error) if error.to_string().contains(
@@ -1257,13 +1251,12 @@ fn sequences_over_an_earlier_generations_delta_count_only_their_own() {
             &factory,
             &config,
             &pool,
-            &mut ConflictDetector::new(),
+            &mut ConflictDetector::new(vec![Box::new(set::Expansion::new())]),
             block_state(persistent),
-            None,
-            false,
+            &mut [],
             &runner(&factory),
         )
-        .map(|(raws, state, _)| (raws, state.into_inner()))
+        .map(|(raws, state)| (raws, state.into_inner()))
         .unwrap();
 
     assert!(

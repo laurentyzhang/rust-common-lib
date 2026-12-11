@@ -1,4 +1,4 @@
-use super::{Checker, CommitDecision, CommitVerdict, Diagnostic, Reason, selection};
+use super::{Checker, CommitDecision, CommitVerdict, Diagnostic, Expansion, Reason, selection};
 use crate::crdt;
 use crate::crdt::codecs::abi;
 use crate::crdt::state::{Tracked, status::Status, value::ValueSnapshots};
@@ -18,10 +18,13 @@ pub struct ConflictDetector {
     u256_checker: checkers::Sum<Key, U256>,
     u64_checker: checkers::Sum<Key, u64>,
     gas_lookup: BTreeMap<ScheduleKey, u64>,
+    expansions: Vec<Box<dyn Expansion>>,
 }
 
 impl ConflictDetector {
-    pub fn new() -> Self {
+    /// Creates a detector; each of `expansions` adds the records a batch's records imply before the
+    /// per-key checks.
+    pub fn new(expansions: Vec<Box<dyn Expansion>>) -> Self {
         Self {
             gas_limit_checker: checkers::GasLimit::new(u64::MAX),
             access_checker: checkers::Access::new(),
@@ -29,6 +32,7 @@ impl ConflictDetector {
             u256_checker: checkers::Sum::new(),
             u64_checker: checkers::Sum::new(),
             gas_lookup: BTreeMap::new(),
+            expansions,
         }
     }
 
@@ -117,6 +121,10 @@ impl Checker<Key> for ConflictDetector {
                 .entry(ScheduleKey(job.id))
                 .or_insert(job.gas_used); // Insert gas used for this job if not already present.
 
+            for expansion in &mut self.expansions {
+                expansion.import(job);
+            }
+
             let Key::Storage(owner, slot) = job.key else {
                 continue;
             };
@@ -168,6 +176,10 @@ impl Checker<Key> for ConflictDetector {
     /// Consumes the batch and returns job verdicts with conflict diagnostics.
     /// Accepts a single sequence directly; otherwise checks gas and conflicts.
     fn check(&mut self) -> Vec<CommitVerdict<Key>> {
+        for expansion in &mut self.expansions {
+            self.access_checker.import(expansion.expand());
+        }
+
         let sequences = self.accumulate();
 
         let mut diagnostics = self.gas_limit_checker.check::<Key>();

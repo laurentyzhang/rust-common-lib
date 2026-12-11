@@ -188,7 +188,7 @@ fn proofs_of_native_and_crdt_slots_verify_against_the_root() {
     let keys = [
         U256::from(1),
         U256::from(2),
-        KeyCodec::length(SET),
+        KeyCodec::span(SET),
         KeyCodec::head(SET),
         KeyCodec::tail(SET),
         node(10),
@@ -224,7 +224,7 @@ fn proofs_of_native_and_crdt_slots_verify_against_the_root() {
         |key: U256| proof.storage_proofs[keys.iter().position(|&k| k == key).unwrap()].value;
     assert_eq!(proved(U256::from(1)), U256::from(11));
     assert_eq!(proved(U256::from(2)), U256::ZERO);
-    assert_eq!(proved(KeyCodec::length(SET)), U256::from(3));
+    assert_eq!(proved(KeyCodec::span(SET)), U256::from(3));
     assert_eq!(proved(node(20)), U256::ZERO);
     assert_eq!(proved(u256.value), U256::from(5));
     assert_eq!(proved(u256.pos_delta), U256::ZERO);

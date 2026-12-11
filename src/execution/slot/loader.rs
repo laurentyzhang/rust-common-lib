@@ -29,7 +29,7 @@ impl Loadable<Option<Arc<dyn PhysicalStore<CacheKey, CacheVal>>>> for CacheVal {
                 _ => U256::ZERO,
             })
         };
-        let expanded = set::Converter::expand(set::KeyCodec::length(set), read)?;
+        let expanded = set::Converter::expand(set::KeyCodec::span(set), read)?;
         Ok(Some(CacheVal::Set(expanded)))
     }
 

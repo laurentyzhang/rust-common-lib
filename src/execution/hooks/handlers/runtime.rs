@@ -12,20 +12,24 @@ use alloy_sol_types::{SolInterface, SolValue, sol};
 sol! {
     interface IRuntime {
         function setJoinable(bytes4 selector, uint64 prepaidGas) external;
+        function setSequential(bytes4 selector) external;
         function inJoinPhase(bytes4 selector) external view returns (bool);
     }
 }
 
-/// Marks functions joinable and reports whether the calling function is in its join phase.
+/// Marks functions joinable or sequential and reports whether the calling function is in its
+/// join phase.
 pub struct RuntimeHandler;
 
 /// Routes the Runtime API calls.
 impl CallHandler for RuntimeHandler {
     fn is_valid_slot(&self, slot: U256) -> bool {
-        matches!(meta::Codec::decode(slot), Some((property, _, _, _)) if property == MetaFieldId::TriggerPrepaidGas as u8)
+        matches!(meta::Codec::decode(slot), Some((property, _, _, _))
+            if property == MetaFieldId::TriggerPrepaidGas as u8
+                || property == MetaFieldId::Sequential as u8)
     }
 
-    /// Handles `setJoinable` (constructor only) and `inJoinPhase`.
+    /// Handles `setJoinable` and `setSequential` (constructor only) and `inJoinPhase`.
     fn call(
         &self,
         _key: U256,
@@ -33,44 +37,50 @@ impl CallHandler for RuntimeHandler {
         internals: &mut EvmInternals<'_>,
         api_recorder: &mut Recorder,
     ) -> Result<CallOutput, CallHookError> {
-        match IRuntime::IRuntimeCalls::abi_decode_validate(input.input) {
-            Ok(IRuntime::IRuntimeCalls::setJoinable(call)) => {
-                if input.scheme != CallScheme::Call {
-                    return Ok(CallOutput::reverted(0, Vec::new()));
+        // The setting a constructor-only call writes for one of the caller's functions.
+        let (field, selector, value) =
+            match IRuntime::IRuntimeCalls::abi_decode_validate(input.input) {
+                Ok(IRuntime::IRuntimeCalls::setJoinable(call)) => (
+                    MetaFieldId::TriggerPrepaidGas,
+                    call.selector.0,
+                    U256::from(call.prepaidGas),
+                ),
+                Ok(IRuntime::IRuntimeCalls::setSequential(call)) => {
+                    (MetaFieldId::Sequential, call.selector.0, U256::from(1))
                 }
-
-                // No actual read is performed here, we are just logging the intent to read.
-                api_recorder.log_read(Key::Account(input.caller));
-
-                // Make sure the account exists first.
-                let caller = internals
-                    .load_account(input.caller)
-                    .map_err(|error| CallHookError::Handler(error.to_string()))?;
-
-                // Runtime code is installed only after the constructor finishes.
-                if !caller.data.is_created_locally()
-                    || caller.data.info.code_hash != KECCAK256_EMPTY
-                {
-                    return Ok(CallOutput::reverted(0, Vec::new()));
+                Ok(IRuntime::IRuntimeCalls::inJoinPhase(call)) => {
+                    // A joinable function joins unless it runs as a planned trigger's fork phase.
+                    let in_join_phase = input.in_join_phase && {
+                        let slot =
+                            MetaFieldId::TriggerPrepaidGas.slot(input.caller, call.selector.0, 0);
+                        api_recorder.log_read(Key::Storage(input.caller, slot));
+                        !internals.read(input.caller, slot)?.is_zero()
+                    };
+                    return Ok(CallOutput::returned(0, in_join_phase.abi_encode()));
                 }
-                let slot = MetaFieldId::TriggerPrepaidGas.slot(input.caller, call.selector.0, 0);
-
-                // Log that we are writing to the caller's account.
-                api_recorder.log_write(Key::Storage(input.caller, slot));
-                internals.write(input.caller, slot, U256::from(call.prepaidGas))?;
-                Ok(CallOutput::returned(0, Vec::new()))
-            }
-            Ok(IRuntime::IRuntimeCalls::inJoinPhase(call)) => {
-                // A joinable function joins unless it runs as a planned trigger's fork phase.
-                let in_join_phase = input.in_join_phase && {
-                    let slot =
-                        MetaFieldId::TriggerPrepaidGas.slot(input.caller, call.selector.0, 0);
-                    api_recorder.log_read(Key::Storage(input.caller, slot));
-                    !internals.read(input.caller, slot)?.is_zero()
-                };
-                Ok(CallOutput::returned(0, in_join_phase.abi_encode()))
-            }
-            Err(_) => Ok(CallOutput::reverted(0, Vec::new())),
+                Err(_) => return Ok(CallOutput::reverted(0, Vec::new())),
+            };
+        if input.scheme != CallScheme::Call {
+            return Ok(CallOutput::reverted(0, Vec::new()));
         }
+
+        // No actual read is performed here, we are just logging the intent to read.
+        api_recorder.log_read(Key::Account(input.caller));
+
+        // Make sure the account exists first.
+        let caller = internals
+            .load_account(input.caller)
+            .map_err(|error| CallHookError::Handler(error.to_string()))?;
+
+        // Runtime code is installed only after the constructor finishes.
+        if !caller.data.is_created_locally() || caller.data.info.code_hash != KECCAK256_EMPTY {
+            return Ok(CallOutput::reverted(0, Vec::new()));
+        }
+        let slot = field.slot(input.caller, selector, 0);
+
+        // Log that we are writing to the caller's account.
+        api_recorder.log_write(Key::Storage(input.caller, slot));
+        internals.write(input.caller, slot, value)?;
+        Ok(CallOutput::returned(0, Vec::new()))
     }
 }

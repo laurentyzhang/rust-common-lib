@@ -14,7 +14,7 @@ pub enum Property {
 #[repr(u8)]
 pub enum Persistent {
     Committed = 0x10, // All the committed elements, in conflict records; holds no value.
-    Length = 0x11,    // Live element count, in both formats; 0 once the block prunes the set.
+    Span = 0x11,      // Next index, holes included (none once committed); 0 once pruned.
     Head = 0x12,      // First element of the list.
     Tail = 0x13,      // Last element of the list.
     Node = 0x14,      // Element after x; empty for Tail, and an empty Node before Tail means 0.
@@ -30,11 +30,11 @@ pub enum Pending {
     DeltaAdded = 0x22,
     PendingRemovals = 0x23, // Removals of indexed or added elements, one per word.
     // DeltaAdded's words: next index (holes included), removed count, lowest removed index + 1.
-    AddedLength = 0x24,
+    AddedSpan = 0x24,
     AddedHoles = 0x25,
     AddedFirstRemoved = 0x26,
     // PendingRemovals' words, the same three.
-    RemovedLength = 0x27,
+    RemovedSpan = 0x27,
     RemovedHoles = 0x28,
     RemovedFirstRemoved = 0x29,
 }

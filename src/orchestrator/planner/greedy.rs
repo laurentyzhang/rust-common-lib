@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::Plan;
+use crate::execution::set;
 use crate::execution::workload::{Block, Generation, JobSequence, TransactionGasLimit};
 use crate::orchestrator::meta::{CalleeId, Meta};
 use crate::orchestrator::resolver::{CommitVerdict, ConflictDetector, Reason};
@@ -31,7 +32,7 @@ impl<DB: Database> Greedy<DB> {
         Self {
             db,
             scheduler: scheduler::Greedy::with_config(config),
-            checker: ConflictDetector::new(),
+            checker: ConflictDetector::new(vec![Box::new(set::Expansion::new())]),
             block_gas_limit: u64::MAX,
             callees: BTreeMap::new(),
             meta_lookup: BTreeSet::new(),
@@ -81,6 +82,7 @@ impl<DB: Database> Greedy<DB> {
                     conflict_peers: meta.conflict_peers.clone(),
                     sequential_only: meta.sequential_only,
                     joinable: meta.trigger_prepaid_gas > 0,
+                    sequential: meta.sequential,
                 },
             );
         }

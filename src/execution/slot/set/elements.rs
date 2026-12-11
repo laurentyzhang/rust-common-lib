@@ -1,4 +1,4 @@
-//! Elements in slots `0..Length` of an owner's storage, found by index or by element; a removal
+//! Elements in slots `0..Span` of an owner's storage, found by index or by element; a removal
 //! leaves a hole.
 
 use std::cell::RefCell;
@@ -17,7 +17,7 @@ use crate::store::{self, SlotStore};
 pub struct Layout {
     pub index: Property,         // Index to element.
     pub position: Property,      // Element to index + 1.
-    pub length: Property,        // Next index; holes included.
+    pub span: Property,          // Next index; holes included.
     pub holes: Property,         // Removed count.
     pub first_removed: Property, // Lowest removed index + 1; 0 for none.
 }
@@ -27,21 +27,21 @@ impl Layout {
     pub const ENTRIES: Self = Self {
         index: Property::Cached(Cached::Index),
         position: Property::Cached(Cached::Position),
-        length: Property::Persistent(Persistent::Length),
+        span: Property::Persistent(Persistent::Span),
         holes: Property::Cached(Cached::Holes),
         first_removed: Property::Cached(Cached::FirstRemoved),
     };
     pub const ADDED: Self = Self {
         index: Property::Pending(Pending::DeltaAdded),
         position: Property::Pending(Pending::Added),
-        length: Property::Pending(Pending::AddedLength),
+        span: Property::Pending(Pending::AddedSpan),
         holes: Property::Pending(Pending::AddedHoles),
         first_removed: Property::Pending(Pending::AddedFirstRemoved),
     };
     pub const REMOVED: Self = Self {
         index: Property::Pending(Pending::PendingRemovals),
         position: Property::Pending(Pending::Removed),
-        length: Property::Pending(Pending::RemovedLength),
+        span: Property::Pending(Pending::RemovedSpan),
         holes: Property::Pending(Pending::RemovedHoles),
         first_removed: Property::Pending(Pending::RemovedFirstRemoved),
     };
@@ -113,7 +113,7 @@ where
 
     /// Returns the index span, holes included.
     pub fn span(&self) -> Result<u64, store::Error> {
-        Ok(Self::index(self.read(self.word_key(self.layout.length))?)?)
+        Ok(Self::index(self.read(self.word_key(self.layout.span))?)?)
     }
 
     /// Returns the element written at `index`, live or a hole.
@@ -146,7 +146,7 @@ where
         let index = self.span()?;
         self.write(self.index_key(index)?, element)?;
         self.write(self.position_key(element), U256::from(index + 1))?;
-        self.write(self.word_key(self.layout.length), U256::from(index + 1))?;
+        self.write(self.word_key(self.layout.span), U256::from(index + 1))?;
         Ok(Some(index))
     }
 
@@ -188,7 +188,7 @@ where
         for at in next..end {
             self.write(self.index_key(at)?, U256::ZERO)?;
         }
-        self.write(self.word_key(self.layout.length), U256::from(next))?;
+        self.write(self.word_key(self.layout.span), U256::from(next))?;
         self.write(self.word_key(self.layout.holes), U256::ZERO)?;
         self.write(first, U256::ZERO)
     }
@@ -210,7 +210,7 @@ where
     /// the length.
     pub fn reset(&mut self) -> Result<(), store::Error> {
         for word in [
-            self.layout.length,
+            self.layout.span,
             self.layout.holes,
             self.layout.first_removed,
         ] {

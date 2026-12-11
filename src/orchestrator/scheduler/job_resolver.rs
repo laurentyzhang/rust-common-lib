@@ -15,6 +15,7 @@ pub(super) struct ResolvedJob<'a, Tx = ()> {
     pub(super) job: Job<Tx>,
     pub(super) mode: ExecutionMode,
     pub(super) joinable: bool,
+    pub(super) sequential: bool, // Runs in the block's last, sequential generation.
     conflict_peers: &'a BTreeSet<u64>,
 }
 
@@ -67,9 +68,9 @@ impl<'a> JobResolver<'a> {
         }
     }
 
-    /// Resolves a job's execution mode, join eligibility, and conflict peers.
+    /// Resolves a job's execution mode, join eligibility, sequential placement, and conflict peers.
     /// The fully parallel flag overrides this job's callee restrictions;
-    /// join eligibility still comes from its profile.
+    /// join eligibility and sequential placement still come from its profile.
     pub(super) fn resolve<'resolver, Tx>(
         &'resolver self,
         job: Job<Tx>,
@@ -84,6 +85,7 @@ impl<'a> JobResolver<'a> {
             ExecutionMode::ConflictChecked
         };
         let joinable = profile.is_some_and(|profile| profile.joinable);
+        let sequential = profile.is_some_and(|profile| profile.sequential);
         let conflict_peers = callee
             .and_then(|callee| self.peers.get(&callee))
             .unwrap_or(&self.empty_peers);
@@ -91,6 +93,7 @@ impl<'a> JobResolver<'a> {
             job,
             mode,
             joinable,
+            sequential,
             conflict_peers,
         }
     }

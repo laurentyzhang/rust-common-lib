@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::config::Scheduler;
 use super::draft::DraftPlan;
 use super::job_resolver::JobResolver;
+use super::sender::Sender;
 use super::sender_batcher::SenderBatcher;
 use super::store::CalleeProfile;
 use crate::execution::workload::{Generation, Job};
@@ -63,15 +64,39 @@ impl Greedy {
 impl<Tx> Scheduler<Tx> for Greedy {
     /// Builds and compacts an execution plan using the current callee profiles.
     /// Orders each sender's jobs by nonce, then ID, and applies the configured
-    /// join rules. Finalizes each sequence's nonce offsets after compaction.
+    /// join rules. A call to a sequential callee and its sender's later jobs run last, as one
+    /// sequence in block order. Consecutive sequential generations merge into one sequence.
+    /// Finalizes each sequence's nonce offsets after compaction.
     fn schedule(&self, txs: impl IntoIterator<Item = Job<Tx>>) -> Vec<Generation<Tx>> {
         let resolver = JobResolver::new(&self.profiles);
-        let mut batches = SenderBatcher::new(txs.into_iter().map(|job| resolver.resolve(job)));
+        let jobs = txs
+            .into_iter()
+            .map(|job| resolver.resolve(job))
+            .collect::<Vec<_>>();
+        // Each sender's first sequential call, by nonce, then ID.
+        let mut first = BTreeMap::<Sender, (u64, u64)>::new();
+        for job in jobs.iter().filter(|job| job.sequential) {
+            let key = (job.job.nonce, job.job.id.global);
+            first
+                .entry(job.job.sender)
+                .and_modify(|first| *first = (*first).min(key))
+                .or_insert(key);
+        }
+        let (mut last, jobs): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|job| {
+            first
+                .get(&job.job.sender)
+                .is_some_and(|first| (job.job.nonce, job.job.id.global) >= *first)
+        });
+        last.sort_unstable_by_key(|job| job.job.id.global);
+
+        let mut batches = SenderBatcher::new(jobs);
         let mut plan = DraftPlan::default();
         while let Some(batch) = batches.next_batch() {
             plan.push_batch(batch, &self.config);
         }
         plan.compact(&self.config);
+        plan.push_last(last);
+        plan.merge_sequential();
         let mut plan = plan.finalize();
         for (generation, scheduled) in plan.iter_mut().enumerate() {
             scheduled.assign_ids(generation as u64);

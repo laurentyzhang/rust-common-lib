@@ -123,7 +123,7 @@ fn codecs_reject_other_namespaces_and_invalid_properties() {
             ))
             .is_none()
         );
-        if property > Property::TriggerPrepaidGas as u8 {
+        if property > Property::Sequential as u8 {
             assert!(
                 meta::Codec::decode(meta::Codec::encode(property, Address::ZERO, [0; 4], 0))
                     .is_none()

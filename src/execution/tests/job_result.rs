@@ -1,4 +1,5 @@
 use super::*;
+use crate::execution::set;
 use alloy_evm::revm::{
     context_interface::result::{ExecutionResult, Output, ResultGas, SuccessReason},
     state::{AccountInfo, EvmStorageSlot},
@@ -300,7 +301,7 @@ fn ordinary_slot_records_conflict_unless_they_leave_the_same_data() {
     // The same data, different data, a removal against a write either way, and two removals.
     let cases = [(11, 11, 0), (11, 12, 1), (0, 11, 1), (11, 0, 1), (0, 0, 0)];
     for (first, second, rejected) in cases {
-        let mut detector = ConflictDetector::new();
+        let mut detector = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
         detector.import(job(1, first));
         detector.import(job(2, second));
         let verdicts = detector.check();

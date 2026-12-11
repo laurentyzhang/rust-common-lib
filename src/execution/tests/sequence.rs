@@ -1,3 +1,4 @@
+use crate::execution::set;
 use crate::execution::{
     JobResult,
     workload::{ID, JobSequence},
@@ -42,7 +43,7 @@ fn numeric_checks_count_each_job_delta_once() {
         Address::ZERO,
     );
     let slots = scalar::Scalar::new(key);
-    let mut checker = ConflictDetector::new();
+    let mut checker = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
 
     // Sequence zero adds 2, then 3; sequence one adds 1. Starting at 1 gives 7.
     for (global, sequence, job, original_positive, positive) in

@@ -62,7 +62,7 @@ fn store() -> StateDb {
         ..Default::default()
     });
     let slot = |value: u64| EvmStorageSlot::new(U256::from(value), Default::default());
-    account.storage.insert(KeyCodec::length(SET), slot(2));
+    account.storage.insert(KeyCodec::span(SET), slot(2));
     account.storage.insert(KeyCodec::head(SET), slot(10));
     account.storage.insert(KeyCodec::tail(SET), slot(20));
     account.storage.insert(
@@ -139,7 +139,7 @@ fn the_cache_commits_deltas_into_its_index_without_holes() {
     committer.commit().unwrap();
     committer.flush(true).unwrap();
     // The index is rebuilt without the hole, and the deltas are gone.
-    assert_eq!(read(&committer, KeyCodec::length(SET)), U256::from(1));
+    assert_eq!(read(&committer, KeyCodec::span(SET)), U256::from(1));
     assert_eq!(read(&committer, index.key(0).unwrap()), U256::from(32));
     assert_eq!(read(&committer, index.key(1).unwrap()), U256::from(20));
     assert_eq!(read(&committer, position(20)), U256::from(1));
@@ -150,7 +150,7 @@ fn the_cache_commits_deltas_into_its_index_without_holes() {
             .all(|(property, _)| {
                 matches!(
                     property,
-                    Property::Persistent(Persistent::Length)
+                    Property::Persistent(Persistent::Span)
                         | Property::Cached(Cached::Index)
                         | Property::Cached(Cached::Position)
                         | Property::Cached(Cached::Indexed)
@@ -163,7 +163,7 @@ fn the_cache_commits_deltas_into_its_index_without_holes() {
     committer.buffer(2, discarded);
     committer.commit().unwrap();
     committer.flush(false).unwrap();
-    assert_eq!(read(&committer, KeyCodec::length(SET)), U256::from(1));
+    assert_eq!(read(&committer, KeyCodec::span(SET)), U256::from(1));
     assert_eq!(read(&committer, position(30)), U256::ZERO);
 
     // Batches 3 and 4 run against the same base and both add: each element lands once, in batch
@@ -175,7 +175,7 @@ fn the_cache_commits_deltas_into_its_index_without_holes() {
     committer.stage(vec![3, 4]).unwrap();
     committer.commit().unwrap();
     committer.flush(true).unwrap();
-    assert_eq!(read(&committer, KeyCodec::length(SET)), U256::from(3));
+    assert_eq!(read(&committer, KeyCodec::span(SET)), U256::from(3));
     for (at, element) in [(1, 20), (2, 30), (3, 40)] {
         assert_eq!(
             read(&committer, index.key(at).unwrap()),
@@ -196,7 +196,7 @@ fn a_write_skips_sets_the_cache_does_not_hold() {
         Some(Arc::new(store)),
     );
     let cached = |cache: &PersistentStore, key: &CacheKey| cache.shards[0].contains_key(key);
-    let length = KeyCodec::length(SET);
+    let length = KeyCodec::span(SET);
 
     // An entry not cached is skipped, a Set or a plain slot alike: it loads from the store.
     let mut account = Account::from(AccountInfo::default());
@@ -277,7 +277,7 @@ fn a_flush_merges_what_readers_loaded_into_the_cache() {
     // A read loads SET into the layer, not the cache.
     let reader = committer.reader().unwrap();
     assert_eq!(
-        reader.storage_ref(OWNER, KeyCodec::length(SET)).unwrap(),
+        reader.storage_ref(OWNER, KeyCodec::span(SET)).unwrap(),
         U256::from(2)
     );
     assert!(!reader.shards[0].contains_key(&key));
@@ -347,7 +347,7 @@ fn the_cache_commits_a_prune_as_the_blocks_additions_alone() {
     let cache = committer.reader().unwrap();
     let read = |key: U256| cache.storage_ref(OWNER, key).unwrap();
     let index = KeyCodec::delta(Property::Cached(Cached::Index), SET);
-    assert_eq!(read(KeyCodec::length(SET)), U256::from(2));
+    assert_eq!(read(KeyCodec::span(SET)), U256::from(2));
     for (at, element) in [(1, 30), (2, 10), (0, 20)] {
         let position =
             KeyCodec::element(Property::Cached(Cached::Position), SET, U256::from(element));

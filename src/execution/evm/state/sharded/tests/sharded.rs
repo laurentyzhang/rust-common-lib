@@ -560,7 +560,7 @@ fn stored_set(owner: Address, set: [u8; 6]) -> Counting {
         ..Default::default()
     });
     let slot = |value: u64| EvmStorageSlot::new(U256::from(value), Default::default());
-    account.storage.insert(KeyCodec::length(set), slot(3));
+    account.storage.insert(KeyCodec::span(set), slot(3));
     account.storage.insert(KeyCodec::head(set), slot(10));
     account.storage.insert(KeyCodec::tail(set), slot(30));
     account.storage.insert(

@@ -47,8 +47,8 @@ impl DeltaMerger for Applier {
     type Delta = Delta;
 
     /// Keeps the state's own changes over its base: per pending map, the live entries past its
-    /// original `Length` are new, and a `Removed` position going from set to empty cancels the
-    /// base's removal at that slot; `ADDED` never loses an entry. The committed `Length` going to
+    /// original `Span` are new, and a `Removed` position going from set to empty cancels the
+    /// base's removal at that slot; `ADDED` never loses an entry. The committed `Span` going to
     /// zero is a prune. The committer merges the states in (block, generation, sequence, job)
     /// order, which the additions keep.
     fn merge_from(
@@ -70,8 +70,8 @@ impl DeltaMerger for Applier {
             let (before, after) = (slot.original_value, slot.present_value);
             let changes = changed.entry(set).or_default();
             match property {
-                Property::Pending(Pending::AddedLength | Pending::RemovedLength) => {
-                    let (layout, new) = if property == Layout::ADDED.length {
+                Property::Pending(Pending::AddedSpan | Pending::RemovedSpan) => {
+                    let (layout, new) = if property == Layout::ADDED.span {
                         (Layout::ADDED, &mut changes.added)
                     } else {
                         (Layout::REMOVED, &mut changes.removed)
@@ -86,9 +86,7 @@ impl DeltaMerger for Applier {
                 Property::Pending(Pending::Removed) if !before.is_zero() && after.is_zero() => {
                     changes.cancelled_removals.push(index(before)? - 1);
                 }
-                Property::Persistent(Persistent::Length)
-                    if !before.is_zero() && after.is_zero() =>
-                {
+                Property::Persistent(Persistent::Span) if !before.is_zero() && after.is_zero() => {
                     changes.pruned = true;
                 }
                 _ => {}

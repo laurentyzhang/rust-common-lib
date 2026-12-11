@@ -17,6 +17,8 @@ pub enum MetaFieldId {
     ConflictIndex = 2,
     /// Gas each call prepays for this function's join phase, set once; zero means not joinable.
     TriggerPrepaidGas = 5,
+    /// Nonzero runs the function's calls in the block's last, sequential generation; set once.
+    Sequential = 6,
 }
 
 // Key: [ARCO:4][version:1][namespace:1][reserved:1][selector:4][property:1][slot index:4][host prefix:16].

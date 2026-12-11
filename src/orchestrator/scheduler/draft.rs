@@ -237,6 +237,11 @@ impl<'a, Tx> DraftGeneration<'a, Tx> {
         }
     }
 
+    /// Whether the generation is one sequence without a joiner.
+    fn is_sequential(&self) -> bool {
+        self.sequences.len() == 1 && self.triggers.is_empty()
+    }
+
     /// Sorts sequences by their first transaction ID, finalizes their jobs, and computes
     /// sender nonce offsets using the completed generation layout.
     fn finalize(mut self) -> Generation<Tx> {
@@ -355,6 +360,40 @@ impl<'a, Tx> DraftPlan<'a, Tx> {
             }
         }
         self.generations = compacted;
+    }
+
+    /// Appends `jobs` as the last generation: one sequence in the given order, each joinable call
+    /// joining itself. Nothing is appended for no jobs.
+    pub(super) fn push_last(&mut self, jobs: Vec<ResolvedJob<'a, Tx>>) {
+        let transactions = jobs
+            .into_iter()
+            .map(|job| DraftTransaction {
+                in_join_phase: job.joinable,
+                job,
+            })
+            .collect::<Vec<_>>();
+        if !transactions.is_empty() {
+            self.generations.push(DraftGeneration {
+                sequences: vec![DraftSequence { transactions }],
+                triggers: BTreeMap::new(),
+            });
+        }
+    }
+
+    /// Merges consecutive sequential generations into one sequence, in order.
+    pub(super) fn merge_sequential(&mut self) {
+        let mut merged = Vec::<DraftGeneration<'a, Tx>>::with_capacity(self.generations.len());
+        for mut generation in self.generations.drain(..) {
+            match merged.last_mut() {
+                Some(previous) if previous.is_sequential() && generation.is_sequential() => {
+                    previous.sequences[0]
+                        .transactions
+                        .append(&mut generation.sequences[0].transactions)
+                }
+                _ => merged.push(generation),
+            }
+        }
+        self.generations = merged;
     }
 
     /// Builds the public plan in generation order, finalizing each generation's jobs

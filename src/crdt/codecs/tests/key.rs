@@ -74,7 +74,7 @@ fn tells_delta_keys_from_the_others() {
         assert!(KeyCodec::is_delta(&Key::Storage(Address::ZERO, key)));
     }
     let committed = [
-        set::KeyCodec::length(id),
+        set::KeyCodec::span(id),
         set::KeyCodec::head(id),
         set::KeyCodec::tail(id),
         set::KeyCodec::indexed(id),

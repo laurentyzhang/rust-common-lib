@@ -21,10 +21,19 @@ impl Access {
         }
     }
 
+    /// Adds the records; a job's second record on a key adds its operations to the first.
     pub fn import(&mut self, transitions: Vec<ExecutionOutput<Key, Tracked<Status, Status>>>) {
         for transition in transitions {
-            *self.counts.entry(transition.key.clone()).or_default() += 1;
-            self.entries.insert(transition);
+            match self.entries.take(&transition) {
+                Some(mut existing) => {
+                    existing.data.operations.merge(transition.data.operations);
+                    self.entries.insert(existing);
+                }
+                None => {
+                    *self.counts.entry(transition.key.clone()).or_default() += 1;
+                    self.entries.insert(transition);
+                }
+            }
         }
     }
 

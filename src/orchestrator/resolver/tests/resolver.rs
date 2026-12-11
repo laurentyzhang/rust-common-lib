@@ -1,7 +1,7 @@
 use crate::crdt;
 use crate::crdt::codecs::abi::{self, Codec as _};
 use crate::crdt::state::NumericError;
-use crate::execution::scalar;
+use crate::execution::{scalar, set};
 use crate::namespace::Namespace;
 use crate::store::key::Key;
 use crate::{
@@ -193,7 +193,7 @@ fn reconstructs_sequences_and_counts_each_transaction_once() {
         if reverse {
             records.reverse();
         }
-        let mut checker = ConflictDetector::new();
+        let mut checker = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
         for record in records {
             checker.import(vec![record]);
         }
@@ -219,7 +219,7 @@ fn reconstructs_sequences_and_counts_each_transaction_once() {
 
 #[test]
 fn reports_every_conflicting_pair() {
-    let mut checker = ConflictDetector::new();
+    let mut checker = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
     checker.import(vec![
         record(1, 0, 0, 7, 1),
         record(2, 1, 0, 7, 10),
@@ -267,7 +267,7 @@ fn checks_numeric_bounds_across_multiple_imports() {
             gas,
         ));
     }
-    let mut checker = ConflictDetector::new();
+    let mut checker = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
     for job in jobs {
         checker.import(job);
     }
@@ -417,7 +417,7 @@ fn numeric_checks_use_job_differences_and_independent_directions() {
                 if reverse {
                     records.reverse();
                 }
-                let mut checker = ConflictDetector::new();
+                let mut checker = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
                 for job in records {
                     checker.import(job);
                 }
@@ -439,7 +439,7 @@ fn numeric_checks_use_job_differences_and_independent_directions() {
 
 #[test]
 fn clears_previous_generation_metadata() {
-    let mut checker = ConflictDetector::new();
+    let mut checker = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
     for generation in 0..2 {
         let mut records = vec![record(1, 0, 0, 1, 10), record(2, 1, 0, 2, 20)];
         for record in &mut records {
@@ -465,7 +465,7 @@ fn clears_previous_generation_metadata() {
 
 #[test]
 fn orders_jobs_by_coordinates_and_preserves_all_key_records() {
-    let mut checker = ConflictDetector::new();
+    let mut checker = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
     checker.import(vec![record(10, 0, 2, 10, 30), record(30, 0, 0, 30, 10)]);
     checker.import(vec![
         record(20, 0, 1, 20, 20),
@@ -569,7 +569,7 @@ fn a_removal_conflicts_with_a_write_whichever_comes_first() {
         }
     };
     for (writer, remover) in [(11, 30), (30, 11)] {
-        let mut detector = ConflictDetector::new();
+        let mut detector = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
         detector.import(vec![access(writer, Tag::Stripped, 1, 0)]);
         detector.import(vec![access(remover, Tag::Deleted, 0, 1)]);
         let result = detector.check();
@@ -600,7 +600,7 @@ fn writes_conflict_only_when_their_data_differs() {
     for original in [Tag::Stripped, Tag::Missing] {
         for (data, rejected) in [(5, 0), (6, 1)] {
             for (first, second) in [(11, 30), (30, 11)] {
-                let mut detector = ConflictDetector::new();
+                let mut detector = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
                 detector.import(vec![write(first, original, 5)]);
                 detector.import(vec![write(second, original, data)]);
                 let result = detector.check();
@@ -611,6 +611,137 @@ fn writes_conflict_only_when_their_data_differs() {
     }
 }
 
+/// Set 7's slot `property` of `id` in owner 1's storage.
+fn set_key(property: set::Property, id: [u8; 16]) -> Key {
+    Key::Storage(
+        Address::with_last_byte(1),
+        set::KeyCodec::encode([7; 6], property, id),
+    )
+}
+
+/// Job `global`'s record on `key`, with the operations `operations` sets.
+fn set_access(global: u64, key: Key, operations: impl FnOnce(&mut Operations)) -> Record {
+    let mut counts = Operations::default();
+    operations(&mut counts);
+    ExecutionOutput {
+        id: job_id(global),
+        key,
+        gas_used: 0,
+        accumulated_gas: 0,
+        data: Tracked {
+            value: ValueSnapshots {
+                original: Status::Tag(Tag::Stripped),
+                current: Status::Tag(Tag::Stripped),
+            },
+            operations: counts,
+        },
+    }
+}
+
+/// Job `global`'s prune of set 7: its removal of the set's `Committed` key.
+fn prune(global: u64) -> Record {
+    let committed = set_key(
+        set::Property::Persistent(set::property::Persistent::Committed),
+        [0; 16],
+    );
+    set_access(global, committed, |operations| {
+        operations.removes = 1.into()
+    })
+}
+
+#[test]
+fn a_prune_conflicts_with_reads_writes_and_checks_of_committed_values() {
+    use set::property::{Cached, Persistent};
+    let covered = [
+        set::Property::Cached(Cached::Position),
+        set::Property::Cached(Cached::Index),
+        set::Property::Persistent(Persistent::Node),
+    ];
+    let accesses: [fn(&mut Operations); 3] = [
+        |operations| operations.reads = 1.into(),
+        |operations| operations.writes = 1.into(),
+        |operations| operations.existence_checks = 1.into(),
+    ];
+    for property in covered {
+        for (access, operation) in accesses.iter().enumerate() {
+            for (pruner, other) in [(11, 30), (30, 11)] {
+                let mut detector = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
+                detector.import(vec![prune(pruner)]);
+                detector.import(vec![set_access(
+                    other,
+                    set_key(property, [1; 16]),
+                    operation,
+                )]);
+                let result = detector.check();
+                let case = format!("{property:?}, access {access}, pruner {pruner}");
+                assert_eq!(rejected_ids(&result).len(), 1, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_prune_leaves_other_prunes_removals_secondary_and_pending_keys_and_other_sets_alone() {
+    use set::property::{Cached, Pending, Persistent};
+    let position = set_key(set::Property::Cached(Cached::Position), [1; 16]);
+    let read = |property| {
+        set_access(30, set_key(property, [0; 16]), |operations| {
+            operations.reads = 1.into()
+        })
+    };
+    let others = [
+        prune(30),
+        set_access(30, position, |operations| operations.removes = 1.into()),
+        read(set::Property::Persistent(Persistent::Head)),
+        read(set::Property::Persistent(Persistent::Tail)),
+        read(set::Property::Cached(Cached::Indexed)),
+        read(set::Property::Cached(Cached::Holes)),
+        read(set::Property::Cached(Cached::FirstRemoved)),
+        set_access(
+            30,
+            set_key(set::Property::Pending(Pending::Added), [1; 16]),
+            |operations| operations.reads = 1.into(),
+        ),
+        set_access(
+            30,
+            Key::Storage(
+                Address::with_last_byte(1),
+                set::KeyCodec::encode([8; 6], set::Property::Cached(Cached::Position), [1; 16]),
+            ),
+            |operations| operations.reads = 1.into(),
+        ),
+    ];
+    for other in others {
+        let case = format!("{:?}", other.key);
+        let mut detector = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
+        detector.import(vec![prune(11), other]);
+        assert!(rejected_ids(&detector.check()).is_empty(), "{case}");
+    }
+}
+
+#[test]
+fn a_pruners_own_record_on_a_covered_key_takes_its_removal() {
+    let position = set_key(
+        set::Property::Cached(set::property::Cached::Position),
+        [1; 16],
+    );
+    let mut detector = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
+    detector.import(vec![prune(11), set_access(11, position.clone(), |_| {})]);
+    detector.import(vec![set_access(30, position.clone(), |operations| {
+        operations.reads = 1.into()
+    })]);
+    let result = detector.check();
+    assert_eq!(rejected_ids(&result).len(), 1);
+    // The expansion state is spent: the next batch's reader meets no prune of the pruner's.
+    detector.import(vec![set_access(11, Key::Block(5), |operations| {
+        operations.reads = 1.into()
+    })]);
+    detector.import(vec![set_access(30, position, |operations| {
+        operations.reads = 1.into()
+    })]);
+    assert!(rejected_ids(&detector.check()).is_empty());
+}
+
 #[test]
 fn combines_access_and_numeric_rejections_sorted_by_transaction_id() {
     for reverse_import in [false, true] {
@@ -618,7 +749,7 @@ fn combines_access_and_numeric_rejections_sorted_by_transaction_id() {
         if reverse_import {
             records.reverse();
         }
-        let mut detector = ConflictDetector::new();
+        let mut detector = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
         for job in records {
             detector.import(job);
         }
@@ -681,7 +812,7 @@ fn verdict_helpers_preserve_full_job_ids() {
         .iter()
         .map(|record| (record.id.global, record.id))
         .collect();
-    let mut detector = ConflictDetector::new();
+    let mut detector = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
     detector.import(records);
     let result = detector.check();
     assert_eq!(accepted_ids(&result), vec![ids[&5], ids[&11]]);
@@ -700,7 +831,7 @@ fn verdict_helpers_preserve_full_job_ids() {
 fn preserves_access_and_numeric_reasons_for_the_same_job() {
     let key = scalar_key(Namespace::I256, 7);
     let value = Scalar::<I256>::new(I256::unchecked_from(-5), I256::unchecked_from(5)).unwrap();
-    let mut detector = ConflictDetector::new();
+    let mut detector = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
     detector.import(adding(&key, &value, delta(4), 2, false, true));
     detector.import(adding(&key, &value, delta(3), 1, false, false));
     let result = detector.check();
@@ -778,7 +909,7 @@ fn single_sequence_is_accepted_without_checks_and_consumes_the_batch() {
         let first = with_id(first, 0, 0, 0);
         let second = with_id(second, 0, 1, 0);
         let ids = vec![second[0].id, first[0].id];
-        let mut detector = ConflictDetector::new();
+        let mut detector = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
         detector.import(first.into_iter().chain(second).collect());
         let verdicts = detector.check();
         assert_eq!(accepted_ids(&verdicts), ids);
@@ -800,7 +931,7 @@ fn single_sequence_is_accepted_without_checks_and_consumes_the_batch() {
 
 #[test]
 fn consumes_both_stages_and_accepts_a_fresh_batch() {
-    let mut detector = ConflictDetector::new();
+    let mut detector = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
     assert!(detector.check().is_empty());
     for _ in 0..2 {
         detector.import(combined_records().into_iter().flatten().collect());
@@ -837,7 +968,7 @@ fn numeric_reads_remain_visible_to_access_detection() {
         reader_and_writer::<U256>(Namespace::U256, delta(1)),
         reader_and_writer::<u64>(Namespace::U64, DeltaOp::Add(1)),
     ] {
-        let mut detector = ConflictDetector::new();
+        let mut detector = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
         detector.import(writer);
         detector.import(reader);
         let result = detector.check();
@@ -931,7 +1062,7 @@ fn numeric_overflow_and_underflow_reach_the_checker_for_every_numeric_type() {
             true,
         ),
     ] {
-        let mut detector = ConflictDetector::new();
+        let mut detector = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
         detector.import(second);
         detector.import(first);
         let result = detector.check();
@@ -970,7 +1101,7 @@ fn numeric_overflow_and_underflow_reach_the_checker_for_every_numeric_type() {
 
 #[test]
 fn accepts_conflict_free_jobs_across_imports() {
-    let mut checker = ConflictDetector::new();
+    let mut checker = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
     checker.import(vec![record(1, 0, 0, 10, 5)]);
     checker.import(vec![
         record(2, 0, 1, 20, 7),
@@ -1017,7 +1148,7 @@ fn keeps_expensive_suffixes_and_separates_generations() {
         if reverse {
             records.reverse();
         }
-        let mut checker = ConflictDetector::new();
+        let mut checker = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
         checker.import(records);
         let result = checker.check();
         assert_eq!(
@@ -1049,7 +1180,7 @@ fn rolling_back_one_job_preserves_its_nonconflicting_peers() {
         if reverse {
             records.reverse();
         }
-        let mut checker = ConflictDetector::new();
+        let mut checker = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
         for record in records {
             checker.import(vec![record]);
         }
@@ -1122,7 +1253,7 @@ fn rejected_jobs_preserve_their_direct_conflicts() {
     let dependent = records[2].id;
     let peer = records[3].id;
     let dependent_peer = records[4].id;
-    let mut detector = ConflictDetector::new();
+    let mut detector = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
     detector.import(records);
     let result = detector.check();
     assert_eq!(rejected_ids(&result), vec![rejected, dependent]);
@@ -1156,7 +1287,7 @@ fn rejected_jobs_preserve_their_direct_conflicts() {
 
 /// Imports `records` into a fresh detector and returns its verdicts.
 fn verdicts_of(records: Vec<Record>) -> Vec<CommitVerdict<Key>> {
-    let mut detector = ConflictDetector::new();
+    let mut detector = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
     detector.import(records);
     detector.check()
 }

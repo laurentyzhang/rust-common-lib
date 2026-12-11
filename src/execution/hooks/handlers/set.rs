@@ -44,7 +44,7 @@ impl CallHandler for SetHandler {
         let owner = input.caller;
         // Map the caller's set key to its private set ID.
         let set = set::KeyCodec::derive_key(key);
-        let length = set::KeyCodec::length(set);
+        let length = set::KeyCodec::span(set);
         let storage = RefCell::new(internals);
         let mut stored = set::Set::new(&storage, owner, set);
         // One element to add or remove, as an incoming delta.
@@ -57,7 +57,7 @@ impl CallHandler for SetHandler {
             Ok(
                 ISet::ISetCalls::insert(_) | ISet::ISetCalls::remove(_) | ISet::ISetCalls::prune(_),
             ) if input.scheme == CallScheme::StaticCall => Ok(CallOutput::reverted(0, Vec::new())),
-            // Stage the change in the pending delta; returns whether it changed. Length is a delta for readers.
+            // Stage the change in the pending delta; returns whether it changed. Span is a delta for readers.
             Ok(ISet::ISetCalls::insert(call)) => {
                 let changed = stored.add_delta(&change(vec![call.element], Vec::new()))?;
                 recorder.log_delta(Key::Storage(owner, length));
@@ -68,7 +68,7 @@ impl CallHandler for SetHandler {
                 recorder.log_delta(Key::Storage(owner, length));
                 Ok(CallOutput::returned(0, changed.abi_encode()))
             }
-            // Drop the committed elements: a delta for `Length`'s readers and one removal for them
+            // Drop the committed elements: a delta for `Span`'s readers and one removal for them
             // all. With none left it depends on nothing a parallel transaction can change.
             Ok(ISet::ISetCalls::prune(_)) => {
                 let pruned = stored.prune()?;
@@ -94,7 +94,7 @@ impl CallHandler for SetHandler {
                 }
                 Ok(CallOutput::returned(0, found.abi_encode()))
             }
-            // Slot count; pending logs are this transaction's own data, so only Length is recorded.
+            // Slot count; pending logs are this transaction's own data, so only Span is recorded.
             Ok(ISet::ISetCalls::length(_)) => {
                 recorder.log_read(Key::Storage(owner, length));
                 let count = U256::from(stored.length()?);

@@ -29,9 +29,9 @@ impl KeyCodec {
             .unwrap()
     }
 
-    /// Builds the slot key holding a set's live element count.
-    pub fn length(set: [u8; 6]) -> U256 {
-        Self::encode(set, Property::Persistent(Persistent::Length), [0; 16])
+    /// Builds the slot key holding a set's span: its next index, holes included.
+    pub fn span(set: [u8; 6]) -> U256 {
+        Self::encode(set, Property::Persistent(Persistent::Span), [0; 16])
     }
 
     /// Builds the slot key holding the first element of a set's list (compact format).

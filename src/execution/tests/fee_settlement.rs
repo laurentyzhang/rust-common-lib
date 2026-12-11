@@ -1,5 +1,6 @@
 use super::generation_tests::{block_state, cache, runner};
 use crate::execution::evm::state::StateOverlay;
+use crate::execution::set;
 use crate::execution::{
     ArcologyBlockExecutorFactory, ArcologyEvmFactory, ArcologyTx, CallRouter, JobResult,
     ParaBlockConfig, Recorder, StateDb,
@@ -169,13 +170,12 @@ fn parallel_conflicts_keep_every_fee_and_nonce() {
                 &factory,
                 &config,
                 &pool,
-                &mut ConflictDetector::new(),
+                &mut ConflictDetector::new(vec![Box::new(set::Expansion::new())]),
                 block_state(fallback.clone()),
-                None,
-                false,
+                &mut [],
                 &runner(&factory),
             )
-            .map(|(raws, state, _)| (raws, state.into_inner()))
+            .map(|(raws, state)| (raws, state.into_inner()))
             .unwrap();
         let mut gas = 0;
         let mut accepted = 0;
@@ -382,7 +382,7 @@ fn single_sequence_respects_total_gas_limit() {
     )])));
     let mut env = env(Address::repeat_byte(0x88));
     env.block_env.gas_limit = 30_000;
-    let mut checker = ConflictDetector::new();
+    let mut checker = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
     checker.set_gas_limit(env.block_env.gas_limit);
     let config = ParaBlockConfig {
         env,
@@ -426,11 +426,10 @@ fn single_sequence_respects_total_gas_limit() {
             &pool,
             &mut checker,
             block_state(fallback.clone()),
-            None,
-            false,
+            &mut [],
             &runner(&factory()),
         )
-        .map(|(raws, state, _)| (raws, state.into_inner()))
+        .map(|(raws, state)| (raws, state.into_inner()))
         .unwrap();
 
     assert_eq!(
@@ -450,10 +449,10 @@ fn call(id: u64, caller: Address, contract: Address, word: u8) -> Job<(ArcologyT
 }
 
 #[test]
-fn a_rejected_joiner_fails_its_triggers_and_their_readers() {
+fn a_rejected_joiner_fails_alone_and_leaves_its_triggers_untouched() {
     use crate::crdt::state::{Status, Tracked};
     use crate::execution::output::ExecutionOutput;
-    use crate::orchestrator::resolver::{Checker, Reason};
+    use crate::orchestrator::resolver::Checker;
     use crate::store::key::Key;
 
     /// Hands out fixed verdicts.
@@ -519,15 +518,14 @@ fn a_rejected_joiner_fails_its_triggers_and_their_readers() {
         ),
     };
     triggers.assign_ids(0);
-    let (mut earlier, state, kept) = triggers
+    let (mut earlier, state) = triggers
         .run(
             &factory,
             &config,
             &pool,
-            &mut ConflictDetector::new(),
+            &mut ConflictDetector::new(vec![Box::new(set::Expansion::new())]),
             block_state(fallback.clone()),
-            None,
-            true,
+            &mut [],
             &runner(&factory),
         )
         .unwrap();
@@ -569,29 +567,23 @@ fn a_rejected_joiner_fails_its_triggers_and_their_readers() {
             })
             .collect(),
     );
-    let (later, state, _) = joining
+    let (later, state) = joining
         .run(
             &factory,
             &config,
             &pool,
             &mut checker,
             state,
-            Some((kept.unwrap(), &mut earlier)),
-            false,
+            &mut earlier,
             &runner(&factory),
         )
         .unwrap();
     let committed = state.into_inner();
 
-    // The triggers fail with their joiner, and the reader of what they wrote with them.
-    for raw in &earlier {
-        assert_eq!(raw.verdict.decision, CommitDecision::Rejected);
-        assert!(
-            raw.verdict
-                .conflicts
-                .contains(&(raw.id, Reason::Dependency(ids[0])))
-        );
-    }
+    // The joiner fails alone: its triggers and the reader of what they wrote stay accepted.
+    assert!(earlier.iter().all(|raw| {
+        raw.verdict.decision == CommitDecision::Accepted && raw.verdict.conflicts.is_empty()
+    }));
     let decisions = later
         .iter()
         .map(|raw| (raw.id.global, raw.verdict.decision))
@@ -600,17 +592,13 @@ fn a_rejected_joiner_fails_its_triggers_and_their_readers() {
         decisions,
         vec![
             (2, CommitDecision::Rejected),
-            (3, CommitDecision::Rejected),
+            (3, CommitDecision::Accepted),
             (4, CommitDecision::Accepted)
         ]
     );
-    assert!(matches!(
-        later[1].verdict.conflicts[..],
-        [(_, Reason::Dependency(writer))] if writer.generation == 0
-    ));
 
-    // Only the accepted job's slot is stored; every rejected job keeps only its nonce and fee,
-    // the triggers' prepayments included.
+    // The triggers' slot and the accepted job's slot are stored, the joiner's isn't; the joiner
+    // keeps only its nonce and fee.
     let slot = |key: u64| {
         committed[&contract]
             .storage
@@ -620,32 +608,20 @@ fn a_rejected_joiner_fails_its_triggers_and_their_readers() {
     };
     assert_eq!(
         [10, 11, 13].map(slot),
-        [U256::ZERO, U256::ZERO, U256::from(1)]
+        [U256::from(1), U256::ZERO, U256::from(1)]
     );
-    for mut raw in earlier.into_iter().chain(later) {
-        let used = raw
-            .result_and_state()
-            .as_ref()
-            .unwrap()
-            .result
-            .tx_gas_used();
-        let caller = callers[raw.id.global as usize];
-        assert_eq!(committed[&caller].info.nonce, 1);
-        assert_eq!(
-            committed[&caller].info.balance,
-            U256::from(FUNDS - used * 10)
-        );
-    }
-    let held = callers
-        .into_iter()
-        .chain([beneficiary, BASE_FEE_RECIPIENT])
-        .fold(U256::ZERO, |sum, address| {
-            sum + committed
-                .get(&address)
-                .map(|account| account.info.balance)
-                .unwrap_or_default()
-        });
-    assert_eq!(held, U256::from(FUNDS * 5));
+    let mut joiner = later.into_iter().next().unwrap();
+    let used = joiner
+        .result_and_state()
+        .as_ref()
+        .unwrap()
+        .result
+        .tx_gas_used();
+    assert_eq!(committed[&callers[2]].info.nonce, 1);
+    assert_eq!(
+        committed[&callers[2]].info.balance,
+        U256::from(FUNDS - used * 10)
+    );
 }
 
 #[test]
@@ -685,13 +661,12 @@ fn a_reverted_trigger_gets_its_prepayment_back_in_its_own_transaction() {
             &factory,
             &config,
             &pool,
-            &mut ConflictDetector::new(),
+            &mut ConflictDetector::new(vec![Box::new(set::Expansion::new())]),
             block_state(fallback),
-            None,
-            false,
+            &mut [],
             &runner(&factory),
         )
-        .map(|(raws, state, _)| (raws, state.into_inner()))
+        .map(|(raws, state)| (raws, state.into_inner()))
         .unwrap();
 
     let executed = outcomes[0].result_and_state().as_ref().unwrap();

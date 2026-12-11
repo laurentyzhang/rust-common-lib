@@ -23,7 +23,7 @@ impl FormatConverter for Converter {
 
     /// Expands the list of the Set `key` belongs to, read through `read`, and returns its indexed
     /// slots: Index holds the elements in list order, Position(x) each one's position + 1, and
-    /// Length stays; none once expanded.
+    /// Span stays; none once expanded.
     fn expand<E: From<codec::Error>>(
         key: U256,
         mut read: impl FnMut(U256) -> Result<U256, E>,
@@ -35,9 +35,9 @@ impl FormatConverter for Converter {
             return Ok(expanded);
         }
         let mut write = |key, value| expanded.entry(key).or_default().present_value = value;
-        let length = read(KeyCodec::length(set))?;
+        let length = read(KeyCodec::span(set))?;
         let len = u64::try_from(length).map_err(|_| codec::Error::Invalid)?;
-        // Walk Length elements from Head; an empty Node before the last element reads as 0.
+        // Walk Span elements from Head; an empty Node before the last element reads as 0.
         let mut current = read(KeyCodec::head(set))?;
         let mut elements = Vec::new();
         for at in 0..len {
@@ -56,14 +56,14 @@ impl FormatConverter for Converter {
             write(key, word);
             Ok::<_, E>(())
         })?;
-        write(KeyCodec::length(set), length);
+        write(KeyCodec::span(set), length);
         write(indexed, U256::from(1));
         Ok(expanded)
     }
 
     /// Applies `delta` to each Set's committed elements and returns the changed slots of its list:
     /// the `Node`s whose successor changed, the last element's and a removed one's empty, then
-    /// `Head`, `Tail` and `Length`. The indexed format never leaves the Set.
+    /// `Head`, `Tail` and `Span`. The indexed format never leaves the Set.
     fn compact<S: SlotStore>(
         store: &mut S,
         owner: Address,
@@ -104,7 +104,7 @@ impl FormatConverter for Converter {
             changed(KeyCodec::head(set), head, new_head);
             changed(KeyCodec::tail(set), tail, new_tail);
             changed(
-                KeyCodec::length(set),
+                KeyCodec::span(set),
                 U256::from(base.len()),
                 U256::from(new.len()),
             );
@@ -115,7 +115,7 @@ impl FormatConverter for Converter {
     /// Applies `delta` to each Set's committed elements and returns the changed slots of its index,
     /// with no holes: from the first position that changed, each entry and its element's
     /// `Position`; a removed element's `Position` and the entries past the new end empty; then the
-    /// count and `Length`.
+    /// count and `Span`.
     fn reindex<S: SlotStore>(
         store: &mut S,
         owner: Address,
@@ -149,7 +149,7 @@ impl FormatConverter for Converter {
                 reindexed.insert(key, slot(U256::from(position + 1)));
             }
             reindexed.insert(index.key(0)?, slot(U256::from(new.len() * 32)));
-            reindexed.insert(KeyCodec::length(set), slot(U256::from(new.len())));
+            reindexed.insert(KeyCodec::span(set), slot(U256::from(new.len())));
         }
         Ok(reindexed)
     }
@@ -187,7 +187,7 @@ impl Converter {
     }
 
     /// Returns `owner`'s committed elements of `set` in order: from the index once expanded, else
-    /// by walking the list from `Head` for `Length` elements.
+    /// by walking the list from `Head` for `Span` elements.
     fn elements<S: SlotStore>(
         store: &mut S,
         owner: Address,
@@ -197,7 +197,7 @@ impl Converter {
         S::Error: Debug,
     {
         let mut read = |key: U256| store.read(owner, key).map_err(store::Error::database);
-        let len = u64::try_from(read(KeyCodec::length(set))?).map_err(|_| codec::Error::Invalid)?;
+        let len = u64::try_from(read(KeyCodec::span(set))?).map_err(|_| codec::Error::Invalid)?;
         if !read(KeyCodec::indexed(set))?.is_zero() {
             let index = KeyCodec::delta(Property::Cached(Cached::Index), set);
             return (1..=len).map(|at| read(index.key(at)?)).collect();

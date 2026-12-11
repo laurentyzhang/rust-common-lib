@@ -2209,6 +2209,52 @@ fn registration_rejects_eoas_deployed_code_and_indirect_or_static_calls() {
 }
 
 #[test]
+fn set_sequential_marks_a_function_only_from_its_constructor() {
+    let owner = Address::repeat_byte(0x11);
+    let selector = [1, 2, 3, 4];
+    let data = IRuntime::setSequentialCall {
+        selector: selector.into(),
+    }
+    .abi_encode();
+    let slot = Property::Sequential.slot(owner, selector, 0);
+    for (local, deployed, scheme, status) in [
+        (true, false, CallScheme::Call, ExitStatus::Return),
+        (false, false, CallScheme::Call, ExitStatus::Revert),
+        (true, true, CallScheme::Call, ExitStatus::Revert),
+        (true, false, CallScheme::StaticCall, ExitStatus::Revert),
+        (
+            true,
+            false,
+            CallScheme::CallCodeOrDelegateCall,
+            ExitStatus::Revert,
+        ),
+    ] {
+        let mut journal = Journal::new(EmptyDB::default());
+        let mut account = Account::default().with_created_mark();
+        if local {
+            account.mark_created_locally();
+        }
+        if deployed {
+            let code = Bytecode::new_raw(Bytes::from_static(&[0]));
+            account.info.code_hash = code.hash_slow();
+            account.info.code = Some(code);
+        }
+        journal.evm_state_mut().insert(owner, account);
+        assert_eq!(
+            invoke_runtime(&mut journal, owner, &data, scheme).status,
+            status
+        );
+        let storage = &journal.evm_state()[&owner].storage;
+        if status == ExitStatus::Return {
+            assert_eq!(storage[&slot].present_value(), U256::from(1));
+            assert_eq!(storage.len(), 1);
+        } else {
+            assert!(storage.is_empty());
+        }
+    }
+}
+
+#[test]
 fn function_settings_are_independent_and_malformed_calls_do_not_write() {
     let owner = Address::repeat_byte(0x11);
     let mut journal = Journal::new(EmptyDB::default());

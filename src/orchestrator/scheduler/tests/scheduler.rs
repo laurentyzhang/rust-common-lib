@@ -121,9 +121,10 @@ fn sequential_only_callee_runs_alone() {
 
     let plan = scheduler.schedule([transaction(1, 1, 0, 1), transaction(2, 2, 0, 2)]);
 
-    assert_eq!(plan.len(), 2);
-    assert_eq!(ids(&plan[0]), vec![1]);
-    assert_eq!(ids(&plan[1]), vec![2]);
+    // Nothing runs beside it: its generation and the next merge into one sequence.
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].sequences.len(), 1);
+    assert_eq!(ids(&plan[0]), vec![1, 2]);
 }
 
 #[test]
@@ -305,8 +306,8 @@ fn isolated_transaction_stays_alone_regardless_of_parallel_peer_seed_order() {
 
         let plan = scheduler.schedule([transaction(isolated_id, 1, 0, 1), parallel]);
 
-        assert_eq!(plan.len(), 2);
-        assert!(plan.iter().all(|generation| ids(generation).len() == 1));
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].sequences.len(), 1);
     }
 }
 
@@ -321,7 +322,9 @@ fn replacing_a_profile_removes_its_stale_incoming_conflict_edges() {
         },
     );
     let transactions = [transaction(1, 1, 0, 1), transaction(2, 2, 0, 2)];
-    assert_eq!(scheduler.schedule(transactions.clone()).len(), 2);
+    let plan = scheduler.schedule(transactions.clone());
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].sequences.len(), 1);
 
     scheduler.set_profile(1, CalleeProfile::default());
     let plan = scheduler.schedule(transactions);
@@ -428,10 +431,17 @@ fn compaction_does_not_jump_over_an_isolated_transaction() {
         transaction(3, 2, 0, 3),
     ]);
 
-    assert_eq!(plan.len(), 3);
-    assert_eq!(ids(&plan[0]), vec![1]);
-    assert_eq!(ids(&plan[1]), vec![2]);
-    assert_eq!(ids(&plan[2]), vec![3]);
+    // The three single-sequence generations merge into one sequence, 3 still after 2.
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].sequences.len(), 1);
+    assert_eq!(
+        plan[0].sequences[0]
+            .jobs
+            .iter()
+            .map(|job| job.id.global)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
 }
 
 #[test]
@@ -638,7 +648,7 @@ fn assert_plan_invariants(
                         .and_then(|callee| profiles.get(&callee.compact))
                         .is_some_and(|profile| profile.sequential_only)
                 {
-                    assert_eq!(ids(generation), vec![scheduled.id.global]);
+                    assert_eq!(generation.sequences.len(), 1);
                 }
             }
         }
@@ -865,6 +875,7 @@ mod policy_tests {
                     conflict_peers: BTreeSet::from([2]),
                     sequential_only: true,
                     joinable: true,
+                    sequential: false,
                 },
             ),
             (
@@ -1038,4 +1049,114 @@ fn a_joinable_callees_last_call_joins_its_other_calls_in_the_same_generation() {
         .map(|transaction| transaction.id.global)
         .collect::<BTreeSet<_>>();
     assert_eq!(joined, BTreeSet::from([4]));
+}
+
+#[test]
+fn sequential_calls_and_their_senders_later_jobs_run_last_in_block_order() {
+    let mut scheduler = scheduler::Greedy::new();
+    scheduler.set_profile(
+        1,
+        CalleeProfile {
+            sequential: true,
+            ..CalleeProfile::default()
+        },
+    );
+    scheduler.set_profile(2, CalleeProfile::default());
+
+    let plan = scheduler.schedule([
+        transaction(1, 1, 0, 2),
+        transaction(2, 1, 1, 1),
+        transaction(3, 2, 0, 1),
+        transaction(4, 3, 0, 2),
+        transaction(5, 1, 2, 2),
+    ]);
+
+    // Sender 1's first job runs in parallel; its sequential call and later job follow it last,
+    // interleaved with sender 2's call in block order.
+    assert_eq!(plan.len(), 2);
+    assert_eq!(ids(&plan[0]), vec![1, 4]);
+    let last = plan.last().unwrap();
+    assert_eq!(last.sequences.len(), 1);
+    assert_eq!(
+        last.sequences[0]
+            .jobs
+            .iter()
+            .map(|job| job.id.global)
+            .collect::<Vec<_>>(),
+        vec![2, 3, 5]
+    );
+    assert!(last.triggers.is_empty());
+}
+
+#[test]
+fn sequential_calls_run_after_joiners() {
+    let mut scheduler = scheduler::Greedy::new();
+    scheduler.set_profile(
+        1,
+        CalleeProfile {
+            joinable: true,
+            ..CalleeProfile::default()
+        },
+    );
+    scheduler.set_profile(
+        2,
+        CalleeProfile {
+            sequential: true,
+            joinable: true,
+            ..CalleeProfile::default()
+        },
+    );
+
+    let plan = scheduler.schedule([
+        transaction(1, 1, 0, 2),
+        transaction(2, 2, 0, 1),
+        transaction(3, 3, 0, 1),
+    ]);
+
+    // Call 3 joins call 2; a joiner runs as a sequence of its own, so the sequential call gets a
+    // generation after it, joining itself.
+    assert_eq!(plan.len(), 3);
+    assert_eq!(ids(&plan[1]), vec![3]);
+    assert_eq!(plan[1].triggers, BTreeMap::from([(3, vec![2])]));
+    let sequential = &plan[2].sequences[0].jobs[0];
+    assert_eq!(sequential.id.global, 1);
+    assert!(sequential.meta.in_join_phase);
+    assert_eq!((sequential.id.generation, sequential.id.sequence), (2, 0));
+}
+
+#[test]
+fn sequential_calls_join_a_last_generation_that_is_already_one_sequence() {
+    let mut scheduler = scheduler::Greedy::new();
+    scheduler.set_profile(
+        1,
+        CalleeProfile {
+            sequential: true,
+            ..CalleeProfile::default()
+        },
+    );
+    scheduler.set_profile(2, CalleeProfile::default());
+
+    let plan = scheduler.schedule([transaction(1, 1, 0, 2), transaction(2, 2, 0, 1)]);
+
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].sequences.len(), 1);
+    assert_eq!(
+        plan[0].sequences[0]
+            .jobs
+            .iter()
+            .map(|job| job.id.global)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+}
+
+#[test]
+fn no_sequential_calls_add_no_generation() {
+    let mut scheduler = scheduler::Greedy::new();
+    scheduler.set_profile(1, CalleeProfile::default());
+
+    let plan = scheduler.schedule([transaction(1, 1, 0, 1), transaction(2, 2, 0, 1)]);
+
+    assert_eq!(plan.len(), 1);
+    assert_eq!(ids(&plan[0]), vec![1, 2]);
 }

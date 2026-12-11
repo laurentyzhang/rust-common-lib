@@ -31,7 +31,7 @@ fn mdbx_state_serves_the_cache_with_sets_expanded() {
     });
     // The store holds SET compact, as the list 10 → 20.
     let slot = |value: u64| EvmStorageSlot::new(U256::from(value), Default::default());
-    account.storage.insert(KeyCodec::length(set), slot(2));
+    account.storage.insert(KeyCodec::span(set), slot(2));
     account.storage.insert(KeyCodec::head(set), slot(10));
     account.storage.insert(KeyCodec::tail(set), slot(20));
     account.storage.insert(
@@ -135,7 +135,7 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
         ..Default::default()
     });
     let slot = |value: u64| EvmStorageSlot::new(U256::from(value), Default::default());
-    account.storage.insert(KeyCodec::length(set), slot(2));
+    account.storage.insert(KeyCodec::span(set), slot(2));
     account.storage.insert(KeyCodec::head(set), slot(10));
     account.storage.insert(KeyCodec::tail(set), slot(20));
     account.storage.insert(node(10), slot(20));
@@ -205,9 +205,9 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
     assert_eq!(stored(KeyCodec::tail(set)), U256::from(10));
     assert_eq!(stored(node(10)), U256::ZERO);
     assert_eq!(stored(KeyCodec::indexed(set)), U256::ZERO);
-    assert_eq!(stored(KeyCodec::length(set)), U256::from(1));
+    assert_eq!(stored(KeyCodec::span(set)), U256::from(1));
     assert_eq!(
-        cached(&committer.reader().unwrap(), KeyCodec::length(set)),
+        cached(&committer.reader().unwrap(), KeyCodec::span(set)),
         U256::from(1)
     );
 
@@ -216,9 +216,9 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
     commit(&mut committer, vec![(3, third)], vec![3]);
     assert_eq!(stored(node(10)), U256::from(20));
     assert_eq!(stored(KeyCodec::tail(set)), U256::from(20));
-    assert_eq!(stored(KeyCodec::length(set)), U256::from(2));
+    assert_eq!(stored(KeyCodec::span(set)), U256::from(2));
     assert_eq!(
-        cached(&committer.reader().unwrap(), KeyCodec::length(set)),
+        cached(&committer.reader().unwrap(), KeyCodec::span(set)),
         U256::from(2)
     );
 
@@ -245,9 +245,9 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
         assert_eq!(stored(node(element)), U256::from(successor));
     }
     assert_eq!(stored(KeyCodec::tail(set)), U256::from(50));
-    assert_eq!(stored(KeyCodec::length(set)), U256::from(4));
+    assert_eq!(stored(KeyCodec::span(set)), U256::from(4));
     for cache in [committer.reader().unwrap(), cold.reader().unwrap()] {
-        assert_eq!(cached(&cache, KeyCodec::length(set)), U256::from(4));
+        assert_eq!(cached(&cache, KeyCodec::span(set)), U256::from(4));
         for (at, element) in [(1, 10), (2, 20), (3, 40), (4, 50)] {
             let position =
                 KeyCodec::element(Property::Cached(Cached::Position), set, U256::from(element));
@@ -279,7 +279,7 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
     commit(&mut committer, vec![(6, sixth)], vec![6]);
     assert_eq!(stored(KeyCodec::head(set)), U256::from(60));
     assert_eq!(stored(KeyCodec::tail(set)), U256::from(20));
-    assert_eq!(stored(KeyCodec::length(set)), U256::from(2));
+    assert_eq!(stored(KeyCodec::span(set)), U256::from(2));
     for (element, successor) in [(60, 20), (20, 0), (10, 0), (40, 0), (50, 0)] {
         assert_eq!(stored(node(element)), U256::from(successor));
     }
