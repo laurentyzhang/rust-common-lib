@@ -11,38 +11,38 @@ use alloy_evm::{
 use alloy_op_evm::{OpBlockExecutionCtx, post_exec::PostExecEvmFactoryAdapter};
 use rayon::{ThreadPool, prelude::*};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     io::Error,
     sync::Arc,
 };
 
 use crate::execution::{ArcologyEvmFactory, EvmStateCommitter, ParaBlockConfig, StateDb, key::Key};
-use crate::orchestrator::resolver::{Checker, CommitDecision};
+use crate::orchestrator::resolver::Checker;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Generation<Tx> {
     pub sequences: Vec<JobSequence<Tx>>,
-    /// Each joiner's global index, with the global indexes of its triggers in the previous
-    /// generation.
-    pub triggers: BTreeMap<u64, Vec<u64>>,
+    /// The global indexes of the joiners deferred into this generation from their triggers'.
+    pub deferred: BTreeSet<u64>,
 }
 
 impl<Tx> Default for Generation<Tx> {
     fn default() -> Self {
         Self {
             sequences: Vec::new(),
-            triggers: BTreeMap::new(),
+            deferred: BTreeSet::new(),
         }
     }
 }
 
 impl<Tx> Generation<Tx> {
     /// Runs each parallel sequence with its own gas budget against the block `state`, its slots read
-    /// as stored, the earlier generations' pending changes included. Each joiner first takes its
-    /// triggers accepted and succeeded in the `previous` generation's results; a joiner not
-    /// accepted fails alone, its triggers untouched. Then folds the finalized sequence states into
-    /// the block state and returns it.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    /// as stored, the earlier generations' pending changes included. Each deferred joiner first takes
+    /// every entry of its callee's trigger list; a joiner not accepted fails alone, its triggers
+    /// untouched. Then folds the finalized sequence states into the block state, deletes the taken
+    /// entries from it, whatever the joiners' verdicts, and returns it.
+    #[allow(clippy::type_complexity)]
     pub fn run<F, Fallback, const N: usize>(
         mut self,
         factory: &F,
@@ -50,7 +50,6 @@ impl<Tx> Generation<Tx> {
         pool: &ThreadPool,
         checker: &mut impl Checker<Key>,
         state: StateDb<Fallback, sharded::Sharded<N>>,
-        previous: &mut [JobResult<F::Receipt, <F::EvmFactory as EvmFactory>::HaltReason>],
         runner: &Runner,
     ) -> Result<
         (
@@ -72,29 +71,30 @@ impl<Tx> Generation<Tx> {
             + TransactionGasLimit
             + ExecutableTxParts<<F::EvmFactory as EvmFactory>::Tx, F::Transaction>,
     {
-        // Each joiner takes its triggers that were accepted and succeeded.
+        // Each deferred joiner takes every entry of its callee's trigger list as the generation starts.
+        let state = RefCell::new(state);
+        let mut taken = Vec::new();
         for job in self
             .sequences
             .iter_mut()
             .flat_map(|sequence| &mut sequence.jobs)
         {
-            let Some(indexes) = self.triggers.get(&job.id.global) else {
+            if !self.deferred.contains(&job.id.global) {
                 continue;
-            };
-            for raw in previous.iter_mut() {
-                if indexes.contains(&raw.id.global)
-                    && raw.verdict.decision == CommitDecision::Accepted
-                    && matches!(raw.result_and_state(), Ok(executed) if executed.result.is_success())
-                {
+            }
+            let mut list = Trigger::list(&state, job.meta.id);
+            for index in 0..list.length().map_err(Error::other)? {
+                if let Some((key, gas_price)) = list.get_at(index).map_err(Error::other)? {
                     job.triggers.push(Trigger {
-                        sender: raw.sender,
-                        gas_price: raw.gas_price,
+                        sender: key.sender,
+                        gas_price,
                         prepaid_gas: job.meta.trigger_prepaid_gas,
-                        gas_used: raw.gas_used().unwrap_or_default(),
                     });
+                    taken.push((job.meta.id, key));
                 }
             }
         }
+        let state = state.into_inner();
 
         // Shared by the sequences and their multiprocessor readers until they all end.
         let state = Arc::new(state);
@@ -152,6 +152,15 @@ impl<Tx> Generation<Tx> {
             })
             .collect::<Vec<_>>();
         let state = Self::fold(state, finalized)?;
+
+        // The engine deletes the taken entries, outside the joiners' transactions.
+        let state = RefCell::new(state);
+        for (callee, key) in taken {
+            Trigger::list(&state, callee)
+                .delete(&key)
+                .map_err(Error::other)?;
+        }
+        let state = state.into_inner();
         let raws = decided
             .into_iter()
             .flat_map(|(results, _)| results)
@@ -220,7 +229,7 @@ impl<Tx> Generation<Tx> {
 
         Self {
             sequences,
-            triggers: BTreeMap::new(),
+            deferred: BTreeSet::new(),
         }
     }
 }

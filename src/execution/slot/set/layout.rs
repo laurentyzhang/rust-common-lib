@@ -1,9 +1,9 @@
-//! Set slot fields, grouped by how long their slots live.
+//! Set slot layouts, grouped by how long their slots live.
 
-/// A Set slot's field, in byte 13 of a slot key: the high nibble is the group, the low nibble the
-/// field.
+/// What a Set slot holds, in byte 13 of a slot key: the high nibble is the group, the low nibble
+/// the field. Other bytes there belong to other types' slots, such as Kv's values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Property {
+pub enum Layout {
     Persistent(Persistent), // The committed list; the only group that reaches MDBX.
     Pending(Pending),       // The block's changes; applied at block end.
     Cached(Cached),         // The cache's array; never reaches MDBX.
@@ -52,9 +52,9 @@ pub enum Cached {
     FirstRemoved = 0x34, // Lowest removed index + 1 of an IndexedElements; 0 for none.
 }
 
-/// Converting a property to and from its key byte.
-impl Property {
-    /// Returns the byte the property takes in a slot key.
+/// Converting a layout to and from its key byte.
+impl Layout {
+    /// Returns the byte the layout takes in a slot key.
     pub(super) fn byte(self) -> u8 {
         match self {
             Self::Persistent(field) => field as u8,

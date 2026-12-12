@@ -6,8 +6,8 @@ use crate::crdt::Crdt;
 use crate::crdt::collections::SetDelta;
 use crate::execution::CrdtSlot;
 use crate::execution::set::{
-    KeyCodec, Property, Set,
-    property::{Cached, Persistent},
+    KeyCodec, Layout, Set,
+    layout::{Cached, Persistent},
 };
 use alloy_evm::revm::state::{Account, AccountInfo, EvmStorageSlot};
 use quick_cache::UnitWeighter;
@@ -53,7 +53,7 @@ fn consuming_and_rebuilding_cached_store_preserves_cache_and_fallback() {
 }
 
 const OWNER: Address = Address::repeat_byte(0x11);
-const SET: [u8; 6] = [1; 6];
+const SET: [u8; 7] = [0, 1, 1, 1, 1, 1, 1];
 
 /// The store: OWNER exists and holds SET as the list 10 → 20.
 fn store() -> StateDb {
@@ -66,7 +66,7 @@ fn store() -> StateDb {
     account.storage.insert(KeyCodec::head(SET), slot(10));
     account.storage.insert(KeyCodec::tail(SET), slot(20));
     account.storage.insert(
-        KeyCodec::element(Property::Persistent(Persistent::Node), SET, U256::from(10)),
+        KeyCodec::element(Layout::Persistent(Persistent::Node), SET, U256::from(10)),
         slot(20),
     );
     StateDb::new(EvmState::from_iter([(OWNER, account)]))
@@ -97,14 +97,14 @@ fn batch(cache: &PersistentStore, insert: bool, element: u64) -> EvmState {
     block_db.into_inner()
 }
 
-/// Returns the keys of SET's cache entry by property, and the value of each.
-fn cached_set(cache: &PersistentStore) -> Vec<(Property, U256)> {
+/// Returns the keys of SET's cache entry by layout, and the value of each.
+fn cached_set(cache: &PersistentStore) -> Vec<(Layout, U256)> {
     cache
         .get_with(&CacheKey::Set(OWNER, SET), |value| match value {
             CacheVal::Set(slots) => slots
                 .iter()
                 .filter_map(|(&key, slot)| {
-                    KeyCodec::decode(key).map(|(_, property, _)| (property, slot.present_value))
+                    KeyCodec::decode(key).map(|(_, layout, _)| (layout, slot.present_value))
                 })
                 .collect(),
             _ => Vec::new(),
@@ -127,9 +127,9 @@ fn the_cache_commits_deltas_into_its_index_without_holes() {
     let read = |committer: &PhysicalStoreCacheCommitter<CrdtSlot>, key: U256| {
         committer.reader().unwrap().storage_ref(OWNER, key).unwrap()
     };
-    let index = KeyCodec::delta(Property::Cached(Cached::Index), SET);
+    let index = KeyCodec::delta(Layout::Cached(Cached::Index), SET);
     let position = |element: u64| {
-        KeyCodec::element(Property::Cached(Cached::Position), SET, U256::from(element))
+        KeyCodec::element(Layout::Cached(Cached::Position), SET, U256::from(element))
     };
 
     // Batch 1 removes 10.
@@ -147,13 +147,13 @@ fn the_cache_commits_deltas_into_its_index_without_holes() {
     assert!(
         cached_set(&committer.reader().unwrap())
             .iter()
-            .all(|(property, _)| {
+            .all(|(layout, _)| {
                 matches!(
-                    property,
-                    Property::Persistent(Persistent::Span)
-                        | Property::Cached(Cached::Index)
-                        | Property::Cached(Cached::Position)
-                        | Property::Cached(Cached::Indexed)
+                    layout,
+                    Layout::Persistent(Persistent::Span)
+                        | Layout::Cached(Cached::Index)
+                        | Layout::Cached(Cached::Position)
+                        | Layout::Cached(Cached::Indexed)
                 )
             })
     );
@@ -346,11 +346,11 @@ fn the_cache_commits_a_prune_as_the_blocks_additions_alone() {
 
     let cache = committer.reader().unwrap();
     let read = |key: U256| cache.storage_ref(OWNER, key).unwrap();
-    let index = KeyCodec::delta(Property::Cached(Cached::Index), SET);
+    let index = KeyCodec::delta(Layout::Cached(Cached::Index), SET);
     assert_eq!(read(KeyCodec::span(SET)), U256::from(2));
     for (at, element) in [(1, 30), (2, 10), (0, 20)] {
         let position =
-            KeyCodec::element(Property::Cached(Cached::Position), SET, U256::from(element));
+            KeyCodec::element(Layout::Cached(Cached::Position), SET, U256::from(element));
         assert_eq!(read(position), U256::from(at));
         if at > 0 {
             assert_eq!(read(index.key(at).unwrap()), U256::from(element));

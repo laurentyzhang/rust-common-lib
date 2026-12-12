@@ -12,15 +12,15 @@ use std::sync::Arc;
 #[test]
 fn mdbx_state_serves_the_cache_with_sets_expanded() {
     use crate::execution::set::{
-        KeyCodec, Property,
-        property::{Cached, Persistent},
+        KeyCodec, Layout,
+        layout::{Cached, Persistent},
     };
     use alloy_evm::revm::state::{Account, EvmStorageSlot};
 
     let directory = tempfile::tempdir().unwrap();
     let mdbx = Arc::new(LocalMdbxStore::open_for_test(directory.path()).unwrap());
     let owner = Address::repeat_byte(0x11);
-    let set = [1u8; 6];
+    let set = [0u8, 1, 1, 1, 1, 1, 1];
     let code = Bytecode::new_raw(vec![0x60, 0x00].into());
     let mut account = Account::from(AccountInfo {
         balance: U256::from(5),
@@ -35,7 +35,7 @@ fn mdbx_state_serves_the_cache_with_sets_expanded() {
     account.storage.insert(KeyCodec::head(set), slot(10));
     account.storage.insert(KeyCodec::tail(set), slot(20));
     account.storage.insert(
-        KeyCodec::element(Property::Persistent(Persistent::Node), set, U256::from(10)),
+        KeyCodec::element(Layout::Persistent(Persistent::Node), set, U256::from(10)),
         slot(20),
     );
     let state = EvmState::from_iter([(owner, account)]);
@@ -68,7 +68,7 @@ fn mdbx_state_serves_the_cache_with_sets_expanded() {
         cache.storage_ref(owner, KeyCodec::indexed(set)).unwrap(),
         U256::from(1)
     );
-    let position = KeyCodec::element(Property::Cached(Cached::Position), set, U256::from(20));
+    let position = KeyCodec::element(Layout::Cached(Cached::Position), set, U256::from(20));
     assert_eq!(cache.storage_ref(owner, position).unwrap(), U256::from(2));
 }
 
@@ -110,8 +110,8 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
     use crate::crdt::{Crdt, collections::SetDelta};
     use crate::execution::evm::state::{StateDb, StateOverlay};
     use crate::execution::set::{
-        KeyCodec, Property, Set,
-        property::{Cached, Persistent},
+        KeyCodec, Layout, Set,
+        layout::{Cached, Persistent},
     };
     use crate::store::committer::PersistentStoreCommitter;
     use crate::store::persistent::PhysicalStoreCacheCommitter;
@@ -120,10 +120,10 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
     let directory = tempfile::tempdir().unwrap();
     let mdbx = Arc::new(LocalMdbxStore::open_for_test(directory.path()).unwrap());
     let owner = Address::repeat_byte(0x33);
-    let set = [1u8; 6];
+    let set = [0u8, 1, 1, 1, 1, 1, 1];
     let node = |element: u64| {
         KeyCodec::element(
-            Property::Persistent(Persistent::Node),
+            Layout::Persistent(Persistent::Node),
             set,
             U256::from(element),
         )
@@ -250,7 +250,7 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
         assert_eq!(cached(&cache, KeyCodec::span(set)), U256::from(4));
         for (at, element) in [(1, 10), (2, 20), (3, 40), (4, 50)] {
             let position =
-                KeyCodec::element(Property::Cached(Cached::Position), set, U256::from(element));
+                KeyCodec::element(Layout::Cached(Cached::Position), set, U256::from(element));
             assert_eq!(cached(&cache, position), U256::from(at));
         }
     }
@@ -287,7 +287,7 @@ fn committers_apply_accepted_batches_to_mdbx_and_the_cache() {
     let cache = committer.reader().unwrap();
     for (at, element) in [(1, 60), (2, 20), (0, 10), (0, 40), (0, 50)] {
         let position =
-            KeyCodec::element(Property::Cached(Cached::Position), set, U256::from(element));
+            KeyCodec::element(Layout::Cached(Cached::Position), set, U256::from(element));
         assert_eq!(cached(&cache, position), U256::from(at));
     }
 }

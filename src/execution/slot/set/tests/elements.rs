@@ -1,15 +1,15 @@
-use super::{IndexedElements, Layout};
+use super::{Fields, IndexedElements};
 use crate::collections::stable_index_map::StableIndexMap;
 use crate::crdt::collections::IndexedSource;
 use crate::execution::StateDb;
 use alloy_primitives::{Address, U256};
 
 const OWNER: Address = Address::repeat_byte(0x11);
-const ID: [u8; 6] = [1; 6];
+const ID: [u8; 7] = [0, 1, 1, 1, 1, 1, 1];
 
 /// Both maps holding `elements`, inserted in order; each insert must agree.
 fn both(elements: &[u64]) -> (IndexedElements<StateDb>, StableIndexMap<U256>) {
-    let mut two_way = IndexedElements::new(StateDb::default(), OWNER, ID, Layout::ENTRIES);
+    let mut two_way = IndexedElements::new(StateDb::default(), OWNER, ID, Fields::ENTRIES);
     let mut stable = StableIndexMap::new(0);
     for &element in elements {
         let element = U256::from(element);

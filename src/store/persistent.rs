@@ -13,7 +13,6 @@ use std::fmt::Debug;
 use std::hash::{BuildHasher, Hash};
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use alloy_evm::revm::{
     DatabaseRef,
@@ -79,8 +78,6 @@ pub struct PersistentStore<
     /// The concurrency layer over the physical store, shared with its other owners: what readers
     /// loaded from it since the last flush.
     loaded: concurrent::LazyOverlay<Option<Arc<dyn PhysicalStore<K, V>>>, V>,
-    /// Set while a commit reads only what the store holds; misses then load nothing.
-    detached: AtomicBool,
 }
 
 /// Construction, reads with loading on a miss, and writes.
@@ -120,7 +117,6 @@ where
             hasher: DefaultHashBuilder::default(),
             lifecycle,
             loaded: concurrent::LazyOverlay::new(physical_store, shards),
-            detached: AtomicBool::new(false),
         }
     }
 
@@ -131,7 +127,6 @@ where
             hasher: self.hasher,
             lifecycle: self.lifecycle,
             loaded: self.loaded.with_fallback(None),
-            detached: AtomicBool::new(false),
         }
     }
 
@@ -142,7 +137,6 @@ where
             hasher: cache.hasher,
             lifecycle: cache.lifecycle,
             loaded: cache.loaded.with_fallback(physical_store),
-            detached: AtomicBool::new(false),
         }
     }
 
@@ -152,14 +146,11 @@ where
     }
 
     /// Reads `key` with `f` from the cache, without locks; on a miss, from the layer, which loads
-    /// it from the physical store as `V` once for all readers. A key the physical store lacks,
-    /// or any miss while detached, reads as `None` and is not kept.
+    /// it from the physical store as `V` once for all readers. A key the physical store lacks
+    /// reads as `None` and is not kept.
     pub fn get_with<R>(&self, key: &K, f: impl FnOnce(&V) -> R) -> Result<Option<R>, store::Error> {
         if let Some(value) = self.shards[self.index(key)].get(key) {
             return Ok(Some(f(value)));
-        }
-        if self.detached.load(Ordering::Relaxed) {
-            return Ok(self.loaded.held_with(key, f));
         }
         self.loaded.get_with(key, f)
     }
@@ -254,7 +245,7 @@ pub enum CacheKey {
     /// A plain slot, by owner and slot key.
     Slot(Address, U256),
     /// A whole Set, by owner and Set id.
-    Set(Address, [u8; 6]),
+    Set(Address, [u8; 7]),
     /// Code, by its hash.
     Code(B256),
     /// A block hash, by block number.
@@ -382,10 +373,11 @@ impl<C: Foldable> Committer<u64, EvmState> for PhysicalStoreCacheCommitter<C> {
         Ok(())
     }
 
-    /// Merges the buffered batches and folds the changes `C` folds into the values the cache
-    /// holds, keeping the entries to write; writes nothing. An account the batches created,
-    /// destroyed or left empty is to be dropped, so it loads again from MDBX without the batches'
-    /// status, as MDBX deletes an empty one. The cache keeps no trie, so it returns no root.
+    /// Merges the buffered batches and folds the changes `C` folds into the stored values, a miss
+    /// loading from MDBX, unchanged until flush; keeps the entries to write and writes nothing. An
+    /// account the batches created, destroyed or left empty is to be dropped, so it loads again
+    /// from MDBX without the batches' status, as MDBX deletes an empty one. The cache keeps no
+    /// trie, so it returns no root.
     fn commit(&mut self) -> Result<Option<B256>, store::Error> {
         let mut crdt = C::default();
         let mut merged = EvmState::default();
@@ -396,8 +388,6 @@ impl<C: Foldable> Committer<u64, EvmState> for PhysicalStoreCacheCommitter<C> {
             };
             merge(&mut merged, crdt.merge_delta_from(id, changes)?);
         }
-        // Detached from MDBX, which takes this commit in parallel, reads see only what the cache holds.
-        self.cache.detached.store(true, Ordering::Relaxed);
         let mut db = StateDb::with_fallback(
             StateOverlay::new(merged, StateOverlay::copy_balance_nonce),
             Some(&*self.cache),
@@ -408,7 +398,6 @@ impl<C: Foldable> Committer<u64, EvmState> for PhysicalStoreCacheCommitter<C> {
             .map(|(owner, delta)| Ok((owner, C::reindex(&mut db, owner, delta)?)))
             .collect::<Result<Vec<_>, store::Error>>();
         let mut merged = db.into_inner();
-        self.cache.detached.store(false, Ordering::Relaxed);
         for (owner, slots) in reindexed? {
             if let Some(account) = merged.get_mut(&owner) {
                 account.storage.extend(slots);

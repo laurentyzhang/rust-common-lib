@@ -1,4 +1,4 @@
-use super::{IndexedElements, Layout};
+use super::{Fields, IndexedElements};
 use crate::crdt::collections::{IndexedSource, SetDelta};
 use crate::crdt::{self, Crdt};
 use crate::store::{self, SlotStore};
@@ -30,15 +30,15 @@ where
     H::Error: Debug,
 {
     /// Returns Set `id` in `owner`'s storage: its committed elements and pending maps, all on `storage`.
-    pub fn new(storage: H, owner: Address, id: [u8; 6]) -> Self
+    pub fn new(storage: H, owner: Address, id: [u8; 7]) -> Self
     where
         H: Copy,
     {
         Self {
-            entries: IndexedElements::new(storage, owner, id, Layout::ENTRIES),
+            entries: IndexedElements::new(storage, owner, id, Fields::ENTRIES),
             delta: Some(SetDelta {
-                added: IndexedElements::new(storage, owner, id, Layout::ADDED),
-                removed: IndexedElements::new(storage, owner, id, Layout::REMOVED),
+                added: IndexedElements::new(storage, owner, id, Fields::ADDED),
+                removed: IndexedElements::new(storage, owner, id, Fields::REMOVED),
                 place_holder: PhantomData,
             }),
         }

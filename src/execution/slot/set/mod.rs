@@ -4,8 +4,8 @@ mod converter;
 mod elements;
 mod expansion;
 mod key_codec;
+pub mod layout;
 mod merger;
-pub mod property;
 mod set;
 
 #[cfg(test)]
@@ -13,9 +13,9 @@ mod set;
 mod tests;
 
 pub use converter::Converter;
-pub use elements::{IndexedElements, Layout};
+pub use elements::{Fields, IndexedElements};
 pub use expansion::Expansion;
-pub use key_codec::KeyCodec;
+pub use key_codec::{Conflicts, KeyCodec};
+pub use layout::Layout;
 pub use merger::{Applier, Delta};
-pub use property::Property;
 pub use set::Set;

@@ -21,9 +21,13 @@ impl Access {
         }
     }
 
-    /// Adds the records; a job's second record on a key adds its operations to the first.
+    /// Adds the records, skipping keys that can't conflict; a job's second record on a key adds
+    /// its operations to the first.
     pub fn import(&mut self, transitions: Vec<ExecutionOutput<Key, Tracked<Status, Status>>>) {
         for transition in transitions {
+            if crdt::KeyCodec::is_conflict_free(&transition.key) {
+                continue;
+            }
             match self.entries.take(&transition) {
                 Some(mut existing) => {
                     existing.data.operations.merge(transition.data.operations);

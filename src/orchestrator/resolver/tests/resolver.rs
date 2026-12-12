@@ -611,11 +611,11 @@ fn writes_conflict_only_when_their_data_differs() {
     }
 }
 
-/// Set 7's slot `property` of `id` in owner 1's storage.
-fn set_key(property: set::Property, id: [u8; 16]) -> Key {
+/// Set 7's slot `layout` of `id` in owner 1's storage.
+fn set_key(layout: set::Layout, id: [u8; 16]) -> Key {
     Key::Storage(
         Address::with_last_byte(1),
-        set::KeyCodec::encode([7; 6], property, id),
+        set::KeyCodec::encode([0, 7, 7, 7, 7, 7, 7], layout, id),
     )
 }
 
@@ -641,7 +641,7 @@ fn set_access(global: u64, key: Key, operations: impl FnOnce(&mut Operations)) -
 /// Job `global`'s prune of set 7: its removal of the set's `Committed` key.
 fn prune(global: u64) -> Record {
     let committed = set_key(
-        set::Property::Persistent(set::property::Persistent::Committed),
+        set::Layout::Persistent(set::layout::Persistent::Committed),
         [0; 16],
     );
     set_access(global, committed, |operations| {
@@ -650,30 +650,50 @@ fn prune(global: u64) -> Record {
 }
 
 #[test]
+fn a_conflict_free_sets_accesses_never_conflict() {
+    // A read and a write of the same span, in a Set whose conflicts are possible and in a free one.
+    let span = set::Layout::Persistent(set::layout::Persistent::Span);
+    for (conflicts, rejected) in [(set::Conflicts::Possible, 1), (set::Conflicts::Free, 0)] {
+        let key = Key::Storage(
+            Address::with_last_byte(1),
+            set::KeyCodec::encode([conflicts as u8, 7, 7, 7, 7, 7, 7], span, [0; 16]),
+        );
+        let mut detector = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
+        detector.import(vec![set_access(11, key.clone(), |operations| {
+            operations.reads = 1.into()
+        })]);
+        detector.import(vec![set_access(30, key, |operations| {
+            operations.writes = 1.into()
+        })]);
+        assert_eq!(
+            rejected_ids(&detector.check()).len(),
+            rejected,
+            "{conflicts:?}"
+        );
+    }
+}
+
+#[test]
 fn a_prune_conflicts_with_reads_writes_and_checks_of_committed_values() {
-    use set::property::{Cached, Persistent};
+    use set::layout::{Cached, Persistent};
     let covered = [
-        set::Property::Cached(Cached::Position),
-        set::Property::Cached(Cached::Index),
-        set::Property::Persistent(Persistent::Node),
+        set::Layout::Cached(Cached::Position),
+        set::Layout::Cached(Cached::Index),
+        set::Layout::Persistent(Persistent::Node),
     ];
     let accesses: [fn(&mut Operations); 3] = [
         |operations| operations.reads = 1.into(),
         |operations| operations.writes = 1.into(),
         |operations| operations.existence_checks = 1.into(),
     ];
-    for property in covered {
+    for layout in covered {
         for (access, operation) in accesses.iter().enumerate() {
             for (pruner, other) in [(11, 30), (30, 11)] {
                 let mut detector = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
                 detector.import(vec![prune(pruner)]);
-                detector.import(vec![set_access(
-                    other,
-                    set_key(property, [1; 16]),
-                    operation,
-                )]);
+                detector.import(vec![set_access(other, set_key(layout, [1; 16]), operation)]);
                 let result = detector.check();
-                let case = format!("{property:?}, access {access}, pruner {pruner}");
+                let case = format!("{layout:?}, access {access}, pruner {pruner}");
                 assert_eq!(rejected_ids(&result).len(), 1, "{case}");
             }
         }
@@ -682,31 +702,35 @@ fn a_prune_conflicts_with_reads_writes_and_checks_of_committed_values() {
 
 #[test]
 fn a_prune_leaves_other_prunes_removals_secondary_and_pending_keys_and_other_sets_alone() {
-    use set::property::{Cached, Pending, Persistent};
-    let position = set_key(set::Property::Cached(Cached::Position), [1; 16]);
-    let read = |property| {
-        set_access(30, set_key(property, [0; 16]), |operations| {
+    use set::layout::{Cached, Pending, Persistent};
+    let position = set_key(set::Layout::Cached(Cached::Position), [1; 16]);
+    let read = |layout| {
+        set_access(30, set_key(layout, [0; 16]), |operations| {
             operations.reads = 1.into()
         })
     };
     let others = [
         prune(30),
         set_access(30, position, |operations| operations.removes = 1.into()),
-        read(set::Property::Persistent(Persistent::Head)),
-        read(set::Property::Persistent(Persistent::Tail)),
-        read(set::Property::Cached(Cached::Indexed)),
-        read(set::Property::Cached(Cached::Holes)),
-        read(set::Property::Cached(Cached::FirstRemoved)),
+        read(set::Layout::Persistent(Persistent::Head)),
+        read(set::Layout::Persistent(Persistent::Tail)),
+        read(set::Layout::Cached(Cached::Indexed)),
+        read(set::Layout::Cached(Cached::Holes)),
+        read(set::Layout::Cached(Cached::FirstRemoved)),
         set_access(
             30,
-            set_key(set::Property::Pending(Pending::Added), [1; 16]),
+            set_key(set::Layout::Pending(Pending::Added), [1; 16]),
             |operations| operations.reads = 1.into(),
         ),
         set_access(
             30,
             Key::Storage(
                 Address::with_last_byte(1),
-                set::KeyCodec::encode([8; 6], set::Property::Cached(Cached::Position), [1; 16]),
+                set::KeyCodec::encode(
+                    [0, 8, 8, 8, 8, 8, 8],
+                    set::Layout::Cached(Cached::Position),
+                    [1; 16],
+                ),
             ),
             |operations| operations.reads = 1.into(),
         ),
@@ -721,10 +745,7 @@ fn a_prune_leaves_other_prunes_removals_secondary_and_pending_keys_and_other_set
 
 #[test]
 fn a_pruners_own_record_on_a_covered_key_takes_its_removal() {
-    let position = set_key(
-        set::Property::Cached(set::property::Cached::Position),
-        [1; 16],
-    );
+    let position = set_key(set::Layout::Cached(set::layout::Cached::Position), [1; 16]);
     let mut detector = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
     detector.import(vec![prune(11), set_access(11, position.clone(), |_| {})]);
     detector.import(vec![set_access(30, position.clone(), |operations| {

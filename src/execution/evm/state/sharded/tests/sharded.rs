@@ -553,8 +553,8 @@ fn a_sharded_committer_applies_crdt_deltas_like_a_plain_one() {
 }
 
 /// A database holding `owner` with a Set stored as the list 10 → 20 → 30.
-fn stored_set(owner: Address, set: [u8; 6]) -> Counting {
-    use crate::execution::slot::set::{KeyCodec, Property, property::Persistent};
+fn stored_set(owner: Address, set: [u8; 7]) -> Counting {
+    use crate::execution::slot::set::{KeyCodec, Layout, layout::Persistent};
     let mut account = Account::from(alloy_evm::revm::state::AccountInfo {
         balance: U256::from(1),
         ..Default::default()
@@ -564,11 +564,11 @@ fn stored_set(owner: Address, set: [u8; 6]) -> Counting {
     account.storage.insert(KeyCodec::head(set), slot(10));
     account.storage.insert(KeyCodec::tail(set), slot(30));
     account.storage.insert(
-        KeyCodec::element(Property::Persistent(Persistent::Node), set, U256::from(10)),
+        KeyCodec::element(Layout::Persistent(Persistent::Node), set, U256::from(10)),
         slot(20),
     );
     account.storage.insert(
-        KeyCodec::element(Property::Persistent(Persistent::Node), set, U256::from(20)),
+        KeyCodec::element(Layout::Persistent(Persistent::Node), set, U256::from(20)),
         slot(30),
     );
     Counting {
@@ -579,9 +579,9 @@ fn stored_set(owner: Address, set: [u8; 6]) -> Counting {
 
 #[test]
 fn the_cache_converts_a_set_on_its_first_load() {
-    use crate::execution::slot::set::{KeyCodec, Property, property::Cached};
+    use crate::execution::slot::set::{KeyCodec, Layout, layout::Cached};
     let owner = Address::with_last_byte(1);
-    let set = [1u8; 6];
+    let set = [0u8, 1, 1, 1, 1, 1, 1];
     let db = Arc::new(stored_set(owner, set));
     let state = cache(&db);
 
@@ -590,7 +590,7 @@ fn the_cache_converts_a_set_on_its_first_load() {
         state.storage_ref(owner, KeyCodec::indexed(set)).unwrap(),
         U256::from(1)
     );
-    let index = KeyCodec::delta(Property::Cached(Cached::Index), set);
+    let index = KeyCodec::delta(Layout::Cached(Cached::Index), set);
     assert_eq!(
         state.storage_ref(owner, index.key(0).unwrap()).unwrap(),
         U256::from(3 * 32)
@@ -603,7 +603,7 @@ fn the_cache_converts_a_set_on_its_first_load() {
             U256::from(element)
         );
         let position =
-            KeyCodec::element(Property::Cached(Cached::Position), set, U256::from(element));
+            KeyCodec::element(Layout::Cached(Cached::Position), set, U256::from(element));
         assert_eq!(
             state.storage_ref(owner, position).unwrap(),
             U256::from(at + 1)
@@ -623,7 +623,7 @@ fn the_cache_converts_a_set_on_its_first_load() {
 fn a_sequence_over_the_block_state_finds_the_set_converted_by_the_cache() {
     use crate::execution::slot::set::KeyCodec;
     let owner = Address::with_last_byte(1);
-    let set = [1u8; 6];
+    let set = [0u8, 1, 1, 1, 1, 1, 1];
     let db = Arc::new(stored_set(owner, set));
     let cache = cache(&db);
     cache.basic_ref(owner).unwrap();
@@ -651,7 +651,7 @@ fn a_sequence_over_the_block_state_finds_the_set_converted_by_the_cache() {
 fn a_plain_state_does_not_convert_sets() {
     use crate::execution::slot::set::KeyCodec;
     let owner = Address::with_last_byte(1);
-    let set = [1u8; 6];
+    let set = [0u8, 1, 1, 1, 1, 1, 1];
     let db = stored_set(owner, set);
     let state = StateDb::with_fallback(
         super::super::StateOverlay::new(
@@ -671,7 +671,7 @@ fn a_plain_state_does_not_convert_sets() {
 fn a_block_state_does_not_convert_sets() {
     use crate::execution::slot::set::KeyCodec;
     let owner = Address::with_last_byte(1);
-    let set = [1u8; 6];
+    let set = [0u8, 1, 1, 1, 1, 1, 1];
     let db = stored_set(owner, set);
     let state = shared(&db);
     state.basic_ref(owner).unwrap();
@@ -685,7 +685,7 @@ fn a_block_state_does_not_convert_sets() {
 fn parallel_readers_of_an_unconverted_set_expand_it_once() {
     use crate::execution::slot::set::KeyCodec;
     let owner = Address::with_last_byte(1);
-    let set = [1u8; 6];
+    let set = [0u8, 1, 1, 1, 1, 1, 1];
 
     // The store reads one expansion takes.
     let once = Arc::new(stored_set(owner, set));

@@ -306,7 +306,6 @@ fn parallel_storage_reads_do_not_conflict() {
                 &pool,
                 &mut ConflictDetector::new(vec![Box::new(set::Expansion::new())]),
                 block_state(fallback.clone()),
-                &mut [],
                 &runner(&factory),
             )
             .map(|(raws, state)| (raws, state.into_inner()))
@@ -349,7 +348,7 @@ fn single_sequence_gets_accepted_verdicts_from_checker() {
         ctx: OpBlockExecutionCtx::default(),
     };
     let generation = Generation {
-        triggers: Default::default(),
+        deferred: Default::default(),
         sequences: vec![JobSequence {
             jobs: vec![job(1, Address::repeat_byte(0x99))],
             nonce_offsets: Vec::new(),
@@ -369,7 +368,6 @@ fn single_sequence_gets_accepted_verdicts_from_checker() {
             &pool,
             &mut checker,
             block_state(StateDb::default()),
-            &mut [],
             &runner(&factory),
         )
         .map(|(raws, state)| (raws, state.into_inner()))
@@ -472,7 +470,7 @@ fn detects_conflicts_in_serial_and_parallel_generations_without_reusing_records(
         let mut checker = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
         let order = if workers == 1 { [2, 1] } else { [1, 2] };
         let generation = Generation {
-            triggers: Default::default(),
+            deferred: Default::default(),
             sequences: order
                 .into_iter()
                 .map(|id| JobSequence {
@@ -488,7 +486,6 @@ fn detects_conflicts_in_serial_and_parallel_generations_without_reusing_records(
                 &pool,
                 &mut checker,
                 block_state(persistent.clone()),
-                &mut [],
                 &runner(&factory),
             )
             .map(|(raws, state)| (raws, state.into_inner()))
@@ -554,7 +551,7 @@ fn detects_conflicts_in_serial_and_parallel_generations_without_reusing_records(
         );
 
         let generation = Generation {
-            triggers: Default::default(),
+            deferred: Default::default(),
             sequences: vec![JobSequence {
                 jobs: vec![job(3, contract)],
                 nonce_offsets: Vec::new(),
@@ -572,7 +569,6 @@ fn detects_conflicts_in_serial_and_parallel_generations_without_reusing_records(
                 &pool,
                 &mut checker,
                 block_state(fallback.clone()),
-                &mut [],
                 &runner(&factory),
             )
             .map(|(raws, state)| (raws, state.into_inner()))
@@ -660,7 +656,7 @@ fn commits_all_conflict_free_parallel_jobs() {
     let fallback = Arc::new(StateDb::new(state));
     let mut checker = ConflictDetector::new(vec![Box::new(set::Expansion::new())]);
     let generation = Generation {
-        triggers: Default::default(),
+        deferred: Default::default(),
         sequences: contracts
             .into_iter()
             .enumerate()
@@ -683,7 +679,6 @@ fn commits_all_conflict_free_parallel_jobs() {
             &pool,
             &mut checker,
             block_state(fallback.clone()),
-            &mut [],
             &runner(&factory),
         )
         .map(|(raws, state)| (raws, state.into_inner()))
@@ -953,7 +948,7 @@ fn sequence_keeps_api_transitions_for_rejected_suffixes() {
                 .collect(),
         );
         let (mut outcomes, committed) = Generation {
-            triggers: Default::default(),
+            deferred: Default::default(),
             sequences: vec![JobSequence {
                 jobs,
                 nonce_offsets: vec![crate::orchestrator::scheduler::sender::SenderNonceOffset {
@@ -968,7 +963,6 @@ fn sequence_keeps_api_transitions_for_rejected_suffixes() {
             &pool,
             &mut checker,
             block_state(fallback.clone()),
-            &mut [],
             &runner(&factory),
         )
         .map(|(raws, state)| (raws, state.into_inner()))
@@ -1035,7 +1029,7 @@ fn execution_errors_are_reported_without_committing_state() {
         ),
     );
     let generation = Generation {
-        triggers: Default::default(),
+        deferred: Default::default(),
         sequences: vec![JobSequence {
             jobs: vec![job],
             nonce_offsets: Vec::new(),
@@ -1054,7 +1048,6 @@ fn execution_errors_are_reported_without_committing_state() {
         &pool,
         &mut checker,
         block_state(StateDb::default()),
-        &mut [],
         &runner(&factory),
     );
     assert!(matches!(result, Err(error) if error.to_string().contains(
@@ -1232,7 +1225,7 @@ fn sequences_over_an_earlier_generations_delta_count_only_their_own() {
         )
     };
     let generation = Generation {
-        triggers: Default::default(),
+        deferred: Default::default(),
         sequences: [1, 2]
             .into_iter()
             .map(|id| JobSequence {
@@ -1253,7 +1246,6 @@ fn sequences_over_an_earlier_generations_delta_count_only_their_own() {
             &pool,
             &mut ConflictDetector::new(vec![Box::new(set::Expansion::new())]),
             block_state(persistent),
-            &mut [],
             &runner(&factory),
         )
         .map(|(raws, state)| (raws, state.into_inner()))

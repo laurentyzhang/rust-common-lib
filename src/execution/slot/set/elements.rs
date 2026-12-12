@@ -6,59 +6,59 @@ use std::fmt::Debug;
 
 use alloy_primitives::{Address, U256};
 
-use super::property::{Cached, Pending, Persistent};
-use super::{KeyCodec, Property};
+use super::layout::{Cached, Pending, Persistent};
+use super::{KeyCodec, Layout};
 use crate::common::codec;
 use crate::crdt::collections::IndexedSource;
 use crate::store::{self, SlotStore};
 
-/// The properties of a map's keys: its two maps and its three words.
+/// The layouts of a map's keys: its two maps and its three words.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Layout {
-    pub index: Property,         // Index to element.
-    pub position: Property,      // Element to index + 1.
-    pub span: Property,          // Next index; holes included.
-    pub holes: Property,         // Removed count.
-    pub first_removed: Property, // Lowest removed index + 1; 0 for none.
+pub struct Fields {
+    pub index: Layout,         // Index to element.
+    pub position: Layout,      // Element to index + 1.
+    pub span: Layout,          // Next index; holes included.
+    pub holes: Layout,         // Removed count.
+    pub first_removed: Layout, // Lowest removed index + 1; 0 for none.
 }
 
 /// A Set's maps: its committed elements, its pending additions and its pending removals.
-impl Layout {
+impl Fields {
     pub const ENTRIES: Self = Self {
-        index: Property::Cached(Cached::Index),
-        position: Property::Cached(Cached::Position),
-        span: Property::Persistent(Persistent::Span),
-        holes: Property::Cached(Cached::Holes),
-        first_removed: Property::Cached(Cached::FirstRemoved),
+        index: Layout::Cached(Cached::Index),
+        position: Layout::Cached(Cached::Position),
+        span: Layout::Persistent(Persistent::Span),
+        holes: Layout::Cached(Cached::Holes),
+        first_removed: Layout::Cached(Cached::FirstRemoved),
     };
     pub const ADDED: Self = Self {
-        index: Property::Pending(Pending::DeltaAdded),
-        position: Property::Pending(Pending::Added),
-        span: Property::Pending(Pending::AddedSpan),
-        holes: Property::Pending(Pending::AddedHoles),
-        first_removed: Property::Pending(Pending::AddedFirstRemoved),
+        index: Layout::Pending(Pending::DeltaAdded),
+        position: Layout::Pending(Pending::Added),
+        span: Layout::Pending(Pending::AddedSpan),
+        holes: Layout::Pending(Pending::AddedHoles),
+        first_removed: Layout::Pending(Pending::AddedFirstRemoved),
     };
     pub const REMOVED: Self = Self {
-        index: Property::Pending(Pending::PendingRemovals),
-        position: Property::Pending(Pending::Removed),
-        span: Property::Pending(Pending::RemovedSpan),
-        holes: Property::Pending(Pending::RemovedHoles),
-        first_removed: Property::Pending(Pending::RemovedFirstRemoved),
+        index: Layout::Pending(Pending::PendingRemovals),
+        position: Layout::Pending(Pending::Removed),
+        span: Layout::Pending(Pending::RemovedSpan),
+        holes: Layout::Pending(Pending::RemovedHoles),
+        first_removed: Layout::Pending(Pending::RemovedFirstRemoved),
     };
 
     /// The key of map `id`'s element at `index`.
-    pub fn index_key(&self, id: [u8; 6], index: u64) -> Result<U256, codec::Error> {
+    pub fn index_key(&self, id: [u8; 7], index: u64) -> Result<U256, codec::Error> {
         KeyCodec::delta(self.index, id).key(index + 1)
     }
 
     /// The key of `element`'s index + 1 in map `id`.
-    pub fn position_key(&self, id: [u8; 6], element: U256) -> U256 {
+    pub fn position_key(&self, id: [u8; 7], element: U256) -> U256 {
         KeyCodec::element(self.position, id, element)
     }
 
-    /// The key of map `id`'s word `property`.
-    pub fn word_key(&self, id: [u8; 6], property: Property) -> U256 {
-        KeyCodec::encode(id, property, [0; 16])
+    /// The key of map `id`'s word `layout`.
+    pub fn word_key(&self, id: [u8; 7], layout: Layout) -> U256 {
+        KeyCodec::encode(id, layout, [0; 16])
     }
 }
 
@@ -69,8 +69,8 @@ impl Layout {
 pub struct IndexedElements<S> {
     storage: RefCell<S>,
     owner: Address,
-    id: [u8; 6],
-    layout: Layout,
+    id: [u8; 7],
+    fields: Fields,
 }
 
 /// Inserts, removals and compaction over the store.
@@ -78,13 +78,13 @@ impl<S: SlotStore> IndexedElements<S>
 where
     S::Error: Debug,
 {
-    /// Returns map `id` in `owner`'s storage, keyed by `layout`.
-    pub fn new(storage: S, owner: Address, id: [u8; 6], layout: Layout) -> Self {
+    /// Returns map `id` in `owner`'s storage, keyed by `fields`.
+    pub fn new(storage: S, owner: Address, id: [u8; 7], fields: Fields) -> Self {
         Self {
             storage: RefCell::new(storage),
             owner,
             id,
-            layout,
+            fields,
         }
     }
 
@@ -113,7 +113,7 @@ where
 
     /// Returns the index span, holes included.
     pub fn span(&self) -> Result<u64, store::Error> {
-        Ok(Self::index(self.read(self.word_key(self.layout.span))?)?)
+        Ok(Self::index(self.read(self.word_key(self.fields.span))?)?)
     }
 
     /// Returns the element written at `index`, live or a hole.
@@ -146,7 +146,7 @@ where
         let index = self.span()?;
         self.write(self.index_key(index)?, element)?;
         self.write(self.position_key(element), U256::from(index + 1))?;
-        self.write(self.word_key(self.layout.span), U256::from(index + 1))?;
+        self.write(self.word_key(self.fields.span), U256::from(index + 1))?;
         Ok(Some(index))
     }
 
@@ -156,10 +156,10 @@ where
             return Ok(None);
         };
         self.write(self.position_key(element), U256::ZERO)?;
-        let holes = self.word_key(self.layout.holes);
+        let holes = self.word_key(self.fields.holes);
         let count = self.read(holes)?;
         self.write(holes, count + U256::from(1))?;
-        let first = self.word_key(self.layout.first_removed);
+        let first = self.word_key(self.fields.first_removed);
         let lowest = Self::index(self.read(first)?)?;
         if lowest == 0 || index + 1 < lowest {
             self.write(first, U256::from(index + 1))?;
@@ -169,7 +169,7 @@ where
 
     /// Closes the holes, renumbering the live elements after the first removed one.
     pub fn compact(&mut self) -> Result<(), store::Error> {
-        let first = self.word_key(self.layout.first_removed);
+        let first = self.word_key(self.fields.first_removed);
         let Some(start) = Self::index(self.read(first)?)?.checked_sub(1) else {
             return Ok(());
         };
@@ -188,8 +188,8 @@ where
         for at in next..end {
             self.write(self.index_key(at)?, U256::ZERO)?;
         }
-        self.write(self.word_key(self.layout.span), U256::from(next))?;
-        self.write(self.word_key(self.layout.holes), U256::ZERO)?;
+        self.write(self.word_key(self.fields.span), U256::from(next))?;
+        self.write(self.word_key(self.fields.holes), U256::ZERO)?;
         self.write(first, U256::ZERO)
     }
 
@@ -210,9 +210,9 @@ where
     /// the length.
     pub fn reset(&mut self) -> Result<(), store::Error> {
         for word in [
-            self.layout.span,
-            self.layout.holes,
-            self.layout.first_removed,
+            self.fields.span,
+            self.fields.holes,
+            self.fields.first_removed,
         ] {
             self.write(self.word_key(word), U256::ZERO)?;
         }
@@ -237,17 +237,17 @@ where
 
     /// The key of index `index`'s element.
     fn index_key(&self, index: u64) -> Result<U256, codec::Error> {
-        self.layout.index_key(self.id, index)
+        self.fields.index_key(self.id, index)
     }
 
     /// The key of `element`'s index + 1.
     fn position_key(&self, element: U256) -> U256 {
-        self.layout.position_key(self.id, element)
+        self.fields.position_key(self.id, element)
     }
 
     /// The key of a map-wide word.
-    fn word_key(&self, property: Property) -> U256 {
-        self.layout.word_key(self.id, property)
+    fn word_key(&self, layout: Layout) -> U256 {
+        self.fields.word_key(self.id, layout)
     }
 
     /// A stored count or index as a `u64`.
@@ -275,7 +275,7 @@ where
 
     /// Returns the live element count.
     fn len(&mut self) -> Result<u64, store::Error> {
-        let holes = Self::index(self.read(self.word_key(self.layout.holes))?)?;
+        let holes = Self::index(self.read(self.word_key(self.fields.holes))?)?;
         Ok(self.span()? - holes)
     }
 

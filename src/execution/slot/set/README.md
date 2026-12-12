@@ -42,20 +42,27 @@ Contract calls work on the indexed format; only MDBX keeps the list.
 
 ## Slot key
 
-Every slot of a set uses the same 32-byte key; the property byte says what the slot holds.
+Every slot of a set uses the same 32-byte key; the layout byte says what the slot holds.
 
 ```text
-┌───────────┬───────────┬─────────────┬────────────────────┬─────────────┐
-│ prefix(7) │ set ID(6) │ property(1) │ hash or index(16)  │ reserved(2) │
-└───────────┴───────────┴─────────────┴────────────────────┴─────────────┘
-prefix   = the Arcology namespace prefix, standard for all crdts.
-set ID   = keccak(set key)[..6], unique set indentifier.
-property = what the slot holds: the high nibble is the group, by how long its slots live
-           (1 persistent, 2 pending, 3 cached)
+┌───────────┬───────────┬───────────┬─────────────┬────────────────────┐
+│ prefix(6) │ set ID(7) │ layout(1) │ reserved(2) │ hash or index(16)  │
+└───────────┴───────────┴───────────┴─────────────┴────────────────────┘
+prefix   = the Arcology namespace prefix, standard for all crdts, without its flag byte.
+set ID   = the prefix's flag byte (`Conflicts`: 0 possible, 1 free), then 6 bytes; a contract
+           set's are keccak(set key)[..6]. Sets that differ in it never share a key, and the
+           conflict detector skips every slot of a `Conflicts::Free` set.
+layout   = what the slot holds: the high nibble is the group, by how long its slots live
+           (1 persistent, 2 pending, 3 cached); any other byte isn't a Set slot, such as a Kv's
+           values (0x40)
+reserved = always 0; a key with a non-zero reserved byte isn't a Set key
 hash     = keccak(element)[..16]   per-element slots
 index    = slot number + 1         a map's index; the committed index's word 0 holds its byte length
-reserved = always 0; a key with a non-zero reserved byte isn't a Set key
 ```
+
+A `Kv` keeps its keys as a Set's elements and each value beside its element, in slots the Set
+never reads: `[prefix + set ID:13][0x40][reserved:2][keccak(element)[..8]][chunk:8]`, chunk 0
+holding the value's byte length + 1. They are plain slots, merged and stored like any other.
 
 ## Compact format: a linked list
 
@@ -64,7 +71,7 @@ reserved = always 0; a key with a non-zero reserved byte isn't a Set key
 16-byte hash, which can't be turned back into the element, so the value holds the full next
 element; the next key is computed from it.
 
-| #    | Property    | Key field | Value                                       |
+| #    | Layout      | Key field | Value                                       |
 |------|-------------|-----------|---------------------------------------------|
 | 0x10 | `Committed` | zeros     | none; conflict records' key for them all    |
 | 0x11 | `Span`      | zeros     | number of elements                          |
@@ -108,7 +115,7 @@ Appending `y` takes two writes: `Node[Tail] = y`, then `Tail = y`; on an empty s
 The elements sit in an array, one per slot, with a reverse lookup from element to position.
 Every commit rebuilds it without holes; the cache holds nothing else.
 
-| #    | Property   | Key field | Value                                     |
+| #    | Layout     | Key field | Value                                     |
 |------|------------|-----------|-------------------------------------------|
 | 0x11 | `Span`     | zeros     | number of live elements                   |
 | 0x30 | `Index`    | index     | elements in order                         |
@@ -174,7 +181,7 @@ the index: `ADDED` holds the additions, `REMOVED` the elements pending removal, 
 A removed element keeps its slot; reinserting it only takes it out of `REMOVED`, which leaves a
 hole there. `ADDED` never loses an entry during a block.
 
-| #    | Property              | Key field | Value                                  |
+| #    | Layout                | Key field | Value                                  |
 |------|-----------------------|-----------|----------------------------------------|
 | 0x20 | `Added`               | hash      | position + 1 in `DeltaAdded`           |
 | 0x21 | `Removed`             | hash      | position + 1 in `PendingRemovals`      |

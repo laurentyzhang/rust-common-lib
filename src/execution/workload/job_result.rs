@@ -7,7 +7,7 @@ use alloy_evm::revm::state::{Account, EvmState};
 use op_alloy::consensus::OpReceiptEnvelope;
 use op_revm::OpHaltReason as EvmHaltReason;
 
-use super::ID;
+use super::{ID, join};
 use crate::execution::{RecorderOutput, key::Key, output::ExecutionOutput, scalar};
 
 use crate::{
@@ -20,7 +20,7 @@ use crate::{
     namespace,
     orchestrator::resolver::{CommitDecision, CommitVerdict},
 };
-use alloy_primitives::{Address, Bytes, U256};
+use alloy_primitives::{Address, Bytes, U256, map::Entry};
 
 pub trait ReceiptStatus {
     fn mark_failed(&mut self);
@@ -59,8 +59,8 @@ pub struct JobResult<R, H = HaltReason> {
     pub sender: Address,
     pub fee: U256,
     pub fee_recipients: Vec<(Address, U256)>,
-    /// The gas price the transaction paid, for settling its join phase.
-    pub gas_price: u128,
+    /// A joiner's pool and settlement, debits then credits, which it keeps if rejected.
+    pub join: (Vec<join::Change>, Vec<join::Change>),
     pub verdict: CommitVerdict<Key>, // Commit decision and conflict diagnostics
 }
 
@@ -143,7 +143,7 @@ impl<R, H> JobResult<R, H> {
             sender: Address::ZERO,
             fee: U256::ZERO,
             fee_recipients: Vec::new(),
-            gas_price: 0,
+            join: (Vec::new(), Vec::new()),
             verdict: CommitVerdict {
                 id,
                 decision: CommitDecision::Pending,
@@ -395,43 +395,56 @@ impl<R, H> JobResult<R, H> {
     }
 
     // When a transaction is rejected, we only want to keep the fee and
-    // nonce changes in the state. This fn constructs a new EvmState
-    // containing only the fee and nonce updates.
+    // nonce changes in the state, plus a joiner's pool and settlement.
+    // This fn constructs a new EvmState containing only these updates.
     fn retained_state(&self) -> Result<EvmState, std::io::Error> {
         let Ok(executed) = &self.raw_result_and_state else {
             return Ok(EvmState::default());
         };
 
         let mut state = EvmState::default();
-        // Keep only fee and nonce transitions from the original execution accounts.
+        // Keep the nonce transition from the original execution account.
         if let Some(sender) = executed.state.get(&self.sender) {
             let mut account = Account::from(sender.original_info()).with_touched_mark();
             account.info.nonce = sender.info.nonce;
-            account.info.balance = account.info.balance.checked_sub(self.fee).ok_or_else(|| {
-                std::io::Error::other("insufficient balance for rejected transaction fee")
-            })?;
             state.insert(self.sender, account);
         }
 
-        // Transaction may contain multiple transfer recipients for (OP only fees)
-        // Credit each recipient on its baseline account, or on the sender above.
-        for &(recipient, amount) in &self.fee_recipients {
+        // A joiner's pool and settlement credits, its debits and the fee, then the fee recipients
+        // (OP has several), each on its baseline account or on the sender above.
+        let (debits, credits) = &self.join;
+        let fee = [(self.sender, self.fee)];
+        let changes = credits
+            .iter()
+            .map(|change| (change, true))
+            .chain(debits.iter().chain(&fee).map(|change| (change, false)))
+            .chain(self.fee_recipients.iter().map(|change| (change, true)));
+        for (&(address, amount), credit) in changes {
             if amount.is_zero() {
                 continue;
             }
-            let original = executed
-                .state
-                .get(&recipient)
-                .expect("a fee account is present in the executed state")
-                .original_info();
-            let account = state
-                .entry(recipient)
-                .or_insert_with(|| Account::from(original).with_touched_mark());
-            account.info.balance = account
-                .info
-                .balance
-                .checked_add(amount)
-                .ok_or_else(|| std::io::Error::other("fee recipient balance overflow"))?;
+            let account = match state.entry(address) {
+                Entry::Occupied(account) => account.into_mut(),
+                Entry::Vacant(entry) => {
+                    let original = executed
+                        .state
+                        .get(&address)
+                        .expect("a balance change's account is present in the executed state")
+                        .original_info();
+                    entry.insert(Account::from(original).with_touched_mark())
+                }
+            };
+            let balance = &mut account.info.balance;
+            *balance = if credit {
+                balance.checked_add(amount)
+            } else {
+                balance.checked_sub(amount)
+            }
+            .ok_or_else(|| {
+                std::io::Error::other(format!(
+                    "the balance of {address} can't change by {amount} for a rejected transaction"
+                ))
+            })?;
         }
         Ok(state)
     }

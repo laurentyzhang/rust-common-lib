@@ -53,6 +53,22 @@ impl Decodable for u64 {
     }
 }
 
+impl Encodable for u128 {
+    /// Encodes as 16 big-endian bytes.
+    fn encode(&self) -> Vec<u8> {
+        self.to_be_bytes().to_vec()
+    }
+}
+
+impl Decodable for u128 {
+    /// Decodes exactly 16 big-endian bytes.
+    fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        Ok(u128::from_be_bytes(
+            bytes.try_into().map_err(|_| Error::Invalid)?,
+        ))
+    }
+}
+
 impl Encodable for U256 {
     /// Encodes as 32 big-endian bytes.
     fn encode(&self) -> Vec<u8> {

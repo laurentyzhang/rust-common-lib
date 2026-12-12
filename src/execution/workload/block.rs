@@ -77,8 +77,6 @@ impl<Tx> Block<Tx> {
         );
         let mut results = Vec::new();
         let mut remaining_gas = config.env.block_env.gas_limit;
-        // Where the previous generation's results start, for its joiners' triggers.
-        let mut previous = 0;
         let mut generations = self.generations.into_iter().peekable();
         while let Some(generation) = generations.next() {
             planner.checker().set_gas_limit(remaining_gas);
@@ -88,7 +86,6 @@ impl<Tx> Block<Tx> {
                 pool,
                 planner.checker(),
                 state,
-                &mut results[previous..],
                 runner,
             )?;
             state = next;
@@ -99,7 +96,6 @@ impl<Tx> Block<Tx> {
                 buffer(merged);
             }
             remaining_gas -= raws.iter().filter_map(|raw| raw.gas_used()).sum::<u64>();
-            previous = results.len();
             results.extend(raws);
         }
 

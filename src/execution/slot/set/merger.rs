@@ -11,8 +11,8 @@ use alloy_evm::revm::state::EvmStorage;
 use alloy_primitives::map::HashMap;
 use alloy_primitives::{Address, U256};
 
-use super::property::{Pending, Persistent};
-use super::{KeyCodec, Layout, Property, Set};
+use super::layout::{Pending, Persistent};
+use super::{Fields, KeyCodec, Layout, Set};
 use crate::crdt::Crdt;
 use crate::crdt::collections::SetDelta;
 use crate::execution::slot::DeltaMerger;
@@ -37,7 +37,7 @@ pub struct Changes {
 #[derive(Debug, Default)]
 pub struct Delta {
     /// Per Set, in the order first changed: its ID and its changes.
-    pub(super) sets: Vec<([u8; 6], Changes)>,
+    pub(super) sets: Vec<([u8; 7], Changes)>,
 }
 
 /// Reads each state's Set changes from its pending maps' original and present slots, and merges
@@ -62,31 +62,31 @@ impl DeltaMerger for Applier {
                 .map_or(U256::ZERO, |slot| slot.present_value)
         };
         let index = |word: U256| u64::try_from(word).map_err(|_| codec::Error::Invalid);
-        let mut changed = HashMap::<[u8; 6], Changes>::default();
+        let mut changed = HashMap::<[u8; 7], Changes>::default();
         for (&key, slot) in slots {
-            let Some((set, property, _)) = KeyCodec::decode(key) else {
+            let Some((set, layout, _)) = KeyCodec::decode(key) else {
                 continue;
             };
             let (before, after) = (slot.original_value, slot.present_value);
             let changes = changed.entry(set).or_default();
-            match property {
-                Property::Pending(Pending::AddedSpan | Pending::RemovedSpan) => {
-                    let (layout, new) = if property == Layout::ADDED.span {
-                        (Layout::ADDED, &mut changes.added)
+            match layout {
+                Layout::Pending(Pending::AddedSpan | Pending::RemovedSpan) => {
+                    let (fields, new) = if layout == Fields::ADDED.span {
+                        (Fields::ADDED, &mut changes.added)
                     } else {
-                        (Layout::REMOVED, &mut changes.removed)
+                        (Fields::REMOVED, &mut changes.removed)
                     };
                     for at in index(before)?..index(after)? {
-                        let element = present(layout.index_key(set, at)?);
-                        if present(layout.position_key(set, element)) == U256::from(at + 1) {
+                        let element = present(fields.index_key(set, at)?);
+                        if present(fields.position_key(set, element)) == U256::from(at + 1) {
                             new.push(element);
                         }
                     }
                 }
-                Property::Pending(Pending::Removed) if !before.is_zero() && after.is_zero() => {
+                Layout::Pending(Pending::Removed) if !before.is_zero() && after.is_zero() => {
                     changes.cancelled_removals.push(index(before)? - 1);
                 }
-                Property::Persistent(Persistent::Span) if !before.is_zero() && after.is_zero() => {
+                Layout::Persistent(Persistent::Span) if !before.is_zero() && after.is_zero() => {
                     changes.pruned = true;
                 }
                 _ => {}

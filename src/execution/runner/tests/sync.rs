@@ -575,17 +575,20 @@ fn parallel_calls_share_their_join_work() {
     let work = joined - fork;
     assert!(work > 0 && work <= 2 * PREPAID);
 
-    // Each caller paid its own part plus a third of the join work: the parallel callers through
-    // prepayments, the join caller through its own gas.
-    let paid = work - work / 3;
+    // The join caller's own gas and the pool burned together; what they left unused goes back to
+    // the three callers in proportion to their gas prices, a third each.
+    let share = U256::from((150_000 + 2 * PREPAID - joined) * 10) / U256::from(3);
     let balance = |address| mdbx.basic_ref(address).unwrap().unwrap_or_default().balance;
     let funds = U256::from(FUNDS);
     for sender in &senders[..2] {
-        assert_eq!(balance(*sender), funds - U256::from(fork * 10 + paid * 5));
+        assert_eq!(
+            balance(*sender),
+            funds - U256::from((fork + PREPAID) * 10) + share
+        );
     }
     assert_eq!(
         balance(senders[2]),
-        funds - U256::from((joined - paid) * 10)
+        funds + U256::from(2 * PREPAID * 10) - U256::from(joined * 10) - share * U256::from(2)
     );
     // Every debit was matched by credits: the senders and fee recipients hold what they started with.
     let held = [

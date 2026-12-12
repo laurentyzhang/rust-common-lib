@@ -1,13 +1,21 @@
-//! The join phase's gas: each trigger's sender prepays its share in its own transaction and gets it
-//! back there if the trigger reverts; the joiner, in the next generation, is credited its triggers'
-//! pool and settles with them in its own transaction, giving back what the join work didn't use.
-//! Every debit is matched by credits.
+//! The join phase's gas: every call's sender prepays its share in its own transaction; a trigger's
+//! comes back there if the trigger reverts; the joiner, in the next generation, is credited the
+//! pool, its own share included, and settles with its triggers in its own transaction: what its gas and the pool leave unused goes
+//! back to all of them in proportion to their gas prices. Every debit is matched by credits.
+//! A trigger that succeeds enters its callee's trigger list in its own state; the joiner takes the
+//! list as its generation starts, and the engine deletes what it took once the generation folds.
 
 use alloy_evm::revm::{
     Database, DatabaseCommit,
     state::{Account, EvmState},
 };
 use alloy_primitives::{Address, U256, map::Entry};
+use std::fmt::Debug;
+
+use crate::common::codec::{self, Decodable, Encodable};
+use crate::execution::{Kv, set};
+use crate::orchestrator::meta::CalleeId;
+use crate::store::SlotStore;
 
 /// A balance change: the account and the amount.
 pub(crate) type Change = (Address, U256);
@@ -18,14 +26,60 @@ pub struct Trigger {
     pub sender: Address,
     pub gas_price: u128,
     pub prepaid_gas: u64,
-    pub gas_used: u64,
 }
 
-/// Prepayment value and refunds of one trigger.
+/// Prepayment value and the trigger list of one trigger.
 impl Trigger {
     /// Returns the value this trigger's sender prepaid.
     pub fn prepaid(&self) -> U256 {
         U256::from(self.prepaid_gas) * U256::from(self.gas_price)
+    }
+
+    /// Returns `callee`'s trigger list on `store`: each trigger's sender and nonce to its gas
+    /// price, Kv [Conflicts::Free][selector][0, 0] in the callee's storage.
+    pub fn list<S: SlotStore + Copy>(store: S, callee: CalleeId) -> Kv<S, SenderNonce, u128>
+    where
+        S::Error: Debug,
+    {
+        let [a, b, c, d] = callee.selector;
+        Kv::new(
+            store,
+            callee.account,
+            [set::Conflicts::Free as u8, a, b, c, d, 0, 0],
+        )
+    }
+}
+
+/// A trigger's key in its callee's trigger list: its sender and nonce, a Multiprocessor job's
+/// index in its run as the nonce.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SenderNonce {
+    pub sender: Address,
+    pub nonce: u64,
+}
+
+/// One word, [0:4][sender:20][nonce:8]: the zeros lead, so the word reads as the number.
+impl Encodable for SenderNonce {
+    /// Encodes as 32 bytes.
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = vec![0; 4];
+        bytes.extend_from_slice(self.sender.as_slice());
+        bytes.extend_from_slice(&self.nonce.to_be_bytes());
+        bytes
+    }
+}
+
+/// Reads the word `encode` wrote.
+impl Decodable for SenderNonce {
+    /// Decodes exactly 32 bytes whose first 4 are zero.
+    fn decode(bytes: &[u8]) -> Result<Self, codec::Error> {
+        if bytes.len() != 32 || bytes[..4] != [0; 4] {
+            return Err(codec::Error::Invalid);
+        }
+        Ok(Self {
+            sender: Address::from_slice(&bytes[4..24]),
+            nonce: u64::decode(&bytes[24..])?,
+        })
     }
 }
 
@@ -55,12 +109,11 @@ pub(crate) fn pool(triggers: &[Trigger], gas_price: u128) -> u64 {
     cap(prepaid(triggers), gas_price)
 }
 
-/// Settles a join call credited `pool` gas that used `gas_used` in all. The join work is the gas
-/// used above the triggers' median, at least what exceeds the call's own `gas_limit`, at most the
-/// pool, shared by the triggers and the join call: the join call's share stays in its own gas, the
-/// prepayments cover the triggers' shares. Returns what the join sender gives back of the pool,
-/// and the credits: the prepayments' leftover to the triggers in proportion to their prepayments,
-/// the rounding remainder to the join sender.
+/// Settles a join call that ran on its own `gas_limit` plus `pool` gas, burned together, and used
+/// `gas_used` in all. The leftover, the unused gas at the join call's price plus any prepayment the
+/// pool didn't carry, goes back to the triggers and the join call in proportion to their gas
+/// prices. Returns the unused gas's value, which the join sender gives back, and the credits: the
+/// triggers' shares, then the join sender's share with the rounding remainder.
 pub(crate) fn settle(
     triggers: &[Trigger],
     sender: Address,
@@ -72,27 +125,13 @@ pub(crate) fn settle(
     if triggers.is_empty() {
         return (U256::ZERO, Vec::new());
     }
-    let mut used = triggers
-        .iter()
-        .map(|trigger| trigger.gas_used)
-        .collect::<Vec<_>>();
-    used.sort_unstable();
-    let median = used[used.len() / 2];
-    let work = gas_used
-        .saturating_sub(median)
-        .max(gas_used.saturating_sub(gas_limit))
-        .min(pool);
-    let paid = work - work / (triggers.len() as u64 + 1);
     let price = U256::from(gas_price);
-    let back = U256::from(pool - paid) * price;
-
-    let prepaid = triggers
+    let back = U256::from((gas_limit + pool).saturating_sub(gas_used)) * price;
+    let (_, prepaid) = prepaid(triggers);
+    let prices = triggers
         .iter()
-        .fold(U256::ZERO, |sum, trigger| sum + trigger.prepaid());
-    let prices = triggers.iter().fold(U256::ZERO, |sum, trigger| {
-        sum + U256::from(trigger.gas_price)
-    });
-    let leftover = prepaid - U256::from(paid) * price;
+        .fold(price, |sum, trigger| sum + U256::from(trigger.gas_price));
+    let leftover = back + prepaid - U256::from(pool) * price;
     let mut remainder = leftover;
     let mut credits = Vec::with_capacity(triggers.len() + 1);
     if !prices.is_zero() {

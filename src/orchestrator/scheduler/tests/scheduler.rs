@@ -144,7 +144,7 @@ fn a_repeated_joinable_callees_last_call_joins_after_the_sequences() {
     assert_eq!(plan.len(), 2);
     assert_eq!(ids(&plan[0]), vec![1]);
     assert!(!plan[0].sequences[0].jobs[0].meta.in_join_phase);
-    assert_eq!(plan[1].triggers, BTreeMap::from([(2, vec![1])]));
+    assert_eq!(plan[1].deferred, BTreeSet::from([2]));
     let join = &plan[1].sequences[0].jobs[0];
     assert_eq!(join.id.global, 2);
     assert!(join.meta.in_join_phase);
@@ -465,7 +465,7 @@ fn calls_followed_by_their_senders_jobs_join_themselves() {
     assert!(location(&plan, 10).0 <= location(&plan, 30).0);
     // Neither call to callee 1 can run after the generation without overtaking job 30 of the same
     // sender, so there is no join call: each joins itself in place.
-    assert!(plan.iter().all(|generation| generation.triggers.is_empty()));
+    assert!(plan.iter().all(|generation| generation.deferred.is_empty()));
     let mut marked_join_phase = plan
         .iter()
         .flat_map(|generation| &generation.sequences)
@@ -1040,7 +1040,7 @@ fn a_joinable_callees_last_call_joins_its_other_calls_in_the_same_generation() {
     // only call, joins itself in place.
     assert_eq!(plan.len(), 2);
     assert_eq!(ids(&plan[1]), vec![3]);
-    assert_eq!(plan[1].triggers, BTreeMap::from([(3, vec![1, 2])]));
+    assert_eq!(plan[1].deferred, BTreeSet::from([3]));
     let joined = plan[0]
         .sequences
         .iter()
@@ -1085,7 +1085,7 @@ fn sequential_calls_and_their_senders_later_jobs_run_last_in_block_order() {
             .collect::<Vec<_>>(),
         vec![2, 3, 5]
     );
-    assert!(last.triggers.is_empty());
+    assert!(last.deferred.is_empty());
 }
 
 #[test]
@@ -1117,7 +1117,7 @@ fn sequential_calls_run_after_joiners() {
     // generation after it, joining itself.
     assert_eq!(plan.len(), 3);
     assert_eq!(ids(&plan[1]), vec![3]);
-    assert_eq!(plan[1].triggers, BTreeMap::from([(3, vec![2])]));
+    assert_eq!(plan[1].deferred, BTreeSet::from([3]));
     let sequential = &plan[2].sequences[0].jobs[0];
     assert_eq!(sequential.id.global, 1);
     assert!(sequential.meta.in_join_phase);

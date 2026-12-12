@@ -10,7 +10,7 @@ use alloy_evm::{
     block::BlockExecutionError,
     revm::{Database, state::EvmState},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::orchestrator::resolver::CommitVerdict;
 use crate::orchestrator::scheduler::Scheduler;
@@ -54,20 +54,16 @@ impl<DB: Database> Plan for PassThrough<DB> {
             let (&last, triggers) = calls.split_last().expect("a function is called");
             jobs[last].meta.in_join_phase = true;
             if !triggers.is_empty() {
-                let triggers = triggers
-                    .iter()
-                    .map(|&index| jobs[index].id.global)
-                    .collect();
-                joiners.push((last, triggers));
+                joiners.push(last);
             }
         }
         // Remove from the back so earlier indexes stay valid, then restore the job order.
-        joiners.sort_unstable_by_key(|(index, _)| std::cmp::Reverse(*index));
+        joiners.sort_unstable_by_key(|&index| std::cmp::Reverse(index));
         let mut joined = Vec::with_capacity(joiners.len());
-        let mut triggers = BTreeMap::new();
-        for (index, indexes) in joiners {
+        let mut deferred = BTreeSet::new();
+        for index in joiners {
             let joiner = jobs.remove(index);
-            triggers.insert(joiner.id.global, indexes);
+            deferred.insert(joiner.id.global);
             joined.push(JobSequence::new(vec![joiner]));
         }
         joined.reverse();
@@ -75,7 +71,7 @@ impl<DB: Database> Plan for PassThrough<DB> {
         let mut generations = scheduler::PassThrough.schedule(jobs);
         if !joined.is_empty() {
             let mut generation = Generation::new(joined);
-            generation.triggers = triggers;
+            generation.deferred = deferred;
             generation.assign_ids(1);
             generations.push(generation);
         }

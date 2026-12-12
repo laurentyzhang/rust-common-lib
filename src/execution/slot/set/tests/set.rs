@@ -1,6 +1,6 @@
-use super::property::{self, Cached, Persistent};
+use super::layout::{self, Cached, Persistent};
 use super::{
-    Applier, Converter, Delta, Expansion, IndexedElements, KeyCodec, Layout, Property, Set,
+    Applier, Conflicts, Converter, Delta, Expansion, Fields, IndexedElements, KeyCodec, Layout, Set,
 };
 use crate::collections::stable_index_map::StableIndexMap;
 use crate::crdt::collections::{IndexedSource, SetDelta};
@@ -32,7 +32,7 @@ use std::fmt::Debug;
 use std::marker::PhantomData;
 
 const OWNER: Address = Address::repeat_byte(0x11);
-const SET_ID: [u8; 6] = [1; 6];
+const SET_ID: [u8; 7] = [0, 1, 1, 1, 1, 1, 1];
 
 /// Calls the Set handler as OWNER through the router.
 fn invoke(journal: &mut Journal<EmptyDB>, call: &impl SolCall, scheme: CallScheme) -> CallOutput {
@@ -108,7 +108,7 @@ fn commit(journal: &mut Journal<EmptyDB>, set: B256, elements: &[u64]) {
             write(
                 internals,
                 KeyCodec::element(
-                    Property::Persistent(Persistent::Node),
+                    Layout::Persistent(Persistent::Node),
                     id,
                     U256::from(pair[0]),
                 ),
@@ -190,38 +190,52 @@ fn key_layout_groups_slots_by_set() {
     let set = KeyCodec::derive_key(U256::from(1));
     let element = U256::from(7);
     let key =
-        KeyCodec::element(Property::Persistent(Persistent::Node), set, element).to_be_bytes::<32>();
+        KeyCodec::element(Layout::Persistent(Persistent::Node), set, element).to_be_bytes::<32>();
 
-    // [prefix:7][set ID:6][property:1][element hash:16][reserved:2].
+    // [prefix:6][set ID:7, the conflicts byte first][layout:1][reserved:2][element hash:16].
     assert_eq!(&key[..4], b"ARCO");
-    assert_eq!(&key[7..13], &set);
+    assert_eq!(set[0], Conflicts::Possible as u8);
+    assert_eq!(&key[..13], &KeyCodec::prefix(set));
+    assert_eq!(&key[6..13], &set);
     assert_eq!(key[13], Persistent::Node as u8);
-    assert_eq!(&key[14..30], &keccak256(element.to_be_bytes::<32>())[..16]);
-    assert_eq!((key[30], key[31]), (0, 0));
+    assert_eq!((key[14], key[15]), (0, 0));
+    assert_eq!(&key[16..], &keccak256(element.to_be_bytes::<32>())[..16]);
     assert_eq!(
         KeyCodec::decode(U256::from_be_bytes(key)),
         Some((
             set,
-            Property::Persistent(Persistent::Node),
-            key[14..30].try_into().unwrap()
+            Layout::Persistent(Persistent::Node),
+            key[16..].try_into().unwrap()
         ))
     );
 
     // Log keys carry the index in the 16-byte field.
-    let log = KeyCodec::delta(Property::Pending(property::Pending::DeltaAdded), set)
+    let log = KeyCodec::delta(Layout::Pending(layout::Pending::DeltaAdded), set)
         .key(3)
         .unwrap()
         .to_be_bytes::<32>();
-    assert_eq!(&log[7..13], &set);
-    assert_eq!(log[13], property::Pending::DeltaAdded as u8);
-    assert_eq!(&log[14..30], &3u128.to_be_bytes());
-    assert_eq!((log[30], log[31]), (0, 0));
+    assert_eq!(&log[6..13], &set);
+    assert_eq!(log[13], layout::Pending::DeltaAdded as u8);
+    assert_eq!((log[14], log[15]), (0, 0));
+    assert_eq!(&log[16..], &3u128.to_be_bytes());
 
-    // Undefined properties and non-zero reserved bytes are rejected.
+    // A conflict-free Set with the same 6 bytes is a different Set.
+    let mut free = set;
+    free[0] = Conflicts::Free as u8;
+    let free_key = KeyCodec::element(Layout::Persistent(Persistent::Node), free, element);
+    assert_ne!(U256::from_be_bytes(key), free_key);
+    assert_eq!(KeyCodec::decode(free_key).map(|(id, ..)| id), Some(free));
+
+    // Undefined conflicts bytes and layouts and non-zero reserved bytes are rejected.
     let mut bad = key;
-    bad[13] = 13;
+    bad[6] = 2;
     assert_eq!(KeyCodec::decode(U256::from_be_bytes(bad)), None);
-    for reserved in [30, 31] {
+    for layout in [13, 0x40] {
+        let mut bad = key;
+        bad[13] = layout;
+        assert_eq!(KeyCodec::decode(U256::from_be_bytes(bad)), None);
+    }
+    for reserved in [14, 15] {
         let mut bad = key;
         bad[reserved] = 1;
         assert_eq!(KeyCodec::decode(U256::from_be_bytes(bad)), None);
@@ -453,13 +467,13 @@ fn compact(merged: EvmState) -> EvmState {
     let mut persisted = merged;
     let storage = &mut persisted.get_mut(&OWNER).unwrap().storage;
     storage.retain(|&key, _| {
-        KeyCodec::decode(key).is_some_and(|(_, property, ..)| {
+        KeyCodec::decode(key).is_some_and(|(_, layout, ..)| {
             matches!(
-                property,
-                Property::Persistent(Persistent::Span)
-                    | Property::Persistent(Persistent::Head)
-                    | Property::Persistent(Persistent::Tail)
-                    | Property::Persistent(Persistent::Node)
+                layout,
+                Layout::Persistent(Persistent::Span)
+                    | Layout::Persistent(Persistent::Head)
+                    | Layout::Persistent(Persistent::Tail)
+                    | Layout::Persistent(Persistent::Node)
             )
         })
     });
@@ -506,7 +520,7 @@ fn sequences_merge_into_the_block_index_and_persist_as_the_committed_list() {
     let merged = committer.commit().unwrap().into_inner();
 
     // The generation only merges the pending changes: the committed index stays as it was.
-    let index = KeyCodec::delta(Property::Cached(Cached::Index), id);
+    let index = KeyCodec::delta(Layout::Cached(Cached::Index), id);
     for (at, element) in [(0, 96), (1, 1), (2, 2), (3, 3)] {
         assert_eq!(
             merged[&OWNER].storage[&index.key(at).unwrap()].present_value,
@@ -530,7 +544,7 @@ fn sequences_merge_into_the_block_index_and_persist_as_the_committed_list() {
     let mut db = StateDb::new(compact(committer.commit().unwrap().into_inner()));
     let node = |element: u64| {
         KeyCodec::element(
-            Property::Persistent(Persistent::Node),
+            Layout::Persistent(Persistent::Node),
             id,
             U256::from(element),
         )
@@ -544,13 +558,13 @@ fn sequences_merge_into_the_block_index_and_persist_as_the_committed_list() {
     assert_eq!(slot(&mut db, KeyCodec::indexed(id)), U256::ZERO);
     assert!(db.inner()[&OWNER].storage.iter().all(|(&key, value)| {
         value.present_value.is_zero()
-            || KeyCodec::decode(key).is_some_and(|(_, property, ..)| {
+            || KeyCodec::decode(key).is_some_and(|(_, layout, ..)| {
                 matches!(
-                    property,
-                    Property::Persistent(Persistent::Span)
-                        | Property::Persistent(Persistent::Head)
-                        | Property::Persistent(Persistent::Tail)
-                        | Property::Persistent(Persistent::Node)
+                    layout,
+                    Layout::Persistent(Persistent::Span)
+                        | Layout::Persistent(Persistent::Head)
+                        | Layout::Persistent(Persistent::Tail)
+                        | Layout::Persistent(Persistent::Node)
                 )
             })
     }));
@@ -572,7 +586,7 @@ fn persist_links_element_zero_as_an_empty_node() {
     // 7 -> 0 leaves Node[7] empty; 0 -> 8 is a plain link.
     let node = |element: u64| {
         KeyCodec::element(
-            Property::Persistent(Persistent::Node),
+            Layout::Persistent(Persistent::Node),
             id,
             U256::from(element),
         )
@@ -827,7 +841,7 @@ fn delta(added: &[u64], removed: &[u64]) -> SetDelta<U256> {
 
 #[test]
 fn crdt_set_reads_the_same_over_either_map() {
-    let mut two_way = IndexedElements::new(StateDb::default(), OWNER, SET_ID, Layout::ENTRIES);
+    let mut two_way = IndexedElements::new(StateDb::default(), OWNER, SET_ID, Fields::ENTRIES);
     let mut stable = StableIndexMap::new(0);
     for element in [1, 2, 3, 4].map(U256::from) {
         two_way.insert(element).unwrap();
@@ -1026,7 +1040,7 @@ fn end_block(base: &EvmState, block: &EvmState, listed: bool) -> EvmState {
     if listed {
         storage.retain(|&key, _| {
             KeyCodec::decode(key)
-                .is_some_and(|(_, property, _)| matches!(property, Property::Persistent(_)))
+                .is_some_and(|(_, layout, _)| matches!(layout, Layout::Persistent(_)))
         });
         storage.extend(Converter::compact(&mut store, OWNER, delta).unwrap());
     } else {

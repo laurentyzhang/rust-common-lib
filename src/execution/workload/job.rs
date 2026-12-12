@@ -13,9 +13,12 @@ use alloy_op_evm::block::OpTxEnv;
 use alloy_primitives::{Address, TxKind, U256};
 use op_alloy::consensus::DEPOSIT_TX_TYPE_ID;
 use op_revm::{L1BlockInfo, constants::*};
+use alloy_evm::revm::state::EvmState;
+use std::cell::RefCell;
 use std::ops::DerefMut;
 
-use crate::execution::{ArcologyEvm, ArcologyTx, Recorder, key::Key};
+use crate::execution::evm::state::StateOverlay;
+use crate::execution::{ArcologyEvm, ArcologyTx, Recorder, StateDb, key::Key};
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ID {
@@ -58,8 +61,8 @@ pub struct Job<Tx> {
     /// Full destination address used for contract metadata storage.
     pub contract: Option<Address>,
     pub meta: Meta,
-    /// A joiner's triggers accepted and succeeded in the previous generation, which it draws its
-    /// pool from and settles with; its generation sets them before it runs.
+    /// A joiner's triggers, which it draws its pool from and settles with; its generation reads
+    /// them from its callee's trigger list before it runs.
     pub triggers: Vec<join::Trigger>,
 }
 
@@ -89,10 +92,12 @@ impl<Tx> Job<Tx> {
         (self.contract.is_some() || self.meta.id != CalleeId::default()).then_some(self.meta.id)
     }
 
-    /// Executes one transaction, commits it to the database, and returns its raw outcome. A trigger
-    /// prepays its join gas out of its own gas and gets it back at its refund step if it reverts; a
-    /// joiner runs with its triggers' pool on top of its own gas and settles with them at its
-    /// refund step, whether it succeeds or reverts.
+    /// Executes one transaction, commits it to the database, and returns its raw outcome. Every
+    /// call prepays its join gas out of its own gas, failing if its gas limit can't cover it. A
+    /// trigger's prepayment waits in the pool for its joiner and comes back at its refund step if
+    /// it reverts; if it succeeds, it enters its callee's trigger list. A joiner takes the pool, its
+    /// own share included, and settles with its triggers at its refund step, whether it succeeds,
+    /// reverts or is rejected.
     pub fn run<E, DB>(self, executor: &mut E) -> JobResult<E::Receipt, <E::Evm as Evm>::HaltReason>
     where
         E: BlockExecutor,
@@ -121,28 +126,31 @@ impl<Tx> Job<Tx> {
         let gas_price = tx.effective_gas_price(block.basefee as u128);
         let encoded = tx.encoded_bytes().cloned().unwrap_or_default();
 
-        // Debit the trigger's prepayment, or credit the joiner its triggers' pool.
+        // Every call pays its prepayment into the pool; a joiner then takes the pool, its own share
+        // included, on top of the rest of its gas.
         let gas_limit = tx.gas_limit();
         let pool = join::pool(&self.triggers, gas_price);
         let prepaid = U256::from(self.meta.trigger_prepaid_gas) * U256::from(gas_price);
-        let prepay = if is_trigger {
-            let Some(limit) = gas_limit.checked_sub(self.meta.trigger_prepaid_gas) else {
-                return JobResult::new(
-                    self.id,
-                    Err(BlockExecutionError::msg(
-                        "gas not enough to prepay for the join phase",
-                    )),
-                    None,
-                    executor.evm_mut().drain_recorder(),
-                );
-            };
-            tx.set_gas_limit(limit);
-            (vec![(sender, prepaid)], Vec::new())
-        } else {
-            tx.set_gas_limit(gas_limit + pool);
-            let value = U256::from(pool) * U256::from(gas_price);
-            (Vec::new(), vec![(sender, value)])
+        let Some(limit) = gas_limit.checked_sub(self.meta.trigger_prepaid_gas) else {
+            return JobResult::new(
+                self.id,
+                Err(BlockExecutionError::msg(
+                    "gas not enough to prepay for the join phase",
+                )),
+                None,
+                executor.evm_mut().drain_recorder(),
+            );
         };
+        let (limit, credit) = if is_trigger {
+            (limit, U256::ZERO)
+        } else {
+            (
+                gas_limit + pool,
+                prepaid + U256::from(pool) * U256::from(gas_price),
+            )
+        };
+        tx.set_gas_limit(limit);
+        let prepay = (vec![(sender, prepaid)], vec![(sender, credit)]);
         let before = match join::adjust(executor.evm_mut().db_mut(), &prepay.0, &prepay.1) {
             Ok(before) => before,
             Err(error) => {
@@ -208,6 +216,41 @@ impl<Tx> Job<Tx> {
             }
         };
         join::record(&mut executed.state, before, after);
+        // A trigger that succeeded enters its callee's trigger list, in its own state.
+        if is_trigger && executed.result.is_success() {
+            let db = executor.evm_mut().db_mut();
+            let list = RefCell::new(StateDb::with_fallback(
+                StateOverlay::new(EvmState::default(), StateOverlay::copy_balance_nonce),
+                Some(&*db),
+            ));
+            let key = join::SenderNonce {
+                sender,
+                nonce: if self.is_l1_deposit {
+                    self.id.global
+                } else {
+                    self.nonce
+                },
+            };
+            if let Err(error) = join::Trigger::list(&list, self.meta.id).put(&key, &gas_price) {
+                return JobResult::new(
+                    self.id,
+                    Err(BlockExecutionError::other(error)),
+                    None,
+                    executor.evm_mut().drain_recorder(),
+                );
+            }
+            let entered = list.into_inner().into_inner();
+            db.commit(entered.clone());
+            for (address, mut account) in entered {
+                let storage = std::mem::take(&mut account.storage);
+                executed
+                    .state
+                    .entry(address)
+                    .or_insert(account)
+                    .storage
+                    .extend(storage);
+            }
+        }
         // Every account the job loaded is a read of its code, including targets without code.
         let recorder = executor.evm_mut().deref_mut().inspector_mut();
         for address in executed.state.keys() {
@@ -217,7 +260,13 @@ impl<Tx> Job<Tx> {
         let gas = U256::from(executed.result.tx_gas_used());
         let mut raw = JobResult::new(self.id, Ok(executed), Some(receipt), inspector_records);
         raw.sender = sender;
-        raw.gas_price = gas_price;
+        // A joiner keeps its pool and settlement if rejected; a trigger's prepayment goes with it.
+        if !is_trigger {
+            let (mut debits, mut credits) = prepay;
+            debits.extend(refund.0);
+            credits.extend(refund.1);
+            raw.join = (debits, credits);
+        }
         if charge_fees {
             let l1_fee = l1_info.calculate_tx_l1_cost(&encoded, spec);
             let operator_fee = l1_info.operator_fee_charge(&encoded, gas, spec);

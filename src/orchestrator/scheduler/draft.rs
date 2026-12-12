@@ -1,5 +1,5 @@
 use crate::orchestrator::scheduler;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::job_resolver::{ExecutionMode, ResolvedJob};
 use super::sender::Sender;
@@ -16,9 +16,8 @@ pub(super) struct DraftPlan<'a, Tx = ()> {
 
 struct DraftGeneration<'a, Tx = ()> {
     sequences: Vec<DraftSequence<'a, Tx>>,
-    /// Each joiner's global index, with the global indexes of its triggers in the previous
-    /// generation.
-    triggers: BTreeMap<u64, Vec<u64>>,
+    /// The global indexes of the joiners deferred into this generation from their triggers'.
+    deferred: BTreeSet<u64>,
 }
 
 impl<'a, Tx> Default for DraftPlan<'a, Tx> {
@@ -34,7 +33,7 @@ impl<'a, Tx> Default for DraftGeneration<'a, Tx> {
     fn default() -> Self {
         Self {
             sequences: Vec::new(),
-            triggers: BTreeMap::new(),
+            deferred: BTreeSet::new(),
         }
     }
 }
@@ -210,7 +209,7 @@ impl<'a, Tx> DraftGeneration<'a, Tx> {
             || self.sequences[destination]
                 .transactions
                 .iter()
-                .any(|transaction| self.triggers.contains_key(&transaction.job.job.id.global))
+                .any(|transaction| self.deferred.contains(&transaction.job.job.id.global))
             || !self.preserves_nonce_spans(destination, candidate)
         {
             return None;
@@ -239,7 +238,7 @@ impl<'a, Tx> DraftGeneration<'a, Tx> {
 
     /// Whether the generation is one sequence without a joiner.
     fn is_sequential(&self) -> bool {
-        self.sequences.len() == 1 && self.triggers.is_empty()
+        self.sequences.len() == 1 && self.deferred.is_empty()
     }
 
     /// Sorts sequences by their first transaction ID, finalizes their jobs, and computes
@@ -253,7 +252,7 @@ impl<'a, Tx> DraftGeneration<'a, Tx> {
                 .map(DraftSequence::finalize)
                 .collect(),
         );
-        generation.triggers = self.triggers;
+        generation.deferred = self.deferred;
         generation
     }
 }
@@ -261,9 +260,9 @@ impl<'a, Tx> DraftGeneration<'a, Tx> {
 impl<'a, Tx> DraftPlan<'a, Tx> {
     /// Appends a generation for a conflict-compatible batch, joined by the previous batch's
     /// joiners when they can share it, else after their own generation. With joins enabled, each joinable callee called more than once joins its calls on
-    /// its last call whose sender has no later job in the batch: that joiner is held back into the
-    /// next generation as a sequence of its own, recording the other calls as its triggers. Every
-    /// other call to a joinable callee joins itself.
+    /// its last call whose sender has no later job in the batch: that joiner is deferred into the
+    /// next generation as a sequence of its own. Every other call to a joinable callee joins
+    /// itself.
     pub(super) fn push_batch(
         &mut self,
         batch: Vec<ResolvedJob<'a, Tx>>,
@@ -307,14 +306,9 @@ impl<'a, Tx> DraftPlan<'a, Tx> {
         }
         for job in batch {
             let callee = job.job.id().map(|callee| callee.compact);
-            match callee.and_then(|callee| joiners.get(&callee).map(|joiner| (callee, *joiner))) {
-                Some((callee, joiner)) if joiner == job.job.id.global => {
-                    let triggers = calls[&callee]
-                        .iter()
-                        .map(|(global, _)| *global)
-                        .filter(|global| *global != joiner)
-                        .collect();
-                    self.next.triggers.insert(joiner, triggers);
+            match callee.and_then(|callee| joiners.get(&callee).copied()) {
+                Some(joiner) if joiner == job.job.id.global => {
+                    self.next.deferred.insert(joiner);
                     self.next.sequences.push(DraftSequence::from_job(job, true));
                 }
                 Some(_) => generation
@@ -375,7 +369,7 @@ impl<'a, Tx> DraftPlan<'a, Tx> {
         if !transactions.is_empty() {
             self.generations.push(DraftGeneration {
                 sequences: vec![DraftSequence { transactions }],
-                triggers: BTreeMap::new(),
+                deferred: BTreeSet::new(),
             });
         }
     }

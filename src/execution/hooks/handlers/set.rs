@@ -28,7 +28,7 @@ sol! {
 pub struct SetHandler;
 
 impl CallHandler for SetHandler {
-    /// Recognizes Set-namespace slots with a defined property.
+    /// Recognizes Set-namespace slots with a defined layout.
     fn is_valid_slot(&self, slot: U256) -> bool {
         set::KeyCodec::decode(slot).is_some()
     }
@@ -85,11 +85,11 @@ impl CallHandler for SetHandler {
                 if found && stored.entries.get(&call.element)?.is_some() {
                     recorder.log_read(Key::Storage(owner, set::KeyCodec::committed(set)));
                 }
-                for property in [
-                    set::Property::Pending(set::property::Pending::Added),
-                    set::Property::Pending(set::property::Pending::Removed),
+                for layout in [
+                    set::Layout::Pending(set::layout::Pending::Added),
+                    set::Layout::Pending(set::layout::Pending::Removed),
                 ] {
-                    let key = set::KeyCodec::element(property, set, call.element);
+                    let key = set::KeyCodec::element(layout, set, call.element);
                     recorder.log_read(Key::Storage(owner, key));
                 }
                 Ok(CallOutput::returned(0, found.abi_encode()))

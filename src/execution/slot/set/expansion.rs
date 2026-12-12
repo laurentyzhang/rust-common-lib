@@ -1,8 +1,8 @@
 //! `Expansion`, which turns a prune's removal of a set's `Committed` key into removals of the
 //! set's keys the batch reads, writes or checks.
 
-use super::property::{Cached, Persistent};
-use super::{KeyCodec, Property};
+use super::layout::{Cached, Persistent};
+use super::{KeyCodec, Layout};
 use crate::crdt::state::{
     Tracked,
     op::Operations,
@@ -41,8 +41,8 @@ impl Expansion {
         match KeyCodec::decode(slot)? {
             (
                 set,
-                Property::Persistent(Persistent::Committed | Persistent::Node)
-                | Property::Cached(Cached::Position | Cached::Index),
+                Layout::Persistent(Persistent::Committed | Persistent::Node)
+                | Layout::Cached(Cached::Position | Cached::Index),
                 _,
             ) => Some(Key::Storage(owner, KeyCodec::committed(set))),
             _ => None,

@@ -2,7 +2,7 @@ use super::*;
 use crate::crdt::{self, Crdt, collections::SetDelta, state::DeltaOp};
 use crate::execution::CrdtSlot;
 use crate::execution::evm::state::{StateDb, StateOverlay};
-use crate::execution::set::{KeyCodec, Property, Set, property::Persistent};
+use crate::execution::set::{KeyCodec, Layout, Set, layout::Persistent};
 use crate::execution::{Recorder, scalar};
 use crate::namespace::Namespace;
 use crate::store::committer::PersistentStoreCommitter;
@@ -32,7 +32,7 @@ use op_alloy::consensus::{OpReceiptEnvelope, OpTxEnvelope, OpTypedTransaction};
 use op_revm::OpSpecId;
 use std::sync::Arc;
 
-const SET: [u8; 6] = [1; 6];
+const SET: [u8; 7] = [0, 1, 1, 1, 1, 1, 1];
 
 /// Reads `address`'s proof for `slots` from what MDBX holds now.
 fn prove(mdbx: &LocalMdbxStore, address: Address, slots: &[U256]) -> AccountProof {
@@ -91,7 +91,7 @@ fn proofs_of_native_and_crdt_slots_verify_against_the_root() {
     let i256 = scalar::Scalar::new(scalar::KeyCodec::derive_key(Namespace::I256, U256::from(9)));
     let node = |element: u64| {
         KeyCodec::element(
-            Property::Persistent(Persistent::Node),
+            Layout::Persistent(Persistent::Node),
             SET,
             U256::from(element),
         )

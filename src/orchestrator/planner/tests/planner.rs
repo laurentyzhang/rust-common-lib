@@ -28,7 +28,7 @@ use alloy_evm::revm::{
     state::{Account, EvmState, EvmStorageSlot},
 };
 use alloy_primitives::{Address, U256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 fn pairs<K>(verdicts: &[CommitVerdict<K>]) -> BTreeSet<(ID, ID)> {
     verdicts
@@ -1025,7 +1025,7 @@ fn the_multiprocessor_planner_joins_each_joinable_functions_last_call() {
         ]
     );
     let joiners = &block.generations[1];
-    assert_eq!(joiners.triggers, BTreeMap::from([(4, vec![0, 2])]));
+    assert_eq!(joiners.deferred, BTreeSet::from([4]));
     let join = &joiners.sequences[0].jobs[0];
     assert_eq!(join.id.global, 4);
     assert!(join.meta.in_join_phase);
