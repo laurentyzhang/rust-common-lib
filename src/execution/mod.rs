@@ -15,7 +15,7 @@ pub use executor::ArcologyParaBlockExecutor;
 pub use hooks::{
     ApiAddress, ArcologyPrecompiles, CallHandler, CallInput, CallOutput, CallRouter, CallScheme,
     ExitStatus, I256Handler, II256, IMultiprocessor, IRuntime, ISet, IU256, ParentDb, Runner,
-    RuntimeHandler, SetHandler, U256Handler, dispatch_precompile,
+    RuntimeHandler, SetHandler, U256Handler, Uuids, dispatch_precompile,
 };
 #[doc(hidden)]
 pub use op::backend;

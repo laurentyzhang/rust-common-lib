@@ -2,7 +2,7 @@ use super::*;
 use crate::execution::workload::{ID, Job, JobSequence, ParaBlockConfig, job_runner};
 use crate::execution::{
     ApiAddress, ArcologyBlockExecutorFactory, ArcologyEvmFactory, ArcologyTx, CallRouter,
-    I256Handler, IU256, SetHandler, U256Handler, key::Key, scalar,
+    I256Handler, IU256, RuntimeHandler, SetHandler, U256Handler, key::Key, scalar,
 };
 use crate::namespace::Namespace;
 use alloy_evm::revm::{
@@ -713,6 +713,9 @@ fn ported_solidity_tests() {
         .unwrap();
     router
         .register(ApiAddress::I256.address(), I256Handler)
+        .unwrap();
+    router
+        .register(ApiAddress::Runtime.address(), RuntimeHandler)
         .unwrap();
     let factory = ArcologyBlockExecutorFactory::new(
         OpAlloyReceiptBuilder::default(),

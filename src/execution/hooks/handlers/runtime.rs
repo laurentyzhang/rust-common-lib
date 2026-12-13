@@ -7,6 +7,7 @@ use crate::orchestrator::meta::MetaFieldId;
 use crate::orchestrator::planner::Surcharge;
 use crate::store::SlotStore;
 use alloy_evm::EvmInternals;
+use alloy_evm::revm::context_interface::cfg::gas::KECCAK256;
 use alloy_primitives::{KECCAK256_EMPTY, U256};
 use alloy_sol_types::{SolInterface, SolValue, sol};
 
@@ -15,11 +16,12 @@ sol! {
         function setJoinable(bytes4 selector, uint64 prepaidGas) external;
         function setSequential(bytes4 selector) external;
         function inJoinPhase(bytes4 selector) external view returns (bool);
+        function uuid() external returns (bytes32);
     }
 }
 
-/// Marks functions joinable or sequential and reports whether the calling function is in its
-/// join phase.
+/// Marks functions joinable or sequential, reports whether the calling function is in its join
+/// phase, and hands out unique IDs.
 pub struct RuntimeHandler;
 
 /// Routes the Runtime API calls.
@@ -32,7 +34,7 @@ impl CallHandler for RuntimeHandler {
 
     /// Handles `setJoinable` and `setSequential` (constructor only) and `inJoinPhase`, priced as
     /// an SSTORE or SLOAD of the function's setting; a `setSequential` that writes also costs one
-    /// sequential base fee.
+    /// sequential base fee. `uuid` returns the transaction's next unique ID.
     fn call(
         &self,
         _key: U256,
@@ -66,6 +68,12 @@ impl CallHandler for RuntimeHandler {
                         !internals.read(input.caller, slot)?.is_zero()
                     };
                     return Ok(gas.returned(in_join_phase.abi_encode()));
+                }
+                Ok(IRuntime::IRuntimeCalls::uuid(_)) => {
+                    // Priced as the KECCAK256 of the seed and count; it touches no state, so it
+                    // conflicts with nothing.
+                    gas.charge(KECCAK256 + input.gas_params.keccak256_cost(64));
+                    return Ok(gas.returned(input.uuids.next().abi_encode()));
                 }
                 Err(_) => return Ok(CallOutput::reverted(0, Vec::new())),
             };

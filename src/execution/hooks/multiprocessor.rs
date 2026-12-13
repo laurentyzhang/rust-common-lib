@@ -1,6 +1,6 @@
 //! Multiprocessor hook: runs a batch of calls in parallel inside the calling transaction.
 
-use super::ArcologyPrecompiles;
+use super::{ArcologyPrecompiles, Uuids};
 use crate::execution::{CrdtSlot, RecorderOutput, StateDb, evm::state::StateOverlay, workload::ID};
 use crate::orchestrator::planner::Surcharge;
 use crate::store::Foldable;
@@ -52,15 +52,17 @@ sol! {
     }
 }
 
-/// Runs jobs from an origin, each with the given gas, as a block over the caller's view; returns
-/// each job's result with its gas used, the merged changes of the conflict-free jobs, their access
-/// counts, their logs in job order and the accounts and slots they loaded, or `None` past the
-/// depth, job or sub-EVM limit; a rejected job keeps only its gas. Built by the block runner, which holds the block
-/// executor factory the provider can't reach.
+/// Runs jobs from an origin, each with the given gas and the next of the caller's unique IDs, as a
+/// block over the caller's view; returns each job's result with its gas used, the merged changes
+/// of the conflict-free jobs, their access counts, their logs in job order and the accounts and
+/// slots they loaded, or `None` past the depth, job or sub-EVM limit; a rejected job keeps only
+/// its gas. Built by the block runner, which holds the block executor factory the provider can't
+/// reach.
 pub type Runner = Arc<
     dyn Fn(
             Address,
             u64,
+            &Uuids,
             Vec<IMultiprocessor::Job>,
             Arc<dyn ParentDb>,
         ) -> Result<
@@ -166,7 +168,13 @@ where
         Some(parent),
     ));
     let origin = context.tx.caller();
-    let ran = runner(origin, inputs.gas_limit, call.jobs, view);
+    let ran = runner(
+        origin,
+        inputs.gas_limit,
+        &precompiles.uuids,
+        call.jobs,
+        view,
+    );
     // The jobs are done, so the view and every reader of the state are gone.
     context.journaled_state.inner.state =
         Arc::try_unwrap(state).expect("no job holds the caller's state after the run");

@@ -1,7 +1,7 @@
 //! Precompile provider that gives Arcology call hooks the frame's full EVM context.
 
 use super::super::Recorder;
-use super::{ApiAddress, CallRouter, dispatch_precompile, multiprocessor};
+use super::{ApiAddress, CallRouter, Uuids, dispatch_precompile, multiprocessor};
 use alloy_evm::{
     Database,
     env::BlockEnvironment,
@@ -27,6 +27,8 @@ pub struct ArcologyPrecompiles {
     pub(in crate::execution) api_reads: Recorder,
     /// False only while a planned trigger runs its fork phase.
     pub(in crate::execution) in_join_phase: bool,
+    /// The current transaction's unique IDs, seeded with its hash at transaction start.
+    pub(in crate::execution) uuids: Uuids,
     /// Backend addresses plus the Arcology addresses; warmed at transaction start.
     pub(in crate::execution) warm: AddressSet,
     /// The state below this EVM's transaction, read by the multiprocessor's jobs; set by the
@@ -46,6 +48,7 @@ impl ArcologyPrecompiles {
             router: CallRouter::default(),
             api_reads: Recorder::new(0),
             in_join_phase: true,
+            uuids: Uuids::default(),
             parent: None,
             runner: None,
         }
@@ -90,6 +93,7 @@ where
             inputs,
             &mut self.api_reads,
             self.in_join_phase,
+            &self.uuids,
         )
         .map(Some)
     }

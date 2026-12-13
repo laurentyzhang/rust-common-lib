@@ -4,7 +4,8 @@
 //! precompiles. Arcology only validates its addresses and installs its router beside them.
 
 use super::super::{
-    ApiAddress, ArcologyPrecompiles, CallRouter, PrecompileCollisionError, Recorder, RecorderOutput,
+    ApiAddress, ArcologyPrecompiles, CallRouter, PrecompileCollisionError, Recorder,
+    RecorderOutput, Uuids,
 };
 use super::{
     backend::{
@@ -25,7 +26,8 @@ use alloy_evm::{
     },
 };
 
-use alloy_primitives::{Address, Bytes};
+use alloy_op_evm::block::OpTxEnv;
+use alloy_primitives::{Address, Bytes, keccak256};
 
 /// Arcology EVM wrapper.
 ///
@@ -93,11 +95,15 @@ where
         self.base_evm.chain_id()
     }
 
+    /// Runs `tx` with fresh hook reads and unique IDs seeded with its hash, then re-enables join
+    /// phases for the next transaction.
     fn transact_raw(
         &mut self,
         tx: Self::Tx,
     ) -> Result<ResultAndState<Self::HaltReason>, Self::Error> {
-        self.base_evm.precompiles_mut().api_reads.clear();
+        let precompiles = self.base_evm.precompiles_mut();
+        precompiles.api_reads.clear();
+        precompiles.uuids = Uuids::new(tx.encoded_bytes().map(keccak256).unwrap_or_default());
         let result = self.base_evm.transact_raw(tx);
         self.base_evm.precompiles_mut().in_join_phase = true;
         result

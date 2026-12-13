@@ -3,7 +3,7 @@ use crate::execution::evm::state::{StateOverlay, sharded};
 use crate::execution::hooks::multiprocessor::{
     IMultiprocessor, MAX_DEPTH, MAX_JOBS, MAX_VMS, Runner,
 };
-use crate::execution::{ArcologyEvmFactory, ArcologyParaBlockExecutor, ArcologyTx, StateDb};
+use crate::execution::{ArcologyEvmFactory, ArcologyParaBlockExecutor, ArcologyTx, StateDb, Uuids};
 use crate::orchestrator::{
     planner::{PassThrough, Plan},
     resolver::CommitDecision,
@@ -122,7 +122,8 @@ impl<Tx> Block<Tx> {
 }
 
 /// Builds the runner `run` calls on EVMs at nesting `depth`. It declines past the depth, job or
-/// sub-EVM limit; otherwise it turns the jobs into deposits from the origin, plans them with a
+/// sub-EVM limit; otherwise it turns the jobs into deposits from the origin, each with the caller's
+/// next unique ID as its source hash so every job has its own transaction hash, plans them with a
 /// pass-through planner, one job per sequence, and runs them as a block over the caller's view,
 /// with the block's checkers and merge. A top-level runner starts a fresh sub-EVM budget per call;
 /// a nested one shares `vms` with its tree.
@@ -146,7 +147,7 @@ where
     <F::EvmFactory as EvmFactory>::BlockEnv: Clone + Send + Sync,
     F::Receipt: Clone + Send + ReceiptStatus,
 {
-    Arc::new(move |origin, gas_limit, jobs, view| {
+    Arc::new(move |origin, gas_limit, uuids: &Uuids, jobs, view| {
         if depth >= MAX_DEPTH || jobs.len() > MAX_JOBS {
             return Ok(None);
         }
@@ -163,6 +164,7 @@ where
         // Deposits need no signature and pay no fee; their gas is charged to the `run` call.
         let jobs = jobs.into_iter().enumerate().map(|(index, job)| {
             let tx = OpTxEnvelope::from(TxDeposit {
+                source_hash: uuids.next(),
                 from: origin,
                 to: TxKind::Call(job.target),
                 gas_limit,

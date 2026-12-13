@@ -7,7 +7,7 @@ use crate::crdt::collections::{IndexedSource, SetDelta};
 use crate::crdt::{self, Crdt};
 use crate::execution::{
     ApiAddress, CallInput, CallOutput, CallRouter, CallScheme, DeltaMerger, EvmStateCommitter,
-    FormatConverter, ISet, Recorder, SetHandler, StateDb,
+    FormatConverter, ISet, Recorder, SetHandler, StateDb, Uuids,
 };
 use crate::execution::{JobResult, key::Key};
 use crate::orchestrator::resolver::{Checker, ConflictDetector};
@@ -55,6 +55,7 @@ fn record(
         gas_params: &GasParams::default(),
         spec: SpecId::default(),
         in_join_phase: false,
+        uuids: &Uuids::default(),
         caller: OWNER,
         target: ApiAddress::Set.address(),
         code_address: ApiAddress::Set.address(),

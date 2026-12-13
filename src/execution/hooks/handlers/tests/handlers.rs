@@ -5,7 +5,7 @@ use crate::crdt::{
 };
 use crate::execution::{
     ApiAddress, ArcologyEvmFactory, ArcologyTx, CallInput, CallOutput, CallRouter, CallScheme,
-    EvmStateCommitter, ExitStatus, JobResult, Recorder, StateDb, key::Key, scalar,
+    EvmStateCommitter, ExitStatus, JobResult, Recorder, StateDb, Uuids, key::Key, scalar,
 };
 use crate::namespace::Namespace;
 use crate::namespace::codec::VERSION;
@@ -44,6 +44,7 @@ fn invoke(
         gas_params: &GasParams::default(),
         spec: SpecId::default(),
         in_join_phase: false,
+        uuids: &Uuids::default(),
         caller: owner,
         target: ApiAddress::U256.address(),
         code_address: ApiAddress::U256.address(),
@@ -297,6 +298,7 @@ fn native_scalar_calls_record_each_field_access() {
             gas_params: &GasParams::default(),
             spec: SpecId::default(),
             in_join_phase: false,
+            uuids: &Uuids::default(),
             caller: owner,
             target: ApiAddress::U256.address(),
             code_address: ApiAddress::U256.address(),
@@ -383,6 +385,7 @@ fn signed_scalar_calls_record_writes_and_deltas() {
             gas_params: &GasParams::default(),
             spec: SpecId::default(),
             in_join_phase: false,
+            uuids: &Uuids::default(),
             caller: owner,
             target: ApiAddress::I256.address(),
             code_address: ApiAddress::I256.address(),
@@ -1499,6 +1502,7 @@ fn get_rejects_invalid_call_contexts_without_loading_state() {
             gas_params: &GasParams::default(),
             spec: SpecId::default(),
             in_join_phase: false,
+            uuids: &Uuids::default(),
             caller: owner,
             target,
             code_address: api,
@@ -1620,6 +1624,7 @@ fn invoke_i256(
         gas_params: &GasParams::default(),
         spec: SpecId::default(),
         in_join_phase: false,
+        uuids: &Uuids::default(),
         caller: owner,
         target: ApiAddress::I256.address(),
         code_address: ApiAddress::I256.address(),
@@ -1985,6 +1990,7 @@ fn invoke_runtime(
         gas_limit: 500_000,
         scheme,
         in_join_phase: false,
+        uuids: &Uuids::default(),
     };
     let block = BlockEnv::default();
     let cfg: CfgEnv = CfgEnv::default();
@@ -2468,4 +2474,53 @@ fn scalar_calls_cost_their_words_like_solidity_storage() {
     assert_eq!(gas(&mut journal, owner, &get), (100, 0));
     journal.commit_tx();
     assert_eq!(gas(&mut journal, owner, &get), (2_100, 0));
+}
+
+/// Each `uuid` call in a transaction gets the next ID of its seed, priced as a two-word KECCAK256,
+/// and records no access.
+#[test]
+fn uuid_hands_out_a_new_id_per_call_without_touching_state() {
+    let seed = B256::repeat_byte(7);
+    let uuids = Uuids::new(seed);
+    let mut journal: Journal<EmptyDB> = Journal::new(EmptyDB::default());
+    let block = BlockEnv::default();
+    let cfg: CfgEnv = CfgEnv::default();
+    let tx = TxEnv::default();
+    let mut recorder = Recorder::new(0);
+    let data = IRuntime::uuidCall {}.abi_encode();
+    let factory = factory();
+    let mut call = || {
+        let input = CallInput {
+            gas_params: &GasParams::default(),
+            spec: SpecId::default(),
+            caller: Address::with_last_byte(0x42),
+            target: ApiAddress::Runtime.address(),
+            code_address: ApiAddress::Runtime.address(),
+            value: U256::ZERO,
+            input: &data,
+            gas_limit: 500_000,
+            scheme: CallScheme::Call,
+            in_join_phase: true,
+            uuids: &uuids,
+        };
+        factory
+            .router()
+            .dispatch(
+                &input,
+                &mut EvmInternals::new(&mut journal, &block, &cfg, &tx),
+                &mut recorder,
+            )
+            .unwrap()
+            .unwrap()
+    };
+
+    let first = call();
+    let second = call();
+
+    let expected = Uuids::new(seed);
+    assert_eq!(first.status, ExitStatus::Return);
+    assert_eq!(first.gas_used, 42);
+    assert_eq!(first.output.as_ref(), expected.next().as_slice());
+    assert_eq!(second.output.as_ref(), expected.next().as_slice());
+    assert!(recorder.drain().is_empty());
 }

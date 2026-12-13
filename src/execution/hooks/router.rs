@@ -18,7 +18,7 @@ use std::{
 };
 
 use super::super::{CallHookError, Recorder, RegisterHookError};
-use super::{CallOutput, ExitStatus, handlers::CallHandler};
+use super::{CallOutput, ExitStatus, Uuids, handlers::CallHandler};
 
 /// The EVM call operation that reached the hook.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +45,8 @@ pub struct CallInput<'a> {
     pub scheme: CallScheme,
     /// False only while a planned trigger runs its fork phase.
     pub in_join_phase: bool,
+    /// The transaction's unique IDs, which `uuid()` takes from.
+    pub uuids: &'a Uuids,
     /// The active spec and its gas rules, which price the call's storage.
     pub gas_params: &'a GasParams,
     pub spec: SpecId,
@@ -137,6 +139,7 @@ pub fn dispatch_precompile<CTX>(
     inputs: &CallInputs,
     api_reads: &mut Recorder,
     in_join_phase: bool,
+    uuids: &Uuids,
 ) -> Result<InterpreterResult, String>
 where
     CTX: ContextTr<Block: BlockEnvironment, Journal: JournalTr<Database: Database> + Debug>,
@@ -161,6 +164,7 @@ where
         gas_limit: inputs.gas_limit,
         scheme,
         in_join_phase,
+        uuids,
         gas_params: cfg.gas_params(),
         spec: cfg.spec().into(),
     };
