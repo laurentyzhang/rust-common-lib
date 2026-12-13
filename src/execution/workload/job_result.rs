@@ -18,6 +18,7 @@ use crate::{
         value::ValueSnapshots,
     },
     namespace,
+    orchestrator::planner::Surcharge,
     orchestrator::resolver::{CommitDecision, CommitVerdict},
 };
 use alloy_primitives::{Address, Bytes, U256, map::Entry};
@@ -61,6 +62,8 @@ pub struct JobResult<R, H = HaltReason> {
     pub fee_recipients: Vec<(Address, U256)>,
     /// A joiner's pool and settlement, debits then credits, which it keeps if rejected.
     pub join: (Vec<join::Change>, Vec<join::Change>),
+    /// The job's surcharge, which its final gas used includes.
+    pub surcharge: Surcharge,
     pub verdict: CommitVerdict<Key>, // Commit decision and conflict diagnostics
 }
 
@@ -118,6 +121,7 @@ impl<R, H> JobResult<R, H> {
         self.commit_result.as_ref().unwrap()
     }
 
+    /// Returns the final gas used, surcharged, unless the job was dropped or failed to execute.
     pub(crate) fn gas_used(&self) -> Option<u64> {
         if self.verdict.decision == CommitDecision::Dropped {
             return None;
@@ -125,7 +129,7 @@ impl<R, H> JobResult<R, H> {
         self.raw_result_and_state
             .as_ref()
             .ok()
-            .map(|executed| executed.result.tx_gas_used())
+            .map(|executed| self.surcharge.gas(executed.result.tx_gas_used()))
     }
 
     pub fn new(
@@ -144,6 +148,7 @@ impl<R, H> JobResult<R, H> {
             fee: U256::ZERO,
             fee_recipients: Vec::new(),
             join: (Vec::new(), Vec::new()),
+            surcharge: Surcharge::default(),
             verdict: CommitVerdict {
                 id,
                 decision: CommitDecision::Pending,
@@ -185,7 +190,7 @@ impl<R, H> JobResult<R, H> {
             .map(|(key, data)| ExecutionOutput {
                 id,
                 key,
-                gas_used: executed.result.tx_gas_used(),
+                gas_used: self.surcharge.gas(executed.result.tx_gas_used()),
                 accumulated_gas: 0,
                 data,
             })

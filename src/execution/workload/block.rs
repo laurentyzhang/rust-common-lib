@@ -80,14 +80,8 @@ impl<Tx> Block<Tx> {
         let mut generations = self.generations.into_iter().peekable();
         while let Some(generation) = generations.next() {
             planner.checker().set_gas_limit(remaining_gas);
-            let (raws, next) = generation.run(
-                factory,
-                config,
-                pool,
-                planner.checker(),
-                state,
-                runner,
-            )?;
+            let (raws, next) =
+                generation.run(factory, config, pool, planner.checker(), state, runner)?;
             state = next;
             // A copy of the merged transitions so far; the last generation's go out with the block.
             if generations.peek().is_some() {

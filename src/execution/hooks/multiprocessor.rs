@@ -2,6 +2,7 @@
 
 use super::ArcologyPrecompiles;
 use crate::execution::{CrdtSlot, RecorderOutput, StateDb, evm::state::StateOverlay, workload::ID};
+use crate::orchestrator::planner::Surcharge;
 use crate::store::Foldable;
 use alloy_evm::{
     Database, EvmInternals,
@@ -120,7 +121,7 @@ pub(in crate::execution) fn parent(
 
 /// Runs a `run(Job[])` call through the provider's runner, every job reading one copy of the
 /// caller's transaction state over the provider's parent; returns one result per job and charges
-/// the gas of all jobs. Reverts without a parent or runner, on a static, delegated or
+/// the Multiprocessor base fee plus the gas of all jobs. Reverts without a parent or runner, on a static, delegated or
 /// value-carrying call, on malformed input, or when the runner declines past its limits. Every
 /// conflict-free job's access counts go into the caller's recorder, so the caller's transaction is
 /// checked against its siblings with them; the conflict-free jobs' changes, logs and loads go into
@@ -191,10 +192,12 @@ where
             .map_err(|error| format!("{error:?}"))?;
     }
 
-    // Every job's gas is charged, whatever its verdict or outcome.
+    // The base fee and every job's gas are charged, whatever the jobs' verdicts or outcomes.
     let gas = outcomes
         .iter()
-        .fold(0u64, |total, (_, gas)| total.saturating_add(*gas));
+        .fold(Surcharge::multiprocessor_base_fee(), |total, (_, gas)| {
+            total.saturating_add(*gas)
+        });
     let results: Vec<_> = outcomes.into_iter().map(|(result, _)| result).collect();
     let output = IMultiprocessor::runCall::abi_encode_returns(&results);
     finish(PrecompileOutput::new(gas, output.into(), inputs.reservoir))

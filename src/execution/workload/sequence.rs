@@ -87,14 +87,14 @@ impl<Tx> Default for JobSequence<Tx> {
 }
 
 impl<Tx> JobSequence<Tx> {
-    /// Returns the gas reserved by the sequence's declared transaction limits.
+    /// Returns the gas reserved by the sequence's declared transaction limits, surcharged.
     pub(super) fn gas_limit(&self) -> Result<u64, Error>
     where
         Tx: TransactionGasLimit,
     {
         self.jobs
             .iter()
-            .try_fold(0u64, |gas, job| gas.checked_add(job.tx.gas_limit()))
+            .try_fold(0u64, |gas, job| gas.checked_add(job.gas_limit()))
             .ok_or_else(|| Error::other("declared sequence gas exceeds u64"))
     }
 
@@ -183,7 +183,7 @@ impl<Tx> JobSequence<Tx> {
 
         let mut raws = Vec::with_capacity(self.jobs.len());
         for job in self.jobs {
-            let gas_limit = job.tx.gas_limit();
+            let gas_limit = job.gas_limit();
             if gas_limit > remaining_gas {
                 return Err(Error::other(format!(
                     "declared gas {gas_limit} for job {:?} exceeds remaining sequence gas {remaining_gas}",

@@ -7,6 +7,7 @@ use crate::execution::{
     workload::{Generation, ID, Job, JobSequence, join},
 };
 use crate::orchestrator::meta::CalleeId;
+use crate::orchestrator::planner::Surcharge;
 use crate::orchestrator::resolver::{CommitDecision, CommitVerdict, ConflictDetector};
 use alloy_evm::{
     EvmEnv, EvmFactory, FromRecoveredTx, RecoveredTx,
@@ -210,6 +211,82 @@ fn parallel_conflicts_keep_every_fee_and_nonce() {
             U256::from(1)
         );
     }
+}
+
+#[test]
+fn a_surcharged_job_pays_its_final_gas_whether_accepted_or_rejected() {
+    let factory = factory();
+    let contract = Address::repeat_byte(0x99);
+    let beneficiary = Address::repeat_byte(0x88);
+    let callers = [Address::repeat_byte(0x11), Address::repeat_byte(0x22)];
+    let mut state =
+        EvmState::from_iter(callers.map(|caller| (caller, account(FUNDS, Bytes::new()))));
+    state.insert(
+        contract,
+        account(
+            0,
+            Bytes::from_static(&[0x60, 0, 0x54, 0x60, 1, 0x01, 0x60, 0, 0x55, 0]),
+        ),
+    );
+    let fallback = Arc::new(StateDb::new(state));
+    let config = ParaBlockConfig {
+        env: env(beneficiary),
+        ctx: OpBlockExecutionCtx::default(),
+    };
+    let pool = Arc::new(rayon::ThreadPoolBuilder::new().build().unwrap());
+    // Four conflict peers: 2x the gas used.
+    let surcharge = Surcharge::from_conflict_peers(4);
+    let mut generation = Generation {
+        deferred: Default::default(),
+        sequences: callers
+            .into_iter()
+            .enumerate()
+            .map(|(id, caller)| {
+                let mut job = job(id as u64, caller, TxKind::Call(contract), 0, Bytes::new());
+                job.surcharge = surcharge;
+                JobSequence {
+                    jobs: vec![job],
+                    nonce_offsets: Vec::new(),
+                }
+            })
+            .collect(),
+    };
+    generation.assign_ids(0);
+    let (outcomes, committed) = generation
+        .run(
+            &factory,
+            &config,
+            &pool,
+            &mut ConflictDetector::new(vec![Box::new(set::Expansion::new())]),
+            block_state(fallback.clone()),
+            &runner(&factory),
+        )
+        .map(|(raws, state)| (raws, state.into_inner()))
+        .unwrap();
+    let mut gas = 0;
+    let mut accepted = 0;
+    for mut raw in outcomes {
+        let used = raw
+            .result_and_state()
+            .as_ref()
+            .unwrap()
+            .result
+            .tx_gas_used();
+        assert_eq!(raw.gas_used(), Some(2 * used));
+        gas += 2 * used;
+        accepted += u64::from(raw.verdict.decision == CommitDecision::Accepted);
+        let caller = callers[raw.id.global as usize];
+        assert_eq!(
+            committed[&caller].info.balance,
+            U256::from(FUNDS - 2 * used * 10)
+        );
+    }
+    assert_eq!(accepted, 1);
+    assert_eq!(committed[&beneficiary].info.balance, U256::from(gas * 7));
+    assert_eq!(
+        committed[&BASE_FEE_RECIPIENT].info.balance,
+        U256::from(gas * 3)
+    );
 }
 
 #[test]

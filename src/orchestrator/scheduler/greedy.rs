@@ -8,6 +8,7 @@ use super::sender::Sender;
 use super::sender_batcher::SenderBatcher;
 use super::store::CalleeProfile;
 use crate::execution::workload::{Generation, Job};
+use crate::orchestrator::planner::Surcharge;
 
 /// Greedy transaction planner driven by caller-supplied callee profiles.
 ///
@@ -65,7 +66,8 @@ impl<Tx> Scheduler<Tx> for Greedy {
     /// Builds and compacts an execution plan using the current callee profiles.
     /// Orders each sender's jobs by nonce, then ID, and applies the configured
     /// join rules. A call to a sequential callee and its sender's later jobs run last, as one
-    /// sequence in block order. Consecutive sequential generations merge into one sequence.
+    /// sequence in block order. Consecutive sequential generations merge into one sequence. Sets
+    /// each job's surcharge: by its conflict peers, or the sequential ones' when it runs last.
     /// Finalizes each sequence's nonce offsets after compaction.
     fn schedule(&self, txs: impl IntoIterator<Item = Job<Tx>>) -> Vec<Generation<Tx>> {
         let resolver = JobResolver::new(&self.profiles);
@@ -82,12 +84,21 @@ impl<Tx> Scheduler<Tx> for Greedy {
                 .and_modify(|first| *first = (*first).min(key))
                 .or_insert(key);
         }
-        let (mut last, jobs): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|job| {
+        let (mut last, mut jobs): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|job| {
             first
                 .get(&job.job.sender)
                 .is_some_and(|first| (job.job.nonce, job.job.id.global) >= *first)
         });
         last.sort_unstable_by_key(|job| job.job.id.global);
+        for job in &mut jobs {
+            job.job.surcharge = Surcharge::from_conflict_peers(job.conflict_peer_count() as u64);
+        }
+        for job in &mut last {
+            job.job.surcharge = match job.sequential {
+                true => Surcharge::sequential(),
+                false => Surcharge::moved(),
+            };
+        }
 
         let mut batches = SenderBatcher::new(jobs);
         let mut plan = DraftPlan::default();

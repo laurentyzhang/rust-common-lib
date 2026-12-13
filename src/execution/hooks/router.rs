@@ -2,10 +2,12 @@ use alloy_evm::{
     Database, EvmInternals,
     env::BlockEnvironment,
     revm::{
-        context::{ContextTr, JournalTr},
+        context::{Cfg, ContextTr, JournalTr},
+        context_interface::cfg::GasParams,
         handler::precompile_output_to_interpreter_result,
         interpreter::{CallInputs, InterpreterResult},
         precompile::{PrecompileError, PrecompileHalt, PrecompileOutput},
+        primitives::hardfork::SpecId,
     },
 };
 use alloy_primitives::{Address, Selector, U256};
@@ -43,6 +45,9 @@ pub struct CallInput<'a> {
     pub scheme: CallScheme,
     /// False only while a planned trigger runs its fork phase.
     pub in_join_phase: bool,
+    /// The active spec and its gas rules, which price the call's storage.
+    pub gas_params: &'a GasParams,
+    pub spec: SpecId,
 }
 
 /// Routes reserved-address calls to Arcology runtime handlers.
@@ -156,18 +161,24 @@ where
         gas_limit: inputs.gas_limit,
         scheme,
         in_join_phase,
+        gas_params: cfg.gas_params(),
+        spec: cfg.spec().into(),
     };
     let mut internals = EvmInternals::new(journal, block, cfg, tx);
 
     let output = match router.dispatch(&hook_input, &mut internals, api_reads) {
-        Ok(Some(output)) => match output.status {
-            ExitStatus::Return => {
-                PrecompileOutput::new(output.gas_used, output.output, inputs.reservoir)
-            }
-            ExitStatus::Revert => {
-                PrecompileOutput::revert(output.gas_used, output.output, inputs.reservoir)
-            }
-        },
+        Ok(Some(output)) => {
+            let mut result = match output.status {
+                ExitStatus::Return => {
+                    PrecompileOutput::new(output.gas_used, output.output, inputs.reservoir)
+                }
+                ExitStatus::Revert => {
+                    PrecompileOutput::revert(output.gas_used, output.output, inputs.reservoir)
+                }
+            };
+            result.gas_refunded = output.gas_refunded;
+            result
+        }
         Ok(None) => {
             return Err(PrecompileError::Fatal(format!(
                 "Arcology precompile at {:?} has no registered call hook",

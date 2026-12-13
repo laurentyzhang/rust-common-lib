@@ -20,7 +20,9 @@ use alloy_evm::{
     revm::{
         Journal,
         context::{BlockEnv, CfgEnv, JournalTr, TxEnv},
+        context_interface::cfg::GasParams,
         database::{EmptyDB, InMemoryDB},
+        primitives::hardfork::SpecId,
         state::{Account, AccountInfo, Bytecode},
     },
 };
@@ -39,6 +41,8 @@ fn invoke(
     let tx = TxEnv::default();
     let data = call.abi_encode();
     let input = CallInput {
+        gas_params: &GasParams::default(),
+        spec: SpecId::default(),
         in_join_phase: false,
         caller: owner,
         target: ApiAddress::U256.address(),
@@ -290,6 +294,8 @@ fn native_scalar_calls_record_each_field_access() {
     .enumerate()
     {
         let input = CallInput {
+            gas_params: &GasParams::default(),
+            spec: SpecId::default(),
             in_join_phase: false,
             caller: owner,
             target: ApiAddress::U256.address(),
@@ -374,6 +380,8 @@ fn signed_scalar_calls_record_writes_and_deltas() {
     .enumerate()
     {
         let input = CallInput {
+            gas_params: &GasParams::default(),
+            spec: SpecId::default(),
             in_join_phase: false,
             caller: owner,
             target: ApiAddress::I256.address(),
@@ -1488,6 +1496,8 @@ fn get_rejects_invalid_call_contexts_without_loading_state() {
         (CallScheme::StaticCall, U256::ZERO, owner),
     ] {
         let input = CallInput {
+            gas_params: &GasParams::default(),
+            spec: SpecId::default(),
             in_join_phase: false,
             caller: owner,
             target,
@@ -1607,6 +1617,8 @@ fn invoke_i256(
     let tx = TxEnv::default();
     let data = call.abi_encode();
     let input = CallInput {
+        gas_params: &GasParams::default(),
+        spec: SpecId::default(),
         in_join_phase: false,
         caller: owner,
         target: ApiAddress::I256.address(),
@@ -1963,6 +1975,8 @@ fn invoke_runtime(
     scheme: CallScheme,
 ) -> CallOutput {
     let input = CallInput {
+        gas_params: &GasParams::default(),
+        spec: SpecId::default(),
         caller: owner,
         target: ApiAddress::Runtime.address(),
         code_address: ApiAddress::Runtime.address(),
@@ -2209,7 +2223,7 @@ fn registration_rejects_eoas_deployed_code_and_indirect_or_static_calls() {
 }
 
 #[test]
-fn set_sequential_marks_a_function_only_from_its_constructor() {
+fn set_sequential_marks_a_function_only_from_its_constructor_for_a_base_fee_and_an_sstore() {
     let owner = Address::repeat_byte(0x11);
     let selector = [1, 2, 3, 4];
     let data = IRuntime::setSequentialCall {
@@ -2240,12 +2254,16 @@ fn set_sequential_marks_a_function_only_from_its_constructor() {
             account.info.code = Some(code);
         }
         journal.evm_state_mut().insert(owner, account);
-        assert_eq!(
-            invoke_runtime(&mut journal, owner, &data, scheme).status,
-            status
-        );
+        let output = invoke_runtime(&mut journal, owner, &data, scheme);
+        assert_eq!(output.status, status);
         let storage = &journal.evm_state()[&owner].storage;
         if status == ExitStatus::Return {
+            // A cold SSTORE of the setting from 0 to 1.
+            let sstore = 22_100;
+            assert_eq!(
+                output.gas_used,
+                planner::Surcharge::sequential_base_fee() + sstore
+            );
             assert_eq!(storage[&slot].present_value(), U256::from(1));
             assert_eq!(storage.len(), 1);
         } else {
@@ -2413,4 +2431,41 @@ fn a_joinable_function_joins_unless_it_runs_as_a_planned_trigger() {
             "joins {joins}, selector {selector:?}"
         );
     }
+}
+
+/// The gas a U256 call as `owner` uses and refunds.
+fn gas(journal: &mut Journal<EmptyDB>, owner: Address, call: &impl SolCall) -> (u64, i64) {
+    let output = invoke(journal, owner, call, CallScheme::Call, U256::ZERO);
+    (output.gas_used, output.gas_refunded)
+}
+
+#[test]
+fn scalar_calls_cost_their_words_like_solidity_storage() {
+    let mut journal = Journal::new(EmptyDB::default());
+    let owner = Address::repeat_byte(0x11);
+    let key = B256::repeat_byte(1);
+    let init = IU256::initCall {
+        key,
+        min: U256::ZERO,
+        max: U256::from(100),
+    };
+    let add = IU256::addCall {
+        key,
+        delta: U256::from(5),
+    };
+    let sub = IU256::subCall {
+        key,
+        delta: U256::from(10),
+    };
+    let get = IU256::getCall { key };
+
+    // The bounds: min stays 0 (an unchanged cold SSTORE), max goes 0 → 100 cold.
+    assert_eq!(gas(&mut journal, owner, &init), (2_200 + 22_100, 0));
+    // The Value word, which init touched: 0 → 5 warm, then dirty, then back to 0 for a refund.
+    assert_eq!(gas(&mut journal, owner, &add), (20_000, 0));
+    assert_eq!(gas(&mut journal, owner, &add), (100, 0));
+    assert_eq!(gas(&mut journal, owner, &sub), (100, 19_900));
+    assert_eq!(gas(&mut journal, owner, &get), (100, 0));
+    journal.commit_tx();
+    assert_eq!(gas(&mut journal, owner, &get), (2_100, 0));
 }

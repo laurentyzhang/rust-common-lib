@@ -75,6 +75,11 @@ impl KeyCodec {
         Self::encode(set, Layout::Persistent(Persistent::Committed), [0; 16])
     }
 
+    /// Builds the slot key standing for all of a set's members, committed and pending.
+    pub fn members(set: [u8; 7]) -> U256 {
+        Self::encode(set, Layout::Persistent(Persistent::Members), [0; 16])
+    }
+
     /// Builds the slot key marking a set as expanded into the indexed format.
     pub fn indexed(set: [u8; 7]) -> U256 {
         Self::encode(set, Layout::Cached(Cached::Indexed), [0; 16])

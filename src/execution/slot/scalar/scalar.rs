@@ -75,6 +75,22 @@ impl Scalar {
         Ok((state, *self))
     }
 
+    /// Reads the Value word with the pending delta folded in, as `get` returns it.
+    pub fn folded<S>(&self, storage: &mut S, owner: Address) -> Result<U256, CallHookError>
+    where
+        S: SlotStore,
+        S::Error: std::fmt::Display,
+    {
+        let mut read = |slot| {
+            storage
+                .read(owner, slot)
+                .map_err(|error| CallHookError::Handler(error.to_string()))
+        };
+        Ok(read(self.value)?
+            .wrapping_add(read(self.pos_delta)?)
+            .wrapping_sub(read(self.neg_delta)?))
+    }
+
     /// Decodes the Min, Max, Value, PosDelta and NegDelta words; the pending delta takes the Value
     /// to Value + PosDelta − NegDelta, wrapping, as merged slot changes may wrap either word.
     pub fn decode<T: abi::Codec>(

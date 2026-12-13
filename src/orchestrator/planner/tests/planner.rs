@@ -110,6 +110,7 @@ fn job(id: u64, contract: Address, selector: u32) -> Job<()> {
         is_l1_deposit: false,
         contract: Some(contract),
         triggers: Vec::new(),
+        surcharge: Default::default(),
         meta: Meta {
             id: CalleeId::new(contract, selector.to_be_bytes()),
             ..Meta::default()

@@ -1091,7 +1091,7 @@ fn a_run_reads_the_sequences_earlier_transactions() {
         let tx = OpTxEnvelope::from(TxDeposit {
             from: caller,
             to: TxKind::Call(to),
-            gas_limit: 100_000,
+            gas_limit: 300_000,
             input,
             ..Default::default()
         });

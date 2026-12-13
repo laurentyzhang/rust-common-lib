@@ -5,6 +5,7 @@ use alloy_primitives::Bytes;
 pub struct CallOutput {
     pub status: ExitStatus,
     pub gas_used: u64,
+    pub gas_refunded: i64,
     pub output: Bytes,
 }
 
@@ -14,6 +15,7 @@ impl CallOutput {
         Self {
             status: ExitStatus::Return,
             gas_used,
+            gas_refunded: 0,
             output: output.into(),
         }
     }
@@ -23,6 +25,7 @@ impl CallOutput {
         Self {
             status: ExitStatus::Revert,
             gas_used,
+            gas_refunded: 0,
             output: output.into(),
         }
     }

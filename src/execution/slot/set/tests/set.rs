@@ -18,10 +18,12 @@ use alloy_evm::{
     revm::{
         Journal,
         context::{BlockEnv, CfgEnv, JournalTr, TxEnv},
-        context_interface::result::{
-            ExecutionResult, Output, ResultAndState, ResultGas, SuccessReason,
+        context_interface::{
+            cfg::GasParams,
+            result::{ExecutionResult, Output, ResultAndState, ResultGas, SuccessReason},
         },
         database::EmptyDB,
+        primitives::hardfork::SpecId,
         state::{AccountStatus, EvmState},
     },
 };
@@ -50,6 +52,8 @@ fn record(
     let (block, tx) = (BlockEnv::default(), TxEnv::default());
     let cfg: CfgEnv = CfgEnv::default();
     let input = CallInput {
+        gas_params: &GasParams::default(),
+        spec: SpecId::default(),
         in_join_phase: false,
         caller: OWNER,
         target: ApiAddress::Set.address(),
@@ -1321,6 +1325,99 @@ fn a_prune_conflicts_only_with_reads_of_what_it_changes() {
 }
 
 #[test]
+fn at_a_committed_index_conflicts_only_with_its_elements_removal_and_prune() {
+    let set = B256::repeat_byte(1);
+    let base = earlier_generation(set);
+    let element = |element: u64| U256::from(element);
+    let insert = |e: u64| {
+        ISet::insertCall {
+            set,
+            element: element(e),
+        }
+        .abi_encode()
+    };
+    let remove = |e: u64| {
+        ISet::removeCall {
+            set,
+            element: element(e),
+        }
+        .abi_encode()
+    };
+    let at = |index: u64| {
+        let index = U256::from(index);
+        ISet::atCall { set, index }.abi_encode()
+    };
+    let prune = ISet::pruneCall { set }.abi_encode();
+    // Index 0 holds committed 1, index 3 the pending addition 4.
+    let cases = [
+        ("committed: insert", at(0), insert(6), false),
+        ("committed: remove another element", at(0), remove(3), false),
+        ("committed: remove its element", at(0), remove(1), true),
+        ("committed: prune", at(0), prune, true),
+        ("committed: at", at(0), at(0), false),
+        ("pending: insert", at(3), insert(6), true),
+        ("pending: remove", at(3), remove(1), false),
+        ("pending: at", at(3), at(3), false),
+    ];
+    for (name, first, second, expected) in cases {
+        let (first, second) = ([first], [second]);
+        assert_eq!(conflicts(&base, &first, &second), expected, "{name}");
+        assert_eq!(conflicts(&base, &second, &first), expected, "{name}");
+    }
+}
+
+#[test]
+fn a_remove_conflicts_only_with_reads_of_its_element_and_the_live_count() {
+    let set = B256::repeat_byte(1);
+    let base = earlier_generation(set);
+    let element = |element: u64| U256::from(element);
+    let insert = |e: u64| {
+        ISet::insertCall {
+            set,
+            element: element(e),
+        }
+        .abi_encode()
+    };
+    let remove = |e: u64| {
+        ISet::removeCall {
+            set,
+            element: element(e),
+        }
+        .abi_encode()
+    };
+    let contains = |e: u64| {
+        ISet::containsCall {
+            set,
+            element: element(e),
+        }
+        .abi_encode()
+    };
+    let at = |index: u64| {
+        let index = U256::from(index);
+        ISet::atCall { set, index }.abi_encode()
+    };
+    // Removes committed 1, at index 0.
+    let cases = [
+        ("length", ISet::lengthCall { set }.abi_encode(), false),
+        ("countLive", ISet::countLiveCall { set }.abi_encode(), true),
+        ("at its index", at(0), true),
+        ("at another committed index", at(2), false),
+        ("at a pending index", at(3), false),
+        ("contains its element", contains(1), true),
+        ("contains another element", contains(3), false),
+        ("insert", insert(6), false),
+        ("remove another element", remove(3), false),
+        ("remove the same element", remove(1), false),
+        ("prune", ISet::pruneCall { set }.abi_encode(), false),
+    ];
+    for (name, calls, expected) in cases {
+        let (first, second) = ([remove(1)], [calls]);
+        assert_eq!(conflicts(&base, &first, &second), expected, "{name}");
+        assert_eq!(conflicts(&base, &second, &first), expected, "{name}");
+    }
+}
+
+#[test]
 fn a_prune_records_one_removal_whatever_the_sets_size() {
     let set = B256::repeat_byte(1);
     let id = KeyCodec::derive_key(set.into());
@@ -1336,7 +1433,56 @@ fn a_prune_records_one_removal_whatever_the_sets_size() {
             (record.key, counts.map(|counter| counter.count()))
         })
         .collect();
-    assert_eq!(changed.len(), 2);
+    assert_eq!(changed.len(), 3);
     assert!(changed.contains(&(Key::Storage(OWNER, KeyCodec::committed(id)), [1, 0, 0])));
     assert!(changed.contains(&(Key::Storage(OWNER, KeyCodec::span(id)), [0, 0, 0])));
+    assert!(changed.contains(&(Key::Storage(OWNER, KeyCodec::members(id)), [0, 0, 0])));
+}
+
+/// The gas a call as OWNER uses and refunds.
+fn gas(journal: &mut Journal<EmptyDB>, call: &impl SolCall) -> (u64, i64) {
+    let output = invoke(journal, call, CallScheme::Call);
+    (output.gas_used, output.gas_refunded)
+}
+
+#[test]
+fn calls_cost_their_words_like_solidity_storage() {
+    let mut journal: Journal<EmptyDB> = Journal::new(EmptyDB::default());
+    let set = B256::repeat_byte(1);
+    commit(&mut journal, set, &[1, 2, 3]);
+    journal.commit_tx(); // The committed elements are the transaction's starting values.
+    let element = |element: u64| U256::from(element);
+    let insert = |value| ISet::insertCall {
+        set,
+        element: element(value),
+    };
+    let remove = |value| ISet::removeCall {
+        set,
+        element: element(value),
+    };
+    let contains = |value| ISet::containsCall {
+        set,
+        element: element(value),
+    };
+    let at = ISet::atCall {
+        set,
+        index: U256::ZERO,
+    };
+
+    // A member's word goes 1 → 0 cold, then back to 1 warm, restoring it.
+    assert_eq!(gas(&mut journal, &remove(2)), (5_000, 4_800));
+    assert_eq!(gas(&mut journal, &insert(2)), (100, -2_000));
+    // A new element's word goes 0 → 1 cold; again, it is unchanged and warm.
+    assert_eq!(gas(&mut journal, &insert(4)), (22_100, 0));
+    assert_eq!(gas(&mut journal, &insert(4)), (100, 0));
+    assert_eq!(gas(&mut journal, &contains(4)), (100, 0));
+    assert_eq!(gas(&mut journal, &contains(9)), (2_100, 0));
+    // `length` and `countLive` read the one span word; each slot is a word of its own.
+    assert_eq!(gas(&mut journal, &ISet::lengthCall { set }), (2_100, 0));
+    assert_eq!(gas(&mut journal, &ISet::countLiveCall { set }), (100, 0));
+    assert_eq!(gas(&mut journal, &at), (2_100, 0));
+    assert_eq!(gas(&mut journal, &at), (100, 0));
+    // A prune clears each committed element cold, without refunds.
+    assert_eq!(gas(&mut journal, &ISet::pruneCall { set }), (15_000, 0));
+    assert_eq!(gas(&mut journal, &ISet::pruneCall { set }), (0, 0));
 }

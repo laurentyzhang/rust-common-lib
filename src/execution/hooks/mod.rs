@@ -1,4 +1,5 @@
 mod address;
+mod gas;
 mod handlers;
 pub(in crate::execution) mod multiprocessor;
 mod output;
@@ -6,6 +7,7 @@ mod precompiles;
 mod router;
 
 pub use address::ApiAddress;
+pub use gas::Gas;
 pub use handlers::{
     CallHandler, I256Handler, II256, IRuntime, ISet, IU256, RuntimeHandler, SetHandler, U256Handler,
 };

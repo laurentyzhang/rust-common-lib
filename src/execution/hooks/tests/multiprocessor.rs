@@ -350,6 +350,23 @@ fn run_charges_the_gas_of_failed_jobs() {
     assert!(two >= one + 21_000);
 }
 
+/// A run that executes pays the Multiprocessor base fee on top of its jobs' gas; one that reverts
+/// before running doesn't.
+#[test]
+fn a_run_pays_the_multiprocessor_base_fee() {
+    let ran = run_jobs(vec![job(ANSWER, &[])], false, GAS)
+        .0
+        .result
+        .tx_gas_used();
+    let reverted = run_jobs(vec![job(ANSWER, &[])], true, GAS)
+        .0
+        .result
+        .tx_gas_used();
+
+    // The base fee on top of the job's gas.
+    assert!(ran > reverted + Surcharge::multiprocessor_base_fee());
+}
+
 /// Without a parent and runner the call reverts.
 #[test]
 fn run_reverts_without_a_runner() {

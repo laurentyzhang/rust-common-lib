@@ -18,6 +18,7 @@ pub enum Persistent {
     Head = 0x12,      // First element of the list.
     Tail = 0x13,      // Last element of the list.
     Node = 0x14,      // Element after x; empty for Tail, and an empty Node before Tail means 0.
+    Members = 0x15, // All the members, committed and pending, in conflict records; holds no value.
 }
 
 /// Pending changes of the block; applied at block end.

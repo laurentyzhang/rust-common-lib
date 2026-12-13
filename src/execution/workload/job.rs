@@ -1,7 +1,9 @@
 use super::JobResult;
 use super::join;
 use crate::orchestrator::meta::{CalleeId, Meta};
+use crate::orchestrator::planner::Surcharge;
 use crate::orchestrator::scheduler::sender::Sender;
+use alloy_evm::revm::state::EvmState;
 use alloy_evm::{
     Evm,
     block::{BlockExecutionError, BlockExecutor, ExecutableTx, TxResult},
@@ -13,7 +15,6 @@ use alloy_op_evm::block::OpTxEnv;
 use alloy_primitives::{Address, TxKind, U256};
 use op_alloy::consensus::DEPOSIT_TX_TYPE_ID;
 use op_revm::{L1BlockInfo, constants::*};
-use alloy_evm::revm::state::EvmState;
 use std::cell::RefCell;
 use std::ops::DerefMut;
 
@@ -64,6 +65,8 @@ pub struct Job<Tx> {
     /// A joiner's triggers, which it draws its pool from and settles with; its generation reads
     /// them from its callee's trigger list before it runs.
     pub triggers: Vec<join::Trigger>,
+    /// Set by the scheduler; multiplies the gas the job uses.
+    pub surcharge: Surcharge,
 }
 
 /// Supplies a transaction's declared gas limit for planning and execution.
@@ -92,12 +95,21 @@ impl<Tx> Job<Tx> {
         (self.contract.is_some() || self.meta.id != CalleeId::default()).then_some(self.meta.id)
     }
 
+    /// Returns the most gas the job can count against the block: its declared limit, surcharged.
+    pub fn gas_limit(&self) -> u64
+    where
+        Tx: TransactionGasLimit,
+    {
+        self.surcharge.gas(self.tx.gas_limit())
+    }
+
     /// Executes one transaction, commits it to the database, and returns its raw outcome. Every
     /// call prepays its join gas out of its own gas, failing if its gas limit can't cover it. A
     /// trigger's prepayment waits in the pool for its joiner and comes back at its refund step if
     /// it reverts; if it succeeds, it enters its callee's trigger list. A joiner takes the pool, its
     /// own share included, and settles with its triggers at its refund step, whether it succeeds,
-    /// reverts or is rejected.
+    /// reverts or is rejected. A fee-paying job also prepays its surcharge on its whole gas limit
+    /// and gets back what its gas used doesn't take; the fee recipients get the rest.
     pub fn run<E, DB>(self, executor: &mut E) -> JobResult<E::Receipt, <E::Evm as Evm>::HaltReason>
     where
         E: BlockExecutor,
@@ -151,7 +163,13 @@ impl<Tx> Job<Tx> {
         };
         tx.set_gas_limit(limit);
         let prepay = (vec![(sender, prepaid)], vec![(sender, credit)]);
-        let before = match join::adjust(executor.evm_mut().db_mut(), &prepay.0, &prepay.1) {
+        let price = U256::from(gas_price);
+        let surcharge = match charge_fees {
+            true => U256::from(self.surcharge.extra(limit)) * price,
+            false => U256::ZERO,
+        };
+        let debits = [prepay.0.as_slice(), &[(sender, surcharge)]].concat();
+        let before = match join::adjust(executor.evm_mut().db_mut(), &debits, &prepay.1) {
             Ok(before) => before,
             Err(error) => {
                 return JobResult::new(
@@ -204,7 +222,20 @@ impl<Tx> Job<Tx> {
             );
             (vec![(sender, back)], credits)
         };
-        let after = match join::adjust(executor.evm_mut().db_mut(), &refund.0, &refund.1) {
+        // The surcharge on the gas used goes to the fee recipients; the rest comes back.
+        let used = executed.result.tx_gas_used();
+        let gas = U256::from(self.surcharge.gas(used));
+        let mut credits = refund.1.clone();
+        if charge_fees {
+            let extra = U256::from(self.surcharge.extra(used));
+            let tip = U256::from(gas_price.saturating_sub(block.basefee as u128));
+            credits.extend([
+                (sender, surcharge - extra * price),
+                (block.beneficiary, extra * tip),
+                (BASE_FEE_RECIPIENT, extra * U256::from(block.basefee)),
+            ]);
+        }
+        let after = match join::adjust(executor.evm_mut().db_mut(), &refund.0, &credits) {
             Ok(after) => after,
             Err(error) => {
                 return JobResult::new(
@@ -257,9 +288,9 @@ impl<Tx> Job<Tx> {
             recorder.log_read(Key::Code(*address));
         }
         let inspector_records = executor.evm_mut().drain_recorder();
-        let gas = U256::from(executed.result.tx_gas_used());
         let mut raw = JobResult::new(self.id, Ok(executed), Some(receipt), inspector_records);
         raw.sender = sender;
+        raw.surcharge = self.surcharge;
         // A joiner keeps its pool and settlement if rejected; a trigger's prepayment goes with it.
         if !is_trigger {
             let (mut debits, mut credits) = prepay;
@@ -269,8 +300,8 @@ impl<Tx> Job<Tx> {
         }
         if charge_fees {
             let l1_fee = l1_info.calculate_tx_l1_cost(&encoded, spec);
-            let operator_fee = l1_info.operator_fee_charge(&encoded, gas, spec);
-            raw.fee = gas * U256::from(gas_price) + l1_fee + operator_fee;
+            let operator_fee = l1_info.operator_fee_charge(&encoded, U256::from(used), spec);
+            raw.fee = gas * price + l1_fee + operator_fee;
             raw.fee_recipients = vec![
                 (
                     block.beneficiary,
@@ -309,6 +340,7 @@ impl<TxEnv: Transaction, R> Job<(TxEnv, R)> {
                 ..Meta::default()
             },
             triggers: Vec::new(),
+            surcharge: Surcharge::default(),
             tx: (tx_env, recovered),
         }
     }

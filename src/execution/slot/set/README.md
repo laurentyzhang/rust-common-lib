@@ -78,6 +78,8 @@ element; the next key is computed from it.
 | 0x12 | `Head`      | zeros     | first element                               |
 | 0x13 | `Tail`      | zeros     | last element                                |
 | 0x14 | `Node`      | hash      | element after x                             |
+| 0x15 | `Members`   | zeros     | none; conflict records' key for all members |
+| 0x15 | `Members`   | hash      | none; an element's membership word, for gas |
 
 Set `{1, 3, 4}`:
 
@@ -215,6 +217,16 @@ Reads combine the indexed format with the pending maps:
 The pending maps accumulate across the jobs, sequences and generations of one block, and start
 each block empty.
 
+## Gas
+
+A call is priced like the Solidity storage it stands for, under the active spec's gas rules:
+each element's membership, the set's size and each slot are words. `insert` and `remove` are
+SSTOREs of the element's membership word (1 or 0), measured against its value at transaction
+start; `contains` is an SLOAD of it, `length` and `countLive` of the size word, `at` of the slot's.
+`prune` clears each committed element as a cold SSTORE, without refunds. A word is cold until the
+transaction first touches its key, which only gas touches and which holds no value: the
+element's `Members` key, `Members` for the size and an `Index` key of the index's hash for a slot.
+
 ## Merging until block end
 
 Every store above the persistent store only merges: at each sequence and generation commit,
@@ -233,7 +245,7 @@ detection guarantees that the states' changes are independent, so the merge is a
 4. The additions keep (block, generation, sequence, job) order; `add_delta` keeps each element
    once.
 
-A prune is one record on `Committed` and a delta on `Span`, so it conflicts with `length`,
+A prune is one record on `Committed` and deltas on `Span` and `Members`, so it conflicts with `length`,
 `countLive`, `at` and a `contains` that finds a committed element, not with another prune, an
 `insert` or a `remove`. It also conflicts with a `contains` of a committed element an earlier
 generation removed, as it clears that removal.

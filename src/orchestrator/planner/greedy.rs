@@ -39,19 +39,16 @@ impl<DB: Database> Greedy<DB> {
         }
     }
 
-    /// Validates declared block gas, loads each callee's metadata into the scheduler's profiles and
-    /// each job's prepaid join gas, and records each job's callee for learning from its conflicts;
-    /// returns the jobs to schedule.
+    /// Loads each callee's metadata into the scheduler's profiles and each job's prepaid join gas,
+    /// and records each job's callee for learning from its conflicts; returns the jobs to schedule.
     pub(super) fn prepare<Tx: TransactionGasLimit>(
         &mut self,
         jobs: impl IntoIterator<Item = Job<Tx>>,
     ) -> Result<Vec<Job<Tx>>, BlockExecutionError> {
         let mut jobs = jobs.into_iter().collect::<Vec<_>>();
-        let mut gas = 0u128;
         let mut callees = BTreeSet::new();
         let mut job_callees = BTreeMap::new();
         for job in &jobs {
-            gas += u128::from(job.tx.gas_limit());
             let callee = job
                 .contract
                 .map(|contract| CalleeId::new(contract, job.meta.id.selector));
@@ -59,12 +56,6 @@ impl<DB: Database> Greedy<DB> {
                 callees.insert(callee);
             }
             job_callees.insert(job.id.global, callee);
-        }
-        if gas >= u128::from(self.block_gas_limit) {
-            return Err(BlockExecutionError::msg(format!(
-                "declared transaction gas total {gas} must be below block gas limit {}",
-                self.block_gas_limit
-            )));
         }
         let mut meta_lookup = BTreeSet::new();
         for id in callees {
@@ -103,8 +94,8 @@ impl<DB: Database> Greedy<DB> {
 
 /// The block's planner: greedy scheduling over the callees' conflict history.
 impl<DB: Database> Plan for Greedy<DB> {
-    /// Validates declared block gas, then schedules deposits before the remaining jobs.
-    /// Loads each function's contract meta_lookup before building the plan.
+    /// Schedules deposits before the remaining jobs, then validates the declared block gas, each
+    /// job's surcharged. Loads each function's contract meta_lookup before building the plan.
     fn plan<Tx: TransactionGasLimit>(
         &mut self,
         jobs: impl IntoIterator<Item = Job<Tx>>,
@@ -123,6 +114,18 @@ impl<DB: Database> Plan for Greedy<DB> {
             for (index, generation) in generations.iter_mut().enumerate() {
                 generation.assign_ids(index as u64);
             }
+        }
+        let gas: u128 = generations
+            .iter()
+            .flat_map(|generation| &generation.sequences)
+            .flat_map(|sequence| &sequence.jobs)
+            .map(|job| u128::from(job.gas_limit()))
+            .sum();
+        if gas >= u128::from(self.block_gas_limit) {
+            return Err(BlockExecutionError::msg(format!(
+                "declared transaction gas total {gas} must be below block gas limit {}",
+                self.block_gas_limit
+            )));
         }
         Ok(Block { generations })
     }

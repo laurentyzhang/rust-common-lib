@@ -1,6 +1,7 @@
 use super::sender::{Sender, SenderNonceOffset};
 use super::*;
 use crate::orchestrator::meta::{CalleeId, Meta};
+use crate::orchestrator::planner::Surcharge;
 use crate::orchestrator::scheduler;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,6 +24,7 @@ fn transaction(id: u64, sender: u8, nonce: u64, callee: u64) -> Job<()> {
         is_l1_deposit: false,
         contract: None,
         triggers: Vec::new(),
+        surcharge: Default::default(),
         meta: Meta {
             id: self::id(callee),
             ..Meta::default()
@@ -568,6 +570,7 @@ fn schedulers_preserve_transaction_payloads() {
             is_l1_deposit: false,
             contract: None,
             triggers: Vec::new(),
+            surcharge: Default::default(),
             meta: Meta::default(),
         },
         Job {
@@ -578,6 +581,7 @@ fn schedulers_preserve_transaction_payloads() {
             is_l1_deposit: false,
             contract: None,
             triggers: Vec::new(),
+            surcharge: Default::default(),
             meta: Meta::default(),
         },
     ];
@@ -781,6 +785,7 @@ mod model_tests {
             is_l1_deposit: false,
             contract: None,
             triggers: Vec::new(),
+            surcharge: Default::default(),
             meta: Meta {
                 fully_parallelizable: true,
                 ..Meta::default()
@@ -839,6 +844,7 @@ mod policy_tests {
             is_l1_deposit: false,
             contract: None,
             triggers: Vec::new(),
+            surcharge: Default::default(),
             meta: Meta {
                 fully_parallelizable,
                 id: id(callee),
@@ -918,6 +924,7 @@ mod queue_tests {
             is_l1_deposit: false,
             contract: None,
             triggers: Vec::new(),
+            surcharge: Default::default(),
             meta: Meta {
                 id: super::id(callee),
                 ..Meta::default()
@@ -1086,6 +1093,50 @@ fn sequential_calls_and_their_senders_later_jobs_run_last_in_block_order() {
         vec![2, 3, 5]
     );
     assert!(last.deferred.is_empty());
+}
+
+#[test]
+fn each_job_gets_the_surcharge_of_its_peers_or_of_running_last() {
+    let mut scheduler = scheduler::Greedy::new();
+    scheduler.set_profile(
+        1,
+        CalleeProfile {
+            sequential: true,
+            ..CalleeProfile::default()
+        },
+    );
+    scheduler.set_profile(
+        2,
+        CalleeProfile {
+            conflict_peers: BTreeSet::from([3, 4, 5, 6]),
+            ..CalleeProfile::default()
+        },
+    );
+
+    let plan = scheduler.schedule([
+        transaction(1, 1, 0, 2),
+        transaction(2, 1, 1, 1),
+        transaction(3, 1, 2, 3),
+        transaction(4, 2, 0, 7),
+    ]);
+
+    // Job 1's callee has four peers; job 2 is a sequential call and job 3 is moved behind it;
+    // job 4 is conflict free.
+    let surcharges = plan
+        .iter()
+        .flat_map(|generation| &generation.sequences)
+        .flat_map(|sequence| &sequence.jobs)
+        .map(|job| (job.id.global, job.surcharge))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        surcharges,
+        BTreeMap::from([
+            (1, Surcharge::from_conflict_peers(4)),
+            (2, Surcharge::sequential()),
+            (3, Surcharge::moved()),
+            (4, Surcharge::default()),
+        ])
+    );
 }
 
 #[test]

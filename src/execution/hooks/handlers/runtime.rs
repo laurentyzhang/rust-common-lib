@@ -1,9 +1,10 @@
-use super::super::{CallInput, CallOutput, CallScheme};
+use super::super::{CallInput, CallOutput, CallScheme, Gas};
 use super::CallHandler;
 use crate::execution::key::Key;
 use crate::execution::{CallHookError, Recorder};
 use crate::orchestrator::meta;
 use crate::orchestrator::meta::MetaFieldId;
+use crate::orchestrator::planner::Surcharge;
 use crate::store::SlotStore;
 use alloy_evm::EvmInternals;
 use alloy_primitives::{KECCAK256_EMPTY, U256};
@@ -29,7 +30,9 @@ impl CallHandler for RuntimeHandler {
                 || property == MetaFieldId::Sequential as u8)
     }
 
-    /// Handles `setJoinable` and `setSequential` (constructor only) and `inJoinPhase`.
+    /// Handles `setJoinable` and `setSequential` (constructor only) and `inJoinPhase`, priced as
+    /// an SSTORE or SLOAD of the function's setting; a `setSequential` that writes also costs one
+    /// sequential base fee.
     fn call(
         &self,
         _key: U256,
@@ -37,26 +40,32 @@ impl CallHandler for RuntimeHandler {
         internals: &mut EvmInternals<'_>,
         api_recorder: &mut Recorder,
     ) -> Result<CallOutput, CallHookError> {
-        // The setting a constructor-only call writes for one of the caller's functions.
-        let (field, selector, value) =
+        let mut gas = Gas::new(input);
+        // The setting a constructor-only call writes for one of the caller's functions, and its fee.
+        let (field, selector, value, fee) =
             match IRuntime::IRuntimeCalls::abi_decode_validate(input.input) {
                 Ok(IRuntime::IRuntimeCalls::setJoinable(call)) => (
                     MetaFieldId::TriggerPrepaidGas,
                     call.selector.0,
                     U256::from(call.prepaidGas),
+                    0,
                 ),
-                Ok(IRuntime::IRuntimeCalls::setSequential(call)) => {
-                    (MetaFieldId::Sequential, call.selector.0, U256::from(1))
-                }
+                Ok(IRuntime::IRuntimeCalls::setSequential(call)) => (
+                    MetaFieldId::Sequential,
+                    call.selector.0,
+                    U256::from(1),
+                    Surcharge::sequential_base_fee(),
+                ),
                 Ok(IRuntime::IRuntimeCalls::inJoinPhase(call)) => {
                     // A joinable function joins unless it runs as a planned trigger's fork phase.
+                    let slot =
+                        MetaFieldId::TriggerPrepaidGas.slot(input.caller, call.selector.0, 0);
+                    gas.read(internals, input.caller, slot)?;
                     let in_join_phase = input.in_join_phase && {
-                        let slot =
-                            MetaFieldId::TriggerPrepaidGas.slot(input.caller, call.selector.0, 0);
                         api_recorder.log_read(Key::Storage(input.caller, slot));
                         !internals.read(input.caller, slot)?.is_zero()
                     };
-                    return Ok(CallOutput::returned(0, in_join_phase.abi_encode()));
+                    return Ok(gas.returned(in_join_phase.abi_encode()));
                 }
                 Err(_) => return Ok(CallOutput::reverted(0, Vec::new())),
             };
@@ -80,7 +89,9 @@ impl CallHandler for RuntimeHandler {
 
         // Log that we are writing to the caller's account.
         api_recorder.log_write(Key::Storage(input.caller, slot));
+        gas.charge(fee);
+        gas.write_slot(internals, input.caller, slot, value)?;
         internals.write(input.caller, slot, value)?;
-        Ok(CallOutput::returned(0, Vec::new()))
+        Ok(gas.returned(Vec::new()))
     }
 }
